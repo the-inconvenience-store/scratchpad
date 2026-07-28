@@ -12,6 +12,12 @@
       "sourceType": "github",
       "skillPath": "skills/gpui-component/SKILL.md",
       "computedHash": "232b89966beb01bfda5f697f966cc80014d52b4d94ad724734a93e2452850394"
+    },
+    "rust-best-practices": {
+      "source": "apollographql/skills",
+      "sourceType": "github",
+      "skillPath": "skills/rust-best-practices/SKILL.md",
+      "computedHash": "fd336f2f772eb46ddf8658de5f9dd8faa1f35615b316665307fc82eeb4b2e658"
     }
   }
 }

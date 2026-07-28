@@ -1,0 +1,7 @@
+[env]
+# GPUI currently uses the still-unstable `std::hint::cold_path` optimization.
+# This can be removed once that API is stabilized in Rust.
+RUSTC_BOOTSTRAP = "1"
+
+[build]
+rustflags = ["-Zcrate-attr=feature(cold_path)"]
