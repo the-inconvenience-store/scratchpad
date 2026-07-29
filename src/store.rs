@@ -504,17 +504,23 @@ fn replace_blocks(
 }
 
 fn should_bulk_save(blocks: &[Block], changed_block_count: usize, positions_changed: bool) -> bool {
-    let document_bytes = blocks
-        .iter()
-        .map(|block| block.body.len())
-        .fold(0_usize, usize::saturating_add);
     let effective_changes = if positions_changed {
         blocks.len()
     } else {
         changed_block_count.min(blocks.len())
     };
+    if effective_changes.saturating_mul(2) <= blocks.len() {
+        return false;
+    }
 
-    document_bytes <= BULK_SAVE_MAX_BYTES && effective_changes.saturating_mul(2) > blocks.len()
+    let mut document_bytes = 0_usize;
+    for block in blocks {
+        document_bytes = document_bytes.saturating_add(block.body.len());
+        if document_bytes > BULK_SAVE_MAX_BYTES {
+            return false;
+        }
+    }
+    true
 }
 
 fn update_block(
