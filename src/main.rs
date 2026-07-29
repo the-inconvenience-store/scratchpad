@@ -1,4 +1,5 @@
 mod app;
+mod benchmark;
 mod calculation;
 mod documents;
 mod editor;
@@ -11,6 +12,8 @@ mod settings;
 mod spellcheck;
 mod store;
 mod theme_preferences;
+
+use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
@@ -28,7 +31,7 @@ use crate::{
     theme_preferences::{ThemePreference, install_bundled_themes},
 };
 
-fn run() -> Result<()> {
+fn run_app() -> Result<()> {
     let store = Store::open_default().context("failed to open the Scratchpad database")?;
     let documents = store.load_documents().context("failed to load documents")?;
     let active_document = documents
@@ -108,8 +111,16 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn main() {
-    if let Err(error) = run() {
-        eprintln!("Scratchpad could not start: {error:#}");
+fn main() -> ExitCode {
+    let result = benchmark::command_from_env().and_then(|command| match command {
+        Some(command) => benchmark::run(command),
+        None => run_app(),
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Scratchpad could not start: {error:#}");
+            ExitCode::FAILURE
+        }
     }
 }

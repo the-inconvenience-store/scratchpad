@@ -37,6 +37,18 @@ The generated `Scratchpad.app` uses `resources/icons/icon.icns` in Finder,
 Launchpad, and the Dock. The original 1024×1024 export is retained at
 `resources/icons/icon.png`.
 
+## Performance benchmarks
+
+Run all checked-in headless usage and stress workloads with:
+
+```sh
+python3 scripts/run-benchmarks.py
+```
+
+The harness records memory, CPU, and disk-throughput samples as machine-readable
+JSON. See [`benchmarks/README.md`](benchmarks/README.md) for repeated runs,
+scenario definitions, and the result schema.
+
 ## Keys
 
 - `⌘ N` creates a new document.

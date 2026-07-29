@@ -1,0 +1,613 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
+use tempfile::TempDir;
+
+use crate::{
+    model::{Block, decode, encode, layouts},
+    store::Store,
+};
+
+const RESULT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug)]
+pub struct BenchmarkCommand {
+    config_path: PathBuf,
+    scenario_name: String,
+    output_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct BenchmarkConfig {
+    schema_version: u32,
+    sample_interval_ms: u64,
+    scenarios: Vec<Scenario>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Scenario {
+    name: String,
+    document_count: usize,
+    blocks_per_document: usize,
+    lines_per_block: usize,
+    characters_per_line: usize,
+    minimum_edit_operations: usize,
+    save_every_edits: usize,
+    reload_every_edits: usize,
+    minimum_duration_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchmarkResult {
+    schema_version: u32,
+    benchmark: &'static str,
+    recorded_at_unix_ms: u128,
+    git_revision: Option<String>,
+    machine: Machine,
+    scenario: Scenario,
+    summary: Summary,
+    phases: Vec<Phase>,
+    samples: Vec<Sample>,
+}
+
+#[derive(Debug, Serialize)]
+struct Machine {
+    operating_system: String,
+    operating_system_version: Option<String>,
+    architecture: &'static str,
+    logical_cpu_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct Summary {
+    wall_time_ms: u128,
+    edit_operations: usize,
+    save_operations: usize,
+    reload_operations: usize,
+    peak_rss_bytes: u64,
+    average_cpu_percent: f64,
+    peak_cpu_percent: f32,
+    cpu_core_seconds: f64,
+    disk_read_bytes: u64,
+    disk_written_bytes: u64,
+    disk_read_bytes_per_second: f64,
+    disk_write_bytes_per_second: f64,
+    logical_bytes_read: u64,
+    logical_bytes_written: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Phase {
+    name: &'static str,
+    duration_ms: u128,
+    operations: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Sample {
+    elapsed_ms: u128,
+    rss_bytes: u64,
+    virtual_memory_bytes: u64,
+    cpu_percent: f32,
+    disk_read_bytes: u64,
+    disk_written_bytes: u64,
+}
+
+#[derive(Default)]
+struct WorkloadCounters {
+    edits: usize,
+    saves: usize,
+    reloads: usize,
+    logical_bytes_read: u64,
+    logical_bytes_written: u64,
+}
+
+struct ProcessSampler {
+    stop: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<Sample>>>,
+    handle: Option<JoinHandle<Result<()>>>,
+}
+
+pub fn command_from_env() -> Result<Option<BenchmarkCommand>> {
+    let mut arguments = env::args_os().skip(1);
+    let Some(command) = arguments.next() else {
+        return Ok(None);
+    };
+    if command != "benchmark" {
+        return Ok(None);
+    }
+
+    let mut config_path = PathBuf::from("benchmarks/scenarios.json");
+    let mut scenario_name = None;
+    let mut output_path = None;
+    while let Some(argument) = arguments.next() {
+        match argument.to_str() {
+            Some("--config") => {
+                config_path = PathBuf::from(next_argument(&mut arguments, "--config")?);
+            }
+            Some("--scenario") => {
+                scenario_name = Some(
+                    next_argument(&mut arguments, "--scenario")?
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("--scenario must be valid UTF-8"))?,
+                );
+            }
+            Some("--output") => {
+                output_path = Some(PathBuf::from(next_argument(&mut arguments, "--output")?));
+            }
+            Some(other) => bail!("unknown benchmark argument {other:?}"),
+            None => bail!("benchmark arguments must be valid UTF-8"),
+        }
+    }
+
+    Ok(Some(BenchmarkCommand {
+        config_path,
+        scenario_name: scenario_name.context("benchmark requires --scenario <scenario-name>")?,
+        output_path: output_path.context("benchmark requires --output <result.json>")?,
+    }))
+}
+
+fn next_argument(
+    arguments: &mut impl Iterator<Item = std::ffi::OsString>,
+    option: &str,
+) -> Result<std::ffi::OsString> {
+    arguments
+        .next()
+        .with_context(|| format!("{option} requires a value"))
+}
+
+pub fn run(command: BenchmarkCommand) -> Result<()> {
+    let config = load_config(&command.config_path)?;
+    let scenario = config
+        .scenarios
+        .iter()
+        .find(|scenario| scenario.name == command.scenario_name)
+        .cloned()
+        .with_context(|| {
+            format!(
+                "scenario {:?} was not found in {}",
+                command.scenario_name,
+                command.config_path.display()
+            )
+        })?;
+    validate_scenario(&scenario)?;
+
+    let started = Instant::now();
+    let mut sampler = ProcessSampler::start(config.sample_interval_ms, started)?;
+    let temporary_directory =
+        TempDir::new().context("could not create an isolated benchmark directory")?;
+
+    let setup_started = Instant::now();
+    let store = Store::open(temporary_directory.path().join("benchmark.sqlite3"))
+        .context("could not open the benchmark database")?;
+    let mut documents = seed_documents(&store, &scenario)?;
+    let setup_phase = Phase {
+        name: "setup",
+        duration_ms: setup_started.elapsed().as_millis(),
+        operations: documents.len(),
+    };
+
+    let usage_started = Instant::now();
+    let counters = run_usage(&store, &scenario, &mut documents)?;
+    let usage_phase = Phase {
+        name: "usage",
+        duration_ms: usage_started.elapsed().as_millis(),
+        operations: counters.edits + counters.saves + counters.reloads,
+    };
+
+    let verification_started = Instant::now();
+    verify_documents(&store, &documents)?;
+    let verification_phase = Phase {
+        name: "verification",
+        duration_ms: verification_started.elapsed().as_millis(),
+        operations: documents.len(),
+    };
+
+    let benchmark_elapsed = started.elapsed();
+    let samples = sampler.finish()?;
+    let summary = summarize(benchmark_elapsed, &samples, counters);
+    let result = BenchmarkResult {
+        schema_version: RESULT_SCHEMA_VERSION,
+        benchmark: "scratchpad_headless_usage",
+        recorded_at_unix_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is earlier than the Unix epoch")?
+            .as_millis(),
+        git_revision: git_revision(),
+        machine: machine(),
+        scenario,
+        summary,
+        phases: vec![setup_phase, usage_phase, verification_phase],
+        samples,
+    };
+    write_result(&command.output_path, &result)?;
+    println!("{}", command.output_path.display());
+    Ok(())
+}
+
+fn load_config(path: &Path) -> Result<BenchmarkConfig> {
+    let contents = fs::read_to_string(path)
+        .with_context(|| format!("could not read benchmark config {}", path.display()))?;
+    let config: BenchmarkConfig = serde_json::from_str(&contents)
+        .with_context(|| format!("could not parse benchmark config {}", path.display()))?;
+    if config.schema_version != 1 {
+        bail!(
+            "unsupported benchmark config schema version {}",
+            config.schema_version
+        );
+    }
+    if config.sample_interval_ms < sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.as_millis() as u64 {
+        bail!(
+            "sample_interval_ms must be at least {} for reliable CPU samples",
+            sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.as_millis()
+        );
+    }
+    if config.scenarios.is_empty() {
+        bail!("benchmark config must contain at least one scenario");
+    }
+    Ok(config)
+}
+
+fn validate_scenario(scenario: &Scenario) -> Result<()> {
+    if scenario.name.trim().is_empty() {
+        bail!("scenario name must not be empty");
+    }
+    for (name, value) in [
+        ("document_count", scenario.document_count),
+        ("blocks_per_document", scenario.blocks_per_document),
+        ("lines_per_block", scenario.lines_per_block),
+        ("characters_per_line", scenario.characters_per_line),
+        ("minimum_edit_operations", scenario.minimum_edit_operations),
+        ("save_every_edits", scenario.save_every_edits),
+        ("reload_every_edits", scenario.reload_every_edits),
+    ] {
+        if value == 0 {
+            bail!(
+                "{name} must be greater than zero in scenario {:?}",
+                scenario.name
+            );
+        }
+    }
+    if scenario.minimum_duration_ms == 0 {
+        bail!(
+            "minimum_duration_ms must be greater than zero in scenario {:?}",
+            scenario.name
+        );
+    }
+    Ok(())
+}
+
+fn seed_documents(store: &Store, scenario: &Scenario) -> Result<Vec<(i64, Vec<Block>)>> {
+    let existing = store
+        .load_documents()
+        .context("could not load the initial benchmark document")?;
+    let first_document = existing
+        .first()
+        .context("benchmark database did not create an initial document")?;
+    let mut document_ids = vec![first_document.id];
+    for _ in 1..scenario.document_count {
+        document_ids.push(
+            store
+                .create_document()
+                .context("could not create a benchmark document")?
+                .id,
+        );
+    }
+
+    document_ids
+        .into_iter()
+        .enumerate()
+        .map(|(document_index, document_id)| {
+            let blocks = (0..scenario.blocks_per_document)
+                .map(|block_index| seed_block(scenario, document_index, block_index))
+                .collect::<Vec<_>>();
+            let saved = store
+                .save_document(document_id, &blocks)
+                .context("could not seed a benchmark document")?;
+            Ok((document_id, saved))
+        })
+        .collect()
+}
+
+fn seed_block(scenario: &Scenario, document_index: usize, block_index: usize) -> Block {
+    let mut body = String::with_capacity(
+        scenario.lines_per_block * (scenario.characters_per_line.saturating_add(1)),
+    );
+    for line_index in 0..scenario.lines_per_block {
+        if line_index > 0 {
+            body.push('\n');
+        }
+        let prefix = format!("d{document_index} b{block_index} l{line_index} ");
+        body.push_str(&prefix);
+        body.extend(std::iter::repeat_n(
+            'x',
+            scenario.characters_per_line.saturating_sub(prefix.len()),
+        ));
+    }
+    Block {
+        id: None,
+        body,
+        syntax: if block_index.is_multiple_of(3) {
+            "rust".to_owned()
+        } else {
+            "text".to_owned()
+        },
+        syntax_manually_selected: block_index.is_multiple_of(3),
+    }
+}
+
+fn run_usage(
+    store: &Store,
+    scenario: &Scenario,
+    documents: &mut [(i64, Vec<Block>)],
+) -> Result<WorkloadCounters> {
+    let minimum_duration = Duration::from_millis(scenario.minimum_duration_ms);
+    let started = Instant::now();
+    let mut counters = WorkloadCounters::default();
+
+    while counters.edits < scenario.minimum_edit_operations || started.elapsed() < minimum_duration
+    {
+        let document_index = counters.edits % documents.len();
+        let (document_id, blocks) = &mut documents[document_index];
+        let block_index = counters.edits % blocks.len();
+        blocks[block_index]
+            .body
+            .push_str("\nlet measured_value = 42;");
+
+        let encoded = encode(blocks);
+        let block_layouts = layouts(&encoded);
+        if block_layouts.len() != blocks.len() {
+            bail!("layout generation changed the number of Blocks");
+        }
+        *blocks = decode(&encoded, blocks);
+        counters.edits += 1;
+
+        if counters.edits.is_multiple_of(scenario.save_every_edits) {
+            counters.logical_bytes_written += encoded.len() as u64;
+            *blocks = store
+                .save_document(*document_id, blocks)
+                .context("could not save a benchmark edit")?;
+            counters.saves += 1;
+        }
+        if counters.edits.is_multiple_of(scenario.reload_every_edits) {
+            *blocks = store
+                .load_document(*document_id)
+                .context("could not reload a benchmark document")?;
+            counters.logical_bytes_read += encode(blocks).len() as u64;
+            counters.reloads += 1;
+        }
+    }
+
+    // Scratchpad flushes dirty Documents when focus is lost or the app quits.
+    for (document_id, blocks) in documents {
+        let encoded = encode(blocks);
+        counters.logical_bytes_written += encoded.len() as u64;
+        *blocks = store
+            .save_document(*document_id, blocks)
+            .context("could not perform the final benchmark flush")?;
+        counters.saves += 1;
+    }
+    Ok(counters)
+}
+
+fn verify_documents(store: &Store, documents: &[(i64, Vec<Block>)]) -> Result<()> {
+    for (document_id, expected) in documents {
+        let loaded = store
+            .load_document(*document_id)
+            .context("could not verify a benchmark document")?;
+        if loaded != *expected {
+            bail!(
+                "benchmark verification failed for Document {document_id}: expected {} Blocks and loaded {}",
+                expected.len(),
+                loaded.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+impl ProcessSampler {
+    fn start(sample_interval_ms: u64, started: Instant) -> Result<Self> {
+        let pid = get_current_pid().map_err(|error| {
+            anyhow::anyhow!("could not determine benchmark process ID: {error}")
+        })?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let thread_stop = Arc::clone(&stop);
+        let thread_samples = Arc::clone(&samples);
+        let interval = Duration::from_millis(sample_interval_ms);
+        let handle = thread::Builder::new()
+            .name("benchmark-sampler".to_owned())
+            .spawn(move || {
+                let mut system = System::new();
+                let refresh_kind = ProcessRefreshKind::new()
+                    .with_cpu()
+                    .with_memory()
+                    .with_disk_usage();
+                record_sample(&mut system, pid, refresh_kind, started, &thread_samples)?;
+                while !thread_stop.load(Ordering::Relaxed) {
+                    thread::sleep(interval);
+                    record_sample(&mut system, pid, refresh_kind, started, &thread_samples)?;
+                }
+                Ok(())
+            })
+            .context("could not start the benchmark sampler")?;
+        Ok(Self {
+            stop,
+            samples,
+            handle: Some(handle),
+        })
+    }
+
+    fn finish(&mut self) -> Result<Vec<Sample>> {
+        self.stop.store(true, Ordering::Relaxed);
+        let handle = self
+            .handle
+            .take()
+            .context("benchmark sampler was already stopped")?;
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("benchmark sampler thread panicked"))??;
+        let samples = self
+            .samples
+            .lock()
+            .map_err(|_| anyhow::anyhow!("benchmark samples lock was poisoned"))?
+            .clone();
+        if samples.len() < 2 {
+            bail!("benchmark completed before two resource samples were collected");
+        }
+        Ok(samples)
+    }
+}
+
+fn record_sample(
+    system: &mut System,
+    pid: sysinfo::Pid,
+    refresh_kind: ProcessRefreshKind,
+    started: Instant,
+    samples: &Mutex<Vec<Sample>>,
+) -> Result<()> {
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), refresh_kind);
+    let process = system
+        .process(pid)
+        .context("benchmark process disappeared while sampling")?;
+    let disk = process.disk_usage();
+    let sample = Sample {
+        elapsed_ms: started.elapsed().as_millis(),
+        rss_bytes: process.memory(),
+        virtual_memory_bytes: process.virtual_memory(),
+        cpu_percent: process.cpu_usage(),
+        disk_read_bytes: disk.total_read_bytes,
+        disk_written_bytes: disk.total_written_bytes,
+    };
+    samples
+        .lock()
+        .map_err(|_| anyhow::anyhow!("benchmark samples lock was poisoned"))?
+        .push(sample);
+    Ok(())
+}
+
+fn summarize(elapsed: Duration, samples: &[Sample], counters: WorkloadCounters) -> Summary {
+    let first = &samples[0];
+    let last = &samples[samples.len() - 1];
+    let measured = &samples[1..];
+    let sample_seconds =
+        Duration::from_millis(last.elapsed_ms.saturating_sub(first.elapsed_ms) as u64)
+            .as_secs_f64()
+            .max(0.001);
+    let average_cpu_percent = measured
+        .iter()
+        .map(|sample| f64::from(sample.cpu_percent))
+        .sum::<f64>()
+        / measured.len() as f64;
+    let peak_cpu_percent = measured
+        .iter()
+        .map(|sample| sample.cpu_percent)
+        .fold(0.0, f32::max);
+    let disk_read_bytes = last.disk_read_bytes.saturating_sub(first.disk_read_bytes);
+    let disk_written_bytes = last
+        .disk_written_bytes
+        .saturating_sub(first.disk_written_bytes);
+
+    Summary {
+        wall_time_ms: elapsed.as_millis(),
+        edit_operations: counters.edits,
+        save_operations: counters.saves,
+        reload_operations: counters.reloads,
+        peak_rss_bytes: samples
+            .iter()
+            .map(|sample| sample.rss_bytes)
+            .max()
+            .unwrap_or_default(),
+        average_cpu_percent,
+        peak_cpu_percent,
+        cpu_core_seconds: average_cpu_percent / 100.0 * sample_seconds,
+        disk_read_bytes,
+        disk_written_bytes,
+        disk_read_bytes_per_second: disk_read_bytes as f64 / sample_seconds,
+        disk_write_bytes_per_second: disk_written_bytes as f64 / sample_seconds,
+        logical_bytes_read: counters.logical_bytes_read,
+        logical_bytes_written: counters.logical_bytes_written,
+    }
+}
+
+fn machine() -> Machine {
+    Machine {
+        operating_system: System::name().unwrap_or_else(|| env::consts::OS.to_owned()),
+        operating_system_version: System::os_version(),
+        architecture: env::consts::ARCH,
+        logical_cpu_count: thread::available_parallelism().map_or(1, usize::from),
+    }
+}
+
+fn git_revision() -> Option<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn write_result(path: &Path, result: &BenchmarkResult) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create result directory {}", parent.display()))?;
+    }
+    let contents =
+        serde_json::to_vec_pretty(result).context("could not serialize benchmark result")?;
+    fs::write(path, contents)
+        .with_context(|| format!("could not write benchmark result {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scenario() -> Scenario {
+        Scenario {
+            name: "test".to_owned(),
+            document_count: 1,
+            blocks_per_document: 1,
+            lines_per_block: 1,
+            characters_per_line: 20,
+            minimum_edit_operations: 1,
+            save_every_edits: 1,
+            reload_every_edits: 1,
+            minimum_duration_ms: 1,
+        }
+    }
+
+    #[test]
+    fn validate_scenario_should_reject_zero_save_frequency() {
+        let mut scenario = scenario();
+        scenario.save_every_edits = 0;
+
+        let error = validate_scenario(&scenario)
+            .err()
+            .unwrap_or_else(|| panic!("zero save frequency should be rejected"));
+
+        assert!(error.to_string().contains("save_every_edits"));
+    }
+
+    #[test]
+    fn seed_block_should_use_requested_line_width() {
+        let block = seed_block(&scenario(), 0, 0);
+
+        assert_eq!(block.body.len(), 20);
+    }
+}

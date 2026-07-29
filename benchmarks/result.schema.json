@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://scratchpad.local/schemas/benchmark-result.schema.json",
+  "title": "Scratchpad benchmark result",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "benchmark",
+    "recorded_at_unix_ms",
+    "machine",
+    "scenario",
+    "summary",
+    "phases",
+    "samples"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "benchmark": { "const": "scratchpad_headless_usage" },
+    "recorded_at_unix_ms": { "type": "integer", "minimum": 0 },
+    "git_revision": { "type": ["string", "null"] },
+    "machine": {
+      "type": "object",
+      "required": [
+        "operating_system",
+        "architecture",
+        "logical_cpu_count"
+      ],
+      "properties": {
+        "operating_system": { "type": "string" },
+        "operating_system_version": { "type": ["string", "null"] },
+        "architecture": { "type": "string" },
+        "logical_cpu_count": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "scenario": {
+      "type": "object",
+      "required": [
+        "name",
+        "document_count",
+        "blocks_per_document",
+        "lines_per_block",
+        "characters_per_line",
+        "minimum_edit_operations",
+        "save_every_edits",
+        "reload_every_edits",
+        "minimum_duration_ms"
+      ],
+      "properties": {
+        "name": { "type": "string" },
+        "document_count": { "type": "integer", "minimum": 1 },
+        "blocks_per_document": { "type": "integer", "minimum": 1 },
+        "lines_per_block": { "type": "integer", "minimum": 1 },
+        "characters_per_line": { "type": "integer", "minimum": 1 },
+        "minimum_edit_operations": { "type": "integer", "minimum": 1 },
+        "save_every_edits": { "type": "integer", "minimum": 1 },
+        "reload_every_edits": { "type": "integer", "minimum": 1 },
+        "minimum_duration_ms": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "wall_time_ms",
+        "edit_operations",
+        "save_operations",
+        "reload_operations",
+        "peak_rss_bytes",
+        "average_cpu_percent",
+        "peak_cpu_percent",
+        "cpu_core_seconds",
+        "disk_read_bytes",
+        "disk_written_bytes",
+        "disk_read_bytes_per_second",
+        "disk_write_bytes_per_second",
+        "logical_bytes_read",
+        "logical_bytes_written"
+      ],
+      "additionalProperties": { "type": "number", "minimum": 0 }
+    },
+    "phases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "duration_ms", "operations"],
+        "properties": {
+          "name": { "type": "string" },
+          "duration_ms": { "type": "integer", "minimum": 0 },
+          "operations": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": false
+      }
+    },
+    "samples": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "required": [
+          "elapsed_ms",
+          "rss_bytes",
+          "virtual_memory_bytes",
+          "cpu_percent",
+          "disk_read_bytes",
+          "disk_written_bytes"
+        ],
+        "properties": {
+          "elapsed_ms": { "type": "integer", "minimum": 0 },
+          "rss_bytes": { "type": "integer", "minimum": 0 },
+          "virtual_memory_bytes": { "type": "integer", "minimum": 0 },
+          "cpu_percent": { "type": "number", "minimum": 0 },
+          "disk_read_bytes": { "type": "integer", "minimum": 0 },
+          "disk_written_bytes": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "sample_interval_ms": 250,
+  "scenarios": [
+    {
+      "name": "light",
+      "document_count": 1,
+      "blocks_per_document": 5,
+      "lines_per_block": 20,
+      "characters_per_line": 60,
+      "minimum_edit_operations": 250,
+      "save_every_edits": 25,
+      "reload_every_edits": 50,
+      "minimum_duration_ms": 1500
+    },
+    {
+      "name": "normal",
+      "document_count": 4,
+      "blocks_per_document": 24,
+      "lines_per_block": 60,
+      "characters_per_line": 80,
+      "minimum_edit_operations": 1000,
+      "save_every_edits": 10,
+      "reload_every_edits": 25,
+      "minimum_duration_ms": 3000
+    },
+    {
+      "name": "heavy",
+      "document_count": 10,
+      "blocks_per_document": 80,
+      "lines_per_block": 120,
+      "characters_per_line": 100,
+      "minimum_edit_operations": 2000,
+      "save_every_edits": 5,
+      "reload_every_edits": 10,
+      "minimum_duration_ms": 5000
+    },
+    {
+      "name": "cpu_stress",
+      "document_count": 16,
+      "blocks_per_document": 120,
+      "lines_per_block": 160,
+      "characters_per_line": 100,
+      "minimum_edit_operations": 5000,
+      "save_every_edits": 40,
+      "reload_every_edits": 80,
+      "minimum_duration_ms": 12000
+    },
+    {
+      "name": "memory_stress",
+      "document_count": 32,
+      "blocks_per_document": 220,
+      "lines_per_block": 220,
+      "characters_per_line": 140,
+      "minimum_edit_operations": 2500,
+      "save_every_edits": 50,
+      "reload_every_edits": 100,
+      "minimum_duration_ms": 12000
+    },
+    {
+      "name": "disk_stress",
+      "document_count": 12,
+      "blocks_per_document": 120,
+      "lines_per_block": 140,
+      "characters_per_line": 100,
+      "minimum_edit_operations": 3000,
+      "save_every_edits": 2,
+      "reload_every_edits": 10,
+      "minimum_duration_ms": 8000
+    }
+  ]
+}
