@@ -84,14 +84,14 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
         id: EditorPreferenceId::Calculations,
         group: "Writing",
         title: "Inline calculations",
-        description: "Calculate formulas, variables, units, temperatures, and currencies in Plain Text and Markdown notes.",
+        description: "Calculate formulas, variables, units, temperatures, and currencies in Plain Text and Markdown blocks.",
         control: EditorControl::Toggle,
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::Spellcheck,
         group: "Writing",
         title: "Spellcheck",
-        description: "Underline possible misspellings in Plain Text and Markdown notes.",
+        description: "Underline possible misspellings in Plain Text and Markdown blocks.",
         control: EditorControl::Toggle,
     },
     EditorSettingDefinition {

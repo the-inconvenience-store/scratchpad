@@ -18,7 +18,7 @@ use lsp_types::{
 use crate::{
     app::Scratchpad,
     language::PLAIN_TEXT_ID,
-    model::{Note, encode, layouts},
+    model::{Block, encode, layouts},
 };
 
 const MARKDOWN_ID: &str = "markdown";
@@ -39,8 +39,8 @@ pub(crate) struct ProtectedResult {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CalculatedNotes {
-    pub notes: Vec<Note>,
+pub(crate) struct CalculatedBlocks {
+    pub blocks: Vec<Block>,
     pub document: String,
     pub results: Vec<ProtectedResult>,
     pub variables: Vec<Range<usize>>,
@@ -49,7 +49,7 @@ pub(crate) struct CalculatedNotes {
 #[derive(Clone)]
 struct CompletionState {
     enabled: bool,
-    notes: Vec<Note>,
+    blocks: Vec<Block>,
     rates: Arc<HashMap<String, f64>>,
 }
 
@@ -60,23 +60,23 @@ pub(crate) struct CalculationCompletionProvider {
 impl CalculationCompletionProvider {
     pub(crate) fn new(
         enabled: bool,
-        notes: Vec<Note>,
+        blocks: Vec<Block>,
         rates: Arc<HashMap<String, f64>>,
     ) -> Rc<Self> {
         Rc::new(Self {
             state: RefCell::new(CompletionState {
                 enabled,
-                notes,
+                blocks,
                 rates,
             }),
         })
     }
 
-    pub(crate) fn update(&self, enabled: bool, notes: &[Note], rates: Arc<HashMap<String, f64>>) {
+    pub(crate) fn update(&self, enabled: bool, blocks: &[Block], rates: Arc<HashMap<String, f64>>) {
         let mut state = self.state.borrow_mut();
         state.enabled = enabled;
-        state.notes.clear();
-        state.notes.extend_from_slice(notes);
+        state.blocks.clear();
+        state.blocks.extend_from_slice(blocks);
         state.rates = rates;
     }
 }
@@ -103,7 +103,12 @@ impl CompletionProvider for CalculationCompletionProvider {
     ) -> Task<Result<InlineCompletionResponse>> {
         let state = self.state.borrow();
         let suggestion = state.enabled.then(|| {
-            calculation_suggestion(&text.to_string(), offset, &state.notes, state.rates.clone())
+            calculation_suggestion(
+                &text.to_string(),
+                offset,
+                &state.blocks,
+                state.rates.clone(),
+            )
         });
         let items = suggestion
             .flatten()
@@ -142,7 +147,7 @@ impl HoverProvider for CalculationCompletionProvider {
             let range = text.word_range(offset)?;
             let document = text.to_string();
             let (name, value) =
-                variable_value_at(&document, &range, &state.notes, state.rates.clone())?;
+                variable_value_at(&document, &range, &state.blocks, state.rates.clone())?;
             Some(Hover {
                 contents: HoverContents::Scalar(MarkedString::String(format!("{name} = {value}"))),
                 range: None,
@@ -153,7 +158,7 @@ impl HoverProvider for CalculationCompletionProvider {
 }
 
 #[derive(Clone, Debug)]
-struct NoteCalculation {
+struct BlockCalculation {
     body: String,
     results: Vec<ProtectedResult>,
     variables: Vec<Range<usize>>,
@@ -248,14 +253,14 @@ impl Scratchpad {
             return;
         }
 
-        let notes = self.notes.clone();
+        let blocks = self.blocks.clone();
         let rates = calculation_snapshot(cx).1;
         let known_results = self.calculation_results.clone();
         self.calculation_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CALCULATION_DEBOUNCE).await;
             let calculated = cx
                 .background_executor()
-                .spawn(async move { calculate_notes_with_results(&notes, rates, &known_results) })
+                .spawn(async move { calculate_blocks_with_results(&blocks, rates, &known_results) })
                 .await;
 
             let Some(apply) = this
@@ -278,20 +283,20 @@ impl Scratchpad {
     pub(crate) fn sync_calculation_completion_provider(&self, cx: &App) {
         let (_, rates) = calculation_snapshot(cx);
         self.calculation_completion_provider
-            .update(self.calculations_enabled, &self.notes, rates);
+            .update(self.calculations_enabled, &self.blocks, rates);
     }
 
     fn prepare_calculation(
         &mut self,
-        calculated: CalculatedNotes,
+        calculated: CalculatedBlocks,
         cx: &mut Context<Self>,
     ) -> Option<ApplyCalculation> {
         if !self.calculations_enabled
-            || calculated.notes.len() != self.notes.len()
+            || calculated.blocks.len() != self.blocks.len()
             || calculated
-                .notes
+                .blocks
                 .iter()
-                .zip(&self.notes)
+                .zip(&self.blocks)
                 .any(|(calculated, current)| calculated.id != current.id)
         {
             return None;
@@ -466,18 +471,18 @@ fn map_selection_after_edit(selection: Range<usize>, edit: &DocumentEdit) -> Ran
     adjust_range_for_edit(&selection, edit)
 }
 
-fn calculate_notes_with_results(
-    notes: &[Note],
+fn calculate_blocks_with_results(
+    blocks: &[Block],
     rates: Arc<HashMap<String, f64>>,
     known_results: &[ProtectedResult],
-) -> CalculatedNotes {
-    let original_document = encode(notes);
+) -> CalculatedBlocks {
+    let original_document = encode(blocks);
     let original_layouts = layouts(&original_document);
-    let calculations = notes
+    let calculations = blocks
         .iter()
         .zip(&original_layouts)
-        .map(|(note, layout)| {
-            if supports_calculations(&note.syntax) {
+        .map(|(block, layout)| {
+            if supports_calculations(&block.syntax) {
                 let known_outputs = known_results
                     .iter()
                     .filter(|result| ranges_overlap(&result.output, &layout.range))
@@ -486,10 +491,10 @@ fn calculate_notes_with_results(
                             ..result.output.end.saturating_sub(layout.range.start)
                     })
                     .collect::<Vec<_>>();
-                calculate_note(&note.body, rates.clone(), &known_outputs)
+                calculate_block(&block.body, rates.clone(), &known_outputs)
             } else {
-                NoteCalculation {
-                    body: note.body.clone(),
+                BlockCalculation {
+                    body: block.body.clone(),
                     results: Vec::new(),
                     variables: Vec::new(),
                 }
@@ -497,20 +502,20 @@ fn calculate_notes_with_results(
         })
         .collect::<Vec<_>>();
 
-    let notes = notes
+    let blocks = blocks
         .iter()
         .zip(&calculations)
-        .map(|(note, calculation)| Note {
+        .map(|(block, calculation)| Block {
             body: calculation.body.clone(),
-            ..note.clone()
+            ..block.clone()
         })
         .collect::<Vec<_>>();
-    let document = encode(&notes);
-    let note_layouts = layouts(&document);
+    let document = encode(&blocks);
+    let block_layouts = layouts(&document);
     let mut results = Vec::new();
     let mut variables = Vec::new();
 
-    for (calculation, layout) in calculations.iter().zip(note_layouts) {
+    for (calculation, layout) in calculations.iter().zip(block_layouts) {
         results.extend(calculation.results.iter().map(|result| ProtectedResult {
             expression: offset_range(&result.expression, layout.range.start),
             output: offset_range(&result.output, layout.range.start),
@@ -523,8 +528,8 @@ fn calculate_notes_with_results(
         );
     }
 
-    CalculatedNotes {
-        notes,
+    CalculatedBlocks {
+        blocks,
         document,
         results,
         variables,
@@ -534,30 +539,32 @@ fn calculate_notes_with_results(
 fn calculation_suggestion(
     document: &str,
     offset: usize,
-    notes: &[Note],
+    blocks: &[Block],
     rates: Arc<HashMap<String, f64>>,
 ) -> Option<String> {
-    let note_layouts = layouts(document);
-    let note_index = note_layouts
+    let block_layouts = layouts(document);
+    let block_index = block_layouts
         .iter()
         .position(|layout| layout.range.contains(&offset) || offset == layout.range.end)?;
-    let note = notes.get(note_index)?;
-    if !supports_calculations(&note.syntax) {
+    let block = blocks.get(block_index)?;
+    if !supports_calculations(&block.syntax) {
         return None;
     }
 
-    let layout = &note_layouts[note_index];
+    let layout = &block_layouts[block_index];
     let body = document.get(layout.range.clone())?;
-    let note_offset = offset.checked_sub(layout.range.start)?;
-    if note.syntax == MARKDOWN_ID && is_inside_markdown_fence(body, note_offset) {
+    let block_offset = offset.checked_sub(layout.range.start)?;
+    if block.syntax == MARKDOWN_ID && is_inside_markdown_fence(body, block_offset) {
         return None;
     }
-    let line_start = body[..note_offset].rfind('\n').map_or(0, |index| index + 1);
-    let line = &body[line_start..note_offset];
+    let line_start = body[..block_offset]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line = &body[line_start..block_offset];
     let formula = parse_formula_line(line, line_start)?;
     if !formula.displays_result
         || formula.existing_output.is_some()
-        || formula.line_end != note_offset
+        || formula.line_end != block_offset
     {
         return None;
     }
@@ -579,23 +586,23 @@ fn calculation_suggestion(
 fn variable_value_at(
     document: &str,
     word_range: &Range<usize>,
-    notes: &[Note],
+    blocks: &[Block],
     rates: Arc<HashMap<String, f64>>,
 ) -> Option<(String, String)> {
-    let note_layouts = layouts(document);
-    let note_index = note_layouts.iter().position(|layout| {
+    let block_layouts = layouts(document);
+    let block_index = block_layouts.iter().position(|layout| {
         word_range.start >= layout.range.start && word_range.end <= layout.range.end
     })?;
-    let note = notes.get(note_index)?;
-    if !supports_calculations(&note.syntax) {
+    let block = blocks.get(block_index)?;
+    if !supports_calculations(&block.syntax) {
         return None;
     }
 
-    let layout = &note_layouts[note_index];
+    let layout = &block_layouts[block_index];
     let body = document.get(layout.range.clone())?;
     let local_range = word_range.start.checked_sub(layout.range.start)?
         ..word_range.end.checked_sub(layout.range.start)?;
-    if note.syntax == MARKDOWN_ID && is_inside_markdown_fence(body, local_range.start) {
+    if block.syntax == MARKDOWN_ID && is_inside_markdown_fence(body, local_range.start) {
         return None;
     }
 
@@ -633,14 +640,14 @@ fn supports_calculations(syntax: &str) -> bool {
     matches!(syntax, PLAIN_TEXT_ID | MARKDOWN_ID)
 }
 
-fn calculate_note(
+fn calculate_block(
     body: &str,
     rates: Arc<HashMap<String, f64>>,
     known_outputs: &[Range<usize>],
-) -> NoteCalculation {
+) -> BlockCalculation {
     let formulas = formula_lines(body);
     if formulas.is_empty() {
-        return NoteCalculation {
+        return BlockCalculation {
             body: body.to_owned(),
             results: Vec::new(),
             variables: Vec::new(),
@@ -701,7 +708,7 @@ fn calculate_note(
         .collect::<Vec<_>>();
     let variables = variable_ranges(&calculated, &defined_names, &output_ranges);
 
-    NoteCalculation {
+    BlockCalculation {
         body: calculated,
         results,
         variables,
@@ -722,7 +729,7 @@ fn context_with_assignments(body: &str, rates: Arc<HashMap<String, f64>>) -> Fen
         .collect::<Vec<_>>();
     let mut context = calculator_context(rates);
 
-    // Definitions may refer to variables declared later in the note. Bounded
+    // Definitions may refer to variables declared later in the block. Bounded
     // repeated evaluation resolves those dependencies without allowing cycles
     // to keep the editor busy indefinitely.
     for _ in 0..=assignments.len() {
@@ -921,8 +928,8 @@ fn shift_range(range: &Range<usize>, offset: isize) -> Range<usize> {
 mod tests {
     use super::*;
 
-    fn note(body: &str, syntax: &str) -> Note {
-        Note {
+    fn block(body: &str, syntax: &str) -> Block {
+        Block {
             id: None,
             body: body.to_owned(),
             syntax: syntax.to_owned(),
@@ -931,7 +938,7 @@ mod tests {
     }
 
     fn suggestion(body: &str, syntax: &str, rates: Arc<HashMap<String, f64>>) -> Option<String> {
-        calculation_suggestion(body, body.len(), &[note(body, syntax)], rates)
+        calculation_suggestion(body, body.len(), &[block(body, syntax)], rates)
     }
 
     #[test]
@@ -982,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn suggestion_should_use_variables_from_the_same_note() {
+    fn suggestion_should_use_variables_from_the_same_block() {
         let body = "Price = 10\nPrice * 2 =";
         let result = suggestion(body, "text", Arc::new(HashMap::new()));
 
@@ -990,11 +997,11 @@ mod tests {
     }
 
     #[test]
-    fn suggestion_should_not_use_variables_from_another_note() {
-        let notes = vec![note("Price = 10", "text"), note("Price * 2 =", "text")];
-        let document = encode(&notes);
+    fn suggestion_should_not_use_variables_from_another_block() {
+        let blocks = vec![block("Price = 10", "text"), block("Price * 2 =", "text")];
+        let document = encode(&blocks);
         let result =
-            calculation_suggestion(&document, document.len(), &notes, Arc::new(HashMap::new()));
+            calculation_suggestion(&document, document.len(), &blocks, Arc::new(HashMap::new()));
 
         assert_eq!(result, None);
     }
@@ -1006,7 +1013,7 @@ mod tests {
         let result = variable_value_at(
             body,
             &(start..start + "Airfare".len()),
-            &[note(body, "text")],
+            &[block(body, "text")],
             Arc::new(HashMap::new()),
         );
 
@@ -1020,7 +1027,7 @@ mod tests {
         let result = variable_value_at(
             body,
             &(start..start + "Days".len()),
-            &[note(body, "markdown")],
+            &[block(body, "markdown")],
             Arc::new(HashMap::new()),
         );
 
@@ -1028,12 +1035,12 @@ mod tests {
     }
 
     #[test]
-    fn variable_hover_should_ignore_code_notes() {
+    fn variable_hover_should_ignore_code_blocks() {
         let body = "Price = 10";
         let result = variable_value_at(
             body,
             &(0.."Price".len()),
-            &[note(body, "rust")],
+            &[block(body, "rust")],
             Arc::new(HashMap::new()),
         );
 
@@ -1049,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn suggestion_should_ignore_code_notes() {
+    fn suggestion_should_ignore_code_blocks() {
         let result = suggestion("2 + 2 =", "rust", Arc::new(HashMap::new()));
 
         assert_eq!(result, None);
@@ -1064,8 +1071,8 @@ mod tests {
 
     #[test]
     fn calculation_should_recognize_an_accepted_result() {
-        let result = calculate_notes_with_results(
-            &[note("$300 / 2 = $150", "text")],
+        let result = calculate_blocks_with_results(
+            &[block("$300 / 2 = $150", "text")],
             Arc::new(HashMap::new()),
             &[],
         );
@@ -1075,8 +1082,8 @@ mod tests {
 
     #[test]
     fn calculation_should_leave_a_custom_answer_editable() {
-        let result = calculate_notes_with_results(
-            &[note("$300 / 2 = my estimate", "text")],
+        let result = calculate_blocks_with_results(
+            &[block("$300 / 2 = my estimate", "text")],
             Arc::new(HashMap::new()),
             &[],
         );
@@ -1093,10 +1100,10 @@ mod tests {
             output: output_start..body.len(),
         }];
         let result =
-            calculate_notes_with_results(&[note(body, "text")], Arc::new(HashMap::new()), &known);
+            calculate_blocks_with_results(&[block(body, "text")], Arc::new(HashMap::new()), &known);
 
         assert_eq!(
-            result.notes[0].body,
+            result.blocks[0].body,
             "Price = $20\nQuantity = 3\nTotal = Price x Quantity = $60"
         );
     }

@@ -1,7 +1,7 @@
 # Scratchpad
 
-A small, keyboard-first Rust and notes scratchpad for macOS, built with GPUI,
-GPUI Component, and SQLite.
+A small, keyboard-first scratchpad for Rust code and text blocks on macOS,
+built with GPUI, GPUI Component, and SQLite.
 
 ## Run
 
@@ -16,8 +16,8 @@ or the app quits.
 
 ## Keys
 
-- `⌘ Enter` creates a note below the active note and focuses it.
-- `⌘ A` selects the active note; press it again to select the whole scratchpad.
+- `⌘ Enter` creates a block below the active block and focuses it.
+- `⌘ A` selects the active block; press it again to select the whole scratchpad.
 - Standard macOS editing, selection, clipboard, undo, and cursor movement keys
   are handled by GPUI Component's code editor.
 

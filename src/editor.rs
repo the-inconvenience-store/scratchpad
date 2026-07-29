@@ -11,9 +11,9 @@ use ropey::Rope;
 
 use crate::{
     app::Scratchpad,
-    keybinds::{CreateNote, MoveToNoteEnd, MoveToNoteStart},
+    keybinds::{CreateBlock, MoveToBlockEnd, MoveToBlockStart},
     language::{PLAIN_TEXT_ID, detect_syntax, syntax_by_id},
-    model::{Note, NoteLayout, decode, encode, insert_note_after, layouts, note_index_at},
+    model::{Block, BlockLayout, block_index_at, decode, encode, insert_block_after, layouts},
 };
 
 const LINE_NUMBER_HORIZONTAL_INSET: Pixels = px(4.0);
@@ -21,15 +21,15 @@ const CODE_EDITOR_LINE_NUMBER_MARGIN: Pixels = px(10.0);
 const CODE_EDITOR_FOLDING_MARGIN: Pixels = px(18.0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum NoteBoundaryDirection {
+pub(crate) enum BlockBoundaryDirection {
     Start,
     End,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PendingNoteBoundaryMove {
-    direction: NoteBoundaryDirection,
-    note_index: usize,
+pub(crate) struct PendingBlockBoundaryMove {
+    direction: BlockBoundaryDirection,
+    block_index: usize,
     pub(crate) target: usize,
 }
 
@@ -40,9 +40,9 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_note_boundary_move = None;
+        self.pending_block_boundary_move = None;
         let value = editor.read(cx).value();
-        let previous_document = encode(&self.notes);
+        let previous_document = encode(&self.blocks);
         let applying_calculation_update = self.applying_calculation_update;
         if applying_calculation_update {
             self.applying_calculation_update = false;
@@ -60,25 +60,26 @@ impl Scratchpad {
             self.adjust_calculation_ranges_after_edit(&previous_document, &value);
         }
 
-        let mut notes = decode(&value, &self.notes);
-        let mut changed_notes = Vec::with_capacity(notes.len());
-        for (index, note) in notes.iter_mut().enumerate() {
+        let mut blocks = decode(&value, &self.blocks);
+        let mut changed_blocks = Vec::with_capacity(blocks.len());
+        for (index, block) in blocks.iter_mut().enumerate() {
             let changed = self
-                .notes
+                .blocks
                 .get(index)
-                .is_none_or(|previous| previous.body != note.body);
-            if changed && !note.syntax_manually_selected {
-                note.syntax = detect_syntax(&note.body).id.to_owned();
+                .is_none_or(|previous| previous.body != block.body);
+            if changed && !block.syntax_manually_selected {
+                block.syntax = detect_syntax(&block.body).id.to_owned();
             }
-            changed_notes.push(changed);
+            changed_blocks.push(changed);
         }
-        self.notes = notes;
-        self.note_layouts = layouts(&value);
-        self.syntax_styles.resize_with(self.notes.len(), Vec::new);
-        self.syntax_styles.truncate(self.notes.len());
-        for (index, changed) in changed_notes.into_iter().enumerate() {
+        self.blocks = blocks;
+        self.block_layouts = layouts(&value);
+        self.syntax_styles.resize_with(self.blocks.len(), Vec::new);
+        self.syntax_styles.truncate(self.blocks.len());
+        for (index, changed) in changed_blocks.into_iter().enumerate() {
             if changed {
-                self.syntax_styles[index] = Self::build_note_syntax_styles(&self.notes[index], cx);
+                self.syntax_styles[index] =
+                    Self::build_block_syntax_styles(&self.blocks[index], cx);
             }
         }
         self.refresh_syntax_decorations(cx);
@@ -92,23 +93,23 @@ impl Scratchpad {
         cx.notify();
     }
 
-    pub(crate) fn create_note(
+    pub(crate) fn create_block(
         &mut self,
-        _: &CreateNote,
+        _: &CreateBlock,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.pending_note_boundary_move = None;
+        self.pending_block_boundary_move = None;
         let cursor = self.editor.read(cx).cursor();
-        let active = note_index_at(&self.note_layouts, cursor)
-            .unwrap_or_else(|| self.notes.len().saturating_sub(1));
-        let inserted = insert_note_after(&mut self.notes, active);
+        let active = block_index_at(&self.block_layouts, cursor)
+            .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
+        let inserted = insert_block_after(&mut self.blocks, active);
         self.syntax_styles.insert(inserted, Vec::new());
-        let document = encode(&self.notes);
-        self.note_layouts = layouts(&document);
+        let document = encode(&self.blocks);
+        self.block_layouts = layouts(&document);
         let new_range = self
-            .note_layouts
+            .block_layouts
             .get(inserted)
             .map(|layout| layout.range.clone())
             .unwrap_or(document.len()..document.len());
@@ -126,50 +127,54 @@ impl Scratchpad {
         cx.notify();
     }
 
-    pub(crate) fn move_to_note_start(
+    pub(crate) fn move_to_block_start(
         &mut self,
-        _: &MoveToNoteStart,
+        _: &MoveToBlockStart,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.move_to_note_boundary(NoteBoundaryDirection::Start, cx);
+        self.move_to_block_boundary(BlockBoundaryDirection::Start, cx);
     }
 
-    pub(crate) fn move_to_note_end(
+    pub(crate) fn move_to_block_end(
         &mut self,
-        _: &MoveToNoteEnd,
+        _: &MoveToBlockEnd,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.move_to_note_boundary(NoteBoundaryDirection::End, cx);
+        self.move_to_block_boundary(BlockBoundaryDirection::End, cx);
     }
 
-    fn move_to_note_boundary(&mut self, direction: NoteBoundaryDirection, cx: &mut Context<Self>) {
+    fn move_to_block_boundary(
+        &mut self,
+        direction: BlockBoundaryDirection,
+        cx: &mut Context<Self>,
+    ) {
         cx.stop_propagation();
         let cursor = self.editor.read(cx).cursor();
         let document_len = self.editor.read(cx).value().len();
-        let Some((target, pending)) = note_boundary_destination(
+        let Some((target, pending)) = block_boundary_destination(
             cursor,
-            &self.note_layouts,
+            &self.block_layouts,
             document_len,
             direction,
-            self.pending_note_boundary_move,
+            self.pending_block_boundary_move,
         ) else {
             return;
         };
-        self.pending_note_boundary_move = pending;
+        self.pending_block_boundary_move = pending;
         self.editor.update(cx, |editor, cx| {
             editor.set_selected_range(target..target, cx);
         });
     }
 
-    pub(crate) fn select_note_or_all(
+    pub(crate) fn select_block_or_all(
         &mut self,
         _: &SelectAll,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_note_boundary_move = None;
+        self.pending_block_boundary_move = None;
         let (cursor, selected, document_len) = {
             let editor = self.editor.read(cx);
             (
@@ -178,16 +183,16 @@ impl Scratchpad {
                 editor.value().len(),
             )
         };
-        let Some(active) = note_index_at(&self.note_layouts, cursor) else {
+        let Some(active) = block_index_at(&self.block_layouts, cursor) else {
             return;
         };
-        let note_range = self.note_layouts[active].range.clone();
+        let block_range = self.block_layouts[active].range.clone();
 
         self.editor.update(cx, |editor, cx| {
-            if selected == note_range {
+            if selected == block_range {
                 editor.set_selected_range(0..document_len, cx);
             } else {
-                editor.set_selected_range(note_range, cx);
+                editor.set_selected_range(block_range, cx);
             }
         });
         cx.stop_propagation();
@@ -195,17 +200,17 @@ impl Scratchpad {
 
     pub(crate) fn select_syntax(
         &mut self,
-        note_index: usize,
+        block_index: usize,
         syntax_id: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(note) = self.notes.get_mut(note_index) else {
+        let Some(block) = self.blocks.get_mut(block_index) else {
             return;
         };
-        note.syntax = syntax_by_id(syntax_id).id.to_owned();
-        note.syntax_manually_selected = true;
-        self.syntax_styles[note_index] = Self::build_note_syntax_styles(note, cx);
+        block.syntax = syntax_by_id(syntax_id).id.to_owned();
+        block.syntax_manually_selected = true;
+        self.syntax_styles[block_index] = Self::build_block_syntax_styles(block, cx);
         self.refresh_syntax_decorations(cx);
         self.schedule_spellcheck(cx);
         self.schedule_calculations(window, cx);
@@ -215,16 +220,16 @@ impl Scratchpad {
 
     pub(crate) fn select_auto_syntax(
         &mut self,
-        note_index: usize,
+        block_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(note) = self.notes.get_mut(note_index) else {
+        let Some(block) = self.blocks.get_mut(block_index) else {
             return;
         };
-        note.syntax_manually_selected = false;
-        note.syntax = detect_syntax(&note.body).id.to_owned();
-        self.syntax_styles[note_index] = Self::build_note_syntax_styles(note, cx);
+        block.syntax_manually_selected = false;
+        block.syntax = detect_syntax(&block.body).id.to_owned();
+        self.syntax_styles[block_index] = Self::build_block_syntax_styles(block, cx);
         self.refresh_syntax_decorations(cx);
         self.schedule_spellcheck(cx);
         self.schedule_calculations(window, cx);
@@ -234,12 +239,12 @@ impl Scratchpad {
 
     pub(crate) fn refresh_syntax_decorations(&self, cx: &mut Context<Self>) {
         self.syntax_decorations.set(
-            Self::build_document_syntax_decorations(&self.syntax_styles, &self.note_layouts),
+            Self::build_document_syntax_decorations(&self.syntax_styles, &self.block_layouts),
             cx,
         );
     }
 
-    pub(crate) fn visible_note_rows(
+    pub(crate) fn visible_block_rows(
         &self,
         gutter_width: Pixels,
         cx: &App,
@@ -252,10 +257,10 @@ impl Scratchpad {
         let mut backgrounds = Vec::new();
         let mut line_numbers = Vec::new();
 
-        for (note_index, note) in self.note_layouts.iter().enumerate() {
-            let note_rows = note.start_row..note.start_row + note.row_count;
-            let start_row = note_rows.start.max(visible_rows.start);
-            let end_row = note_rows.end.min(visible_rows.end);
+        for (block_index, block) in self.block_layouts.iter().enumerate() {
+            let block_rows = block.start_row..block.start_row + block.row_count;
+            let start_row = block_rows.start.max(visible_rows.start);
+            let end_row = block_rows.end.min(visible_rows.end);
 
             for row in start_row..end_row {
                 let line_start = editor.text().line_start_offset(row);
@@ -266,8 +271,8 @@ impl Scratchpad {
                 let top = bounds.origin.y - TITLE_BAR_HEIGHT;
                 let height = bounds.size.height;
                 let line_number_height = editor.line_height().unwrap_or(height);
-                let is_first_row = row == note_rows.start;
-                let is_last_row = row + 1 == note_rows.end;
+                let is_first_row = row == block_rows.start;
+                let is_last_row = row + 1 == block_rows.end;
 
                 backgrounds.push(
                     div()
@@ -276,7 +281,7 @@ impl Scratchpad {
                         .right_0()
                         .top(top)
                         .h(height)
-                        .bg(if note_index % 2 == 0 {
+                        .bg(if block_index % 2 == 0 {
                             cx.theme().background
                         } else {
                             cx.theme().muted.opacity(0.28)
@@ -301,7 +306,7 @@ impl Scratchpad {
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_size(cx.theme().mono_font_size)
                         .text_color(cx.theme().muted_foreground)
-                        .child((row - note.start_row + 1).to_string())
+                        .child((row - block.start_row + 1).to_string())
                         .into_any_element(),
                 );
             }
@@ -315,7 +320,7 @@ impl Scratchpad {
         window: &mut Window,
         cx: &App,
     ) -> (Pixels, Pixels) {
-        let label = largest_line_number(&self.note_layouts).to_string();
+        let label = largest_line_number(&self.block_layouts).to_string();
         let font = Font {
             family: cx.theme().mono_font_family.clone(),
             ..window.text_style().font()
@@ -337,24 +342,24 @@ impl Scratchpad {
         gutter_layout(shaped.width, self.folding_enabled.get())
     }
 
-    pub(crate) fn detect_automatic_syntaxes(notes: &mut [Note]) {
-        for note in notes {
-            if !note.syntax_manually_selected {
-                note.syntax = detect_syntax(&note.body).id.to_owned();
+    pub(crate) fn detect_automatic_syntaxes(blocks: &mut [Block]) {
+        for block in blocks {
+            if !block.syntax_manually_selected {
+                block.syntax = detect_syntax(&block.body).id.to_owned();
             }
         }
     }
 
-    pub(crate) fn build_note_syntax_styles(note: &Note, cx: &App) -> Vec<TextDecoration> {
-        if note.syntax == PLAIN_TEXT_ID || note.body.is_empty() {
+    pub(crate) fn build_block_syntax_styles(block: &Block, cx: &App) -> Vec<TextDecoration> {
+        if block.syntax == PLAIN_TEXT_ID || block.body.is_empty() {
             return Vec::new();
         }
 
-        let text = Rope::from_str(&note.body);
-        let mut highlighter = SyntaxHighlighter::new(&note.syntax);
+        let text = Rope::from_str(&block.body);
+        let mut highlighter = SyntaxHighlighter::new(&block.syntax);
         highlighter.update(None, &text, None);
         highlighter
-            .styles(&(0..note.body.len()), &cx.theme().highlight_theme)
+            .styles(&(0..block.body.len()), &cx.theme().highlight_theme)
             .into_iter()
             .filter(|(range, _)| !range.is_empty())
             .map(|(range, style)| TextDecoration::new(range, style))
@@ -363,11 +368,11 @@ impl Scratchpad {
 
     pub(crate) fn build_document_syntax_decorations(
         syntax_styles: &[Vec<TextDecoration>],
-        note_layouts: &[NoteLayout],
+        block_layouts: &[BlockLayout],
     ) -> Vec<TextDecoration> {
         let mut decorations = Vec::new();
 
-        for (styles, layout) in syntax_styles.iter().zip(note_layouts) {
+        for (styles, layout) in syntax_styles.iter().zip(block_layouts) {
             decorations.extend(styles.iter().map(|decoration| {
                 TextDecoration::new(
                     layout.range.start + decoration.range.start
@@ -381,44 +386,44 @@ impl Scratchpad {
     }
 }
 
-fn note_boundary_destination(
+fn block_boundary_destination(
     cursor: usize,
-    layouts: &[NoteLayout],
+    layouts: &[BlockLayout],
     document_len: usize,
-    direction: NoteBoundaryDirection,
-    pending: Option<PendingNoteBoundaryMove>,
-) -> Option<(usize, Option<PendingNoteBoundaryMove>)> {
-    let note_index = note_index_at(layouts, cursor)?;
-    let note = layouts.get(note_index)?;
-    let note_target = match direction {
-        NoteBoundaryDirection::Start => note.range.start,
-        NoteBoundaryDirection::End => note.range.end,
+    direction: BlockBoundaryDirection,
+    pending: Option<PendingBlockBoundaryMove>,
+) -> Option<(usize, Option<PendingBlockBoundaryMove>)> {
+    let block_index = block_index_at(layouts, cursor)?;
+    let block = layouts.get(block_index)?;
+    let block_target = match direction {
+        BlockBoundaryDirection::Start => block.range.start,
+        BlockBoundaryDirection::End => block.range.end,
     };
     let is_second_press = pending.is_some_and(|pending| {
         pending.direction == direction
-            && pending.note_index == note_index
+            && pending.block_index == block_index
             && pending.target == cursor
     });
     if is_second_press {
         let document_target = match direction {
-            NoteBoundaryDirection::Start => 0,
-            NoteBoundaryDirection::End => document_len,
+            BlockBoundaryDirection::Start => 0,
+            BlockBoundaryDirection::End => document_len,
         };
         Some((document_target, None))
     } else {
         Some((
-            note_target,
-            Some(PendingNoteBoundaryMove {
+            block_target,
+            Some(PendingBlockBoundaryMove {
                 direction,
-                note_index,
-                target: note_target,
+                block_index,
+                target: block_target,
             }),
         ))
     }
 }
 
-fn largest_line_number(note_layouts: &[NoteLayout]) -> usize {
-    note_layouts
+fn largest_line_number(block_layouts: &[BlockLayout]) -> usize {
+    block_layouts
         .iter()
         .map(|layout| layout.row_count)
         .max()
@@ -448,7 +453,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn largest_line_number_should_use_the_longest_note() {
+    fn largest_line_number_should_use_the_longest_block() {
         let mut layouts = layouts();
         layouts[1].row_count = 12;
 
@@ -469,19 +474,19 @@ mod tests {
         assert_eq!((gutter_width, editor_padding), (px(16.0), px(6.0)));
     }
 
-    fn layouts() -> Vec<NoteLayout> {
+    fn layouts() -> Vec<BlockLayout> {
         vec![
-            NoteLayout {
+            BlockLayout {
                 range: 0..10,
                 start_row: 0,
                 row_count: 1,
             },
-            NoteLayout {
+            BlockLayout {
                 range: 14..30,
                 start_row: 2,
                 row_count: 1,
             },
-            NoteLayout {
+            BlockLayout {
                 range: 34..48,
                 start_row: 4,
                 row_count: 1,
@@ -490,25 +495,25 @@ mod tests {
     }
 
     #[test]
-    fn move_to_start_should_target_the_active_note_on_first_press() {
+    fn move_to_start_should_target_the_active_block_on_first_press() {
         let result =
-            note_boundary_destination(22, &layouts(), 48, NoteBoundaryDirection::Start, None);
+            block_boundary_destination(22, &layouts(), 48, BlockBoundaryDirection::Start, None);
 
         assert_eq!(result.map(|(target, _)| target), Some(14));
     }
 
     #[test]
     fn move_to_start_should_target_the_document_on_second_press() {
-        let pending = PendingNoteBoundaryMove {
-            direction: NoteBoundaryDirection::Start,
-            note_index: 1,
+        let pending = PendingBlockBoundaryMove {
+            direction: BlockBoundaryDirection::Start,
+            block_index: 1,
             target: 14,
         };
-        let result = note_boundary_destination(
+        let result = block_boundary_destination(
             14,
             &layouts(),
             48,
-            NoteBoundaryDirection::Start,
+            BlockBoundaryDirection::Start,
             Some(pending),
         );
 
@@ -516,25 +521,25 @@ mod tests {
     }
 
     #[test]
-    fn move_to_end_should_target_the_active_note_on_first_press() {
+    fn move_to_end_should_target_the_active_block_on_first_press() {
         let result =
-            note_boundary_destination(22, &layouts(), 48, NoteBoundaryDirection::End, None);
+            block_boundary_destination(22, &layouts(), 48, BlockBoundaryDirection::End, None);
 
         assert_eq!(result.map(|(target, _)| target), Some(30));
     }
 
     #[test]
     fn move_to_end_should_target_the_document_on_second_press() {
-        let pending = PendingNoteBoundaryMove {
-            direction: NoteBoundaryDirection::End,
-            note_index: 1,
+        let pending = PendingBlockBoundaryMove {
+            direction: BlockBoundaryDirection::End,
+            block_index: 1,
             target: 30,
         };
-        let result = note_boundary_destination(
+        let result = block_boundary_destination(
             30,
             &layouts(),
             48,
-            NoteBoundaryDirection::End,
+            BlockBoundaryDirection::End,
             Some(pending),
         );
 

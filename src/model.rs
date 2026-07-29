@@ -1,10 +1,10 @@
 use std::ops::Range;
 
-const NOTE_MARKER: char = '\u{2063}';
-const NOTE_SEPARATOR: &str = "\n\u{2063}";
+const BLOCK_MARKER: char = '\u{2063}';
+const BLOCK_SEPARATOR: &str = "\n\u{2063}";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Note {
+pub struct Block {
     pub id: Option<i64>,
     pub body: String,
     pub syntax: String,
@@ -12,42 +12,42 @@ pub struct Note {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NoteLayout {
+pub struct BlockLayout {
     pub range: Range<usize>,
     pub start_row: usize,
     pub row_count: usize,
 }
 
-pub fn encode(notes: &[Note]) -> String {
-    notes
+pub fn encode(blocks: &[Block]) -> String {
+    blocks
         .iter()
-        .map(|note| note.body.as_str())
+        .map(|block| block.body.as_str())
         .collect::<Vec<_>>()
-        .join(NOTE_SEPARATOR)
+        .join(BLOCK_SEPARATOR)
 }
 
-pub fn decode(value: &str, previous: &[Note]) -> Vec<Note> {
-    note_ranges(value)
+pub fn decode(value: &str, previous: &[Block]) -> Vec<Block> {
+    block_ranges(value)
         .into_iter()
         .enumerate()
-        .map(|(index, range)| Note {
-            id: previous.get(index).and_then(|note| note.id),
+        .map(|(index, range)| Block {
+            id: previous.get(index).and_then(|block| block.id),
             body: value[range].to_owned(),
             syntax: previous
                 .get(index)
-                .map_or_else(|| "text".to_owned(), |note| note.syntax.clone()),
+                .map_or_else(|| "text".to_owned(), |block| block.syntax.clone()),
             syntax_manually_selected: previous
                 .get(index)
-                .is_some_and(|note| note.syntax_manually_selected),
+                .is_some_and(|block| block.syntax_manually_selected),
         })
         .collect()
 }
 
-pub fn layouts(value: &str) -> Vec<NoteLayout> {
+pub fn layouts(value: &str) -> Vec<BlockLayout> {
     let mut scanned_to = 0;
     let mut start_row = 0;
 
-    note_ranges(value)
+    block_ranges(value)
         .into_iter()
         .map(|range| {
             start_row += value[scanned_to..range.start]
@@ -56,7 +56,7 @@ pub fn layouts(value: &str) -> Vec<NoteLayout> {
                 .count();
             let body = &value[range.clone()];
             let row_count = body.bytes().filter(|byte| *byte == b'\n').count() + 1;
-            let layout = NoteLayout {
+            let layout = BlockLayout {
                 range: range.clone(),
                 start_row,
                 row_count,
@@ -68,17 +68,17 @@ pub fn layouts(value: &str) -> Vec<NoteLayout> {
         .collect()
 }
 
-fn note_ranges(value: &str) -> Vec<Range<usize>> {
+fn block_ranges(value: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut segment_start = 0;
 
-    for (marker_start, _) in value.match_indices(NOTE_MARKER) {
+    for (marker_start, _) in value.match_indices(BLOCK_MARKER) {
         ranges.push(trim_trailing_boundary_newline(
             value,
             segment_start,
             marker_start,
         ));
-        segment_start = marker_start + NOTE_MARKER.len_utf8();
+        segment_start = marker_start + BLOCK_MARKER.len_utf8();
     }
 
     ranges.push(segment_start..value.len());
@@ -99,18 +99,18 @@ fn trim_trailing_boundary_newline(
     segment_start..end
 }
 
-pub fn note_index_at(layouts: &[NoteLayout], cursor: usize) -> Option<usize> {
+pub fn block_index_at(layouts: &[BlockLayout], cursor: usize) -> Option<usize> {
     layouts
         .iter()
         .position(|layout| cursor <= layout.range.end)
         .or_else(|| layouts.len().checked_sub(1))
 }
 
-pub fn insert_note_after(notes: &mut Vec<Note>, index: usize) -> usize {
-    let new_index = (index + 1).min(notes.len());
-    notes.insert(
+pub fn insert_block_after(blocks: &mut Vec<Block>, index: usize) -> usize {
+    let new_index = (index + 1).min(blocks.len());
+    blocks.insert(
         new_index,
-        Note {
+        Block {
             id: None,
             body: String::new(),
             syntax: "text".to_owned(),
@@ -124,8 +124,8 @@ pub fn insert_note_after(notes: &mut Vec<Note>, index: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn note(body: &str) -> Note {
-        Note {
+    fn block(body: &str) -> Block {
+        Block {
             id: None,
             body: body.to_owned(),
             syntax: "text".to_owned(),
@@ -134,34 +134,34 @@ mod tests {
     }
 
     #[test]
-    fn encode_decode_should_preserve_multiline_note_text() {
-        let notes = vec![note("fn main() {\n}"), note("ideas\n\nmore ideas")];
-        let encoded = encode(&notes);
+    fn encode_decode_should_preserve_multiline_block_text() {
+        let blocks = vec![block("fn main() {\n}"), block("ideas\n\nmore ideas")];
+        let encoded = encode(&blocks);
 
-        assert_eq!(decode(&encoded, &notes), notes);
+        assert_eq!(decode(&encoded, &blocks), blocks);
     }
 
     #[test]
-    fn encode_decode_should_preserve_newlines_at_note_boundaries() {
-        let notes = vec![note("first\n"), note("\nsecond")];
-        let encoded = encode(&notes);
+    fn encode_decode_should_preserve_newlines_at_block_boundaries() {
+        let blocks = vec![block("first\n"), block("\nsecond")];
+        let encoded = encode(&blocks);
 
-        assert_eq!(decode(&encoded, &notes), notes);
+        assert_eq!(decode(&encoded, &blocks), blocks);
     }
 
     #[test]
     fn layouts_should_count_rows_and_exclude_separator() {
-        let value = encode(&[note("one\ntwo"), note("three")]);
+        let value = encode(&[block("one\ntwo"), block("three")]);
 
         assert_eq!(
             layouts(&value),
             vec![
-                NoteLayout {
+                BlockLayout {
                     range: 0..7,
                     start_row: 0,
                     row_count: 2,
                 },
-                NoteLayout {
+                BlockLayout {
                     range: 11..16,
                     start_row: 2,
                     row_count: 1,
@@ -172,46 +172,46 @@ mod tests {
 
     #[test]
     fn decode_should_keep_blocks_when_text_is_added_before_marker() {
-        let value = format!("one\nbetween{NOTE_MARKER}two");
-        let previous = vec![note("one"), note("two")];
+        let value = format!("one\nbetween{BLOCK_MARKER}two");
+        let previous = vec![block("one"), block("two")];
 
         assert_eq!(
             decode(&value, &previous),
-            vec![note("one\nbetween"), note("two")]
+            vec![block("one\nbetween"), block("two")]
         );
     }
 
     #[test]
     fn decode_should_keep_blocks_when_text_is_added_after_marker() {
-        let value = format!("one\n{NOTE_MARKER}between\ntwo");
-        let previous = vec![note("one"), note("two")];
+        let value = format!("one\n{BLOCK_MARKER}between\ntwo");
+        let previous = vec![block("one"), block("two")];
 
         assert_eq!(
             decode(&value, &previous),
-            vec![note("one"), note("between\ntwo")]
+            vec![block("one"), block("between\ntwo")]
         );
     }
 
     #[test]
     fn layouts_should_keep_blocks_when_separator_line_has_text() {
-        let value = format!("one\nbetween{NOTE_MARKER}two");
+        let value = format!("one\nbetween{BLOCK_MARKER}two");
 
         assert_eq!(layouts(&value).len(), 2);
     }
 
     #[test]
-    fn note_index_at_should_use_note_before_separator() {
-        let value = encode(&[note("one"), note("two")]);
-        let note_layouts = layouts(&value);
+    fn block_index_at_should_use_block_before_separator() {
+        let value = encode(&[block("one"), block("two")]);
+        let block_layouts = layouts(&value);
 
-        assert_eq!(note_index_at(&note_layouts, 3), Some(0));
+        assert_eq!(block_index_at(&block_layouts, 3), Some(0));
     }
 
     #[test]
-    fn insert_note_after_should_place_note_below_active_note() {
-        let mut notes = vec![note("first"), note("last")];
+    fn insert_block_after_should_place_block_below_active_block() {
+        let mut blocks = vec![block("first"), block("last")];
 
-        let inserted = insert_note_after(&mut notes, 0);
+        let inserted = insert_block_after(&mut blocks, 0);
 
         assert_eq!(inserted, 1);
     }

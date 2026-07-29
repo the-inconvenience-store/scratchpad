@@ -23,11 +23,11 @@ use crate::{
     calculation::{
         CalculationCompletionProvider, CalculationState, ProtectedResult, calculation_snapshot,
     },
-    editor::PendingNoteBoundaryMove,
+    editor::PendingBlockBoundaryMove,
     editor_preferences::EditorPreferences,
-    keybinds::{CreateNote, KeybindingConfig, SCRATCHPAD_CONTEXT},
+    keybinds::{CreateBlock, KeybindingConfig, SCRATCHPAD_CONTEXT},
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
-    model::{Note, NoteLayout, encode, layouts, note_index_at},
+    model::{Block, BlockLayout, block_index_at, encode, layouts},
     settings::{SettingsView, register_settings_launcher},
     spellcheck::SpellcheckPreference,
     store::Store,
@@ -46,8 +46,8 @@ pub struct Scratchpad {
     pub(crate) syntax_decorations: TextDecorationCollection,
     pub(crate) spellcheck_decorations: TextDecorationCollection,
     pub(crate) syntax_styles: Vec<Vec<TextDecoration>>,
-    pub(crate) notes: Vec<Note>,
-    pub(crate) note_layouts: Vec<NoteLayout>,
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) block_layouts: Vec<BlockLayout>,
     store: Store,
     dirty_since: Option<Instant>,
     save_task: Option<Task<()>>,
@@ -59,7 +59,7 @@ pub struct Scratchpad {
     pub(crate) calculation_results: Vec<ProtectedResult>,
     pub(crate) calculation_variables: Vec<std::ops::Range<usize>>,
     pub(crate) applying_calculation_update: bool,
-    pub(crate) pending_note_boundary_move: Option<PendingNoteBoundaryMove>,
+    pub(crate) pending_block_boundary_move: Option<PendingBlockBoundaryMove>,
     pub(crate) layout_refresh_pending: bool,
     pub(crate) last_viewport_width: Option<Pixels>,
     pub(crate) folding_enabled: Rc<Cell<bool>>,
@@ -69,7 +69,7 @@ pub struct Scratchpad {
 
 impl Scratchpad {
     pub fn new(
-        mut notes: Vec<Note>,
+        mut blocks: Vec<Block>,
         store: Store,
         keybindings: KeybindingConfig,
         editor_preferences: EditorPreferences,
@@ -77,13 +77,13 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::detect_automatic_syntaxes(&mut notes);
-        let document = encode(&notes);
-        let note_layouts = layouts(&document);
+        Self::detect_automatic_syntaxes(&mut blocks);
+        let document = encode(&blocks);
+        let block_layouts = layouts(&document);
         let (calculations_enabled, calculation_rates) = calculation_snapshot(cx);
         let calculation_completion_provider = CalculationCompletionProvider::new(
             calculations_enabled,
-            notes.clone(),
+            blocks.clone(),
             calculation_rates,
         );
         let completion_provider_for_editor = calculation_completion_provider.clone();
@@ -95,7 +95,7 @@ impl Scratchpad {
                     .code_editor(PLAIN_TEXT_ID)
                     .line_number(false)
                     .default_value(document)
-                    .placeholder("Type code, notes, or anything else…"),
+                    .placeholder("Type code, prose, or anything else…"),
             );
             editor.lsp.completion_provider = Some(completion_provider_for_editor);
             editor.lsp.hover_provider = Some(hover_provider_for_editor);
@@ -111,12 +111,12 @@ impl Scratchpad {
             editor.create_decorations_collection(Vec::new(), cx)
         });
         let folding_enabled = Rc::new(Cell::new(editor_preferences.folding));
-        let syntax_styles = notes
+        let syntax_styles = blocks
             .iter()
-            .map(|note| Self::build_note_syntax_styles(note, cx))
+            .map(|block| Self::build_block_syntax_styles(block, cx))
             .collect::<Vec<_>>();
         syntax_decorations.set(
-            Self::build_document_syntax_decorations(&syntax_styles, &note_layouts),
+            Self::build_document_syntax_decorations(&syntax_styles, &block_layouts),
             cx,
         );
         let editor_for_settings = editor.clone();
@@ -151,9 +151,9 @@ impl Scratchpad {
             }),
             cx.observe_global::<Theme>(|this, cx| {
                 this.syntax_styles = this
-                    .notes
+                    .blocks
                     .iter()
-                    .map(|note| Self::build_note_syntax_styles(note, cx))
+                    .map(|block| Self::build_block_syntax_styles(block, cx))
                     .collect();
                 this.refresh_syntax_decorations(cx);
                 this.refresh_calculation_decorations(cx);
@@ -176,19 +176,19 @@ impl Scratchpad {
             }),
             cx.observe_in(&editor, window, |this, editor, _, cx| {
                 if this
-                    .pending_note_boundary_move
+                    .pending_block_boundary_move
                     .is_some_and(|pending| editor.read(cx).cursor() != pending.target)
                 {
-                    this.pending_note_boundary_move = None;
+                    this.pending_block_boundary_move = None;
                 }
                 this.request_editor_layout_refresh();
                 cx.notify();
             }),
             cx.on_app_quit(move |this, cx| {
                 let store = quit_store.clone();
-                let notes = this.notes.clone();
+                let blocks = this.blocks.clone();
                 cx.background_executor().spawn(async move {
-                    if let Err(error) = store.save(&notes) {
+                    if let Err(error) = store.save(&blocks) {
                         eprintln!("Scratchpad final save failed: {error}");
                     }
                 })
@@ -204,8 +204,8 @@ impl Scratchpad {
             syntax_decorations,
             spellcheck_decorations,
             syntax_styles,
-            notes,
-            note_layouts,
+            blocks,
+            block_layouts,
             store,
             dirty_since: None,
             save_task: None,
@@ -217,7 +217,7 @@ impl Scratchpad {
             calculation_results: Vec::new(),
             calculation_variables: Vec::new(),
             applying_calculation_update: false,
-            pending_note_boundary_move: None,
+            pending_block_boundary_move: None,
             layout_refresh_pending: true,
             last_viewport_width: None,
             folding_enabled,
@@ -260,18 +260,18 @@ impl Scratchpad {
             SAVE_DEBOUNCE
         };
         let store = self.store.clone();
-        let notes = self.notes.clone();
+        let blocks = self.blocks.clone();
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let result = cx
                 .background_executor()
-                .spawn(async move { store.save(&notes) })
+                .spawn(async move { store.save(&blocks) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(saved) => {
-                        this.notes = saved;
+                        this.blocks = saved;
                         this.dirty_since = None;
                     }
                     Err(error) => eprintln!("Scratchpad save failed: {error}"),
@@ -287,16 +287,16 @@ impl Scratchpad {
         }
         self.save_task.take();
         let store = self.store.clone();
-        let notes = self.notes.clone();
+        let blocks = self.blocks.clone();
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { store.save(&notes) })
+                .spawn(async move { store.save(&blocks) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(saved) => {
-                        this.notes = saved;
+                        this.blocks = saved;
                         this.dirty_since = None;
                     }
                     Err(error) => eprintln!("Scratchpad save failed: {error}"),
@@ -308,14 +308,14 @@ impl Scratchpad {
 
     fn render_syntax_selector(
         &self,
-        active_note_index: usize,
+        active_block_index: usize,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let active_note = self.notes.get(active_note_index);
-        let active_syntax = active_note
-            .map(|note| syntax_by_id(&note.syntax))
+        let active_block = self.blocks.get(active_block_index);
+        let active_syntax = active_block
+            .map(|block| syntax_by_id(&block.syntax))
             .unwrap_or_else(|| syntax_by_id(PLAIN_TEXT_ID));
-        let active_is_automatic = active_note.is_none_or(|note| !note.syntax_manually_selected);
+        let active_is_automatic = active_block.is_none_or(|block| !block.syntax_manually_selected);
         let view = cx.entity();
 
         Button::new("syntax-selector")
@@ -336,7 +336,7 @@ impl Scratchpad {
                             .on_click(window.listener_for(
                                 &auto_view,
                                 move |this, _, window, cx| {
-                                    this.select_auto_syntax(active_note_index, window, cx);
+                                    this.select_auto_syntax(active_block_index, window, cx);
                                 },
                             )),
                     )
@@ -350,7 +350,7 @@ impl Scratchpad {
                             .on_click(window.listener_for(
                                 &item_view,
                                 move |this, _, window, cx| {
-                                    this.select_syntax(active_note_index, syntax.id, window, cx);
+                                    this.select_syntax(active_block_index, syntax.id, window, cx);
                                 },
                             )),
                     );
@@ -381,12 +381,12 @@ impl Render for Scratchpad {
 
         let (line_number_gutter_width, editor_left_padding) =
             self.line_number_gutter_layout(window, cx);
-        let (backgrounds, line_numbers) = self.visible_note_rows(line_number_gutter_width, cx);
-        let active_note_index = note_index_at(&self.note_layouts, self.editor.read(cx).cursor())
-            .unwrap_or_else(|| self.notes.len().saturating_sub(1));
-        let syntax_selector = self.render_syntax_selector(active_note_index, cx);
-        let new_note_shortcut =
-            Kbd::binding_for_action(&CreateNote, Some(SCRATCHPAD_CONTEXT), window);
+        let (backgrounds, line_numbers) = self.visible_block_rows(line_number_gutter_width, cx);
+        let active_block_index = block_index_at(&self.block_layouts, self.editor.read(cx).cursor())
+            .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
+        let syntax_selector = self.render_syntax_selector(active_block_index, cx);
+        let new_block_shortcut =
+            Kbd::binding_for_action(&CreateBlock, Some(SCRATCHPAD_CONTEXT), window);
         let dialog_layer = Root::render_dialog_layer(window, cx);
 
         v_flex()
@@ -395,10 +395,10 @@ impl Render for Scratchpad {
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .capture_action(cx.listener(Self::create_note))
-            .capture_action(cx.listener(Self::move_to_note_start))
-            .capture_action(cx.listener(Self::move_to_note_end))
-            .capture_action(cx.listener(Self::select_note_or_all))
+            .capture_action(cx.listener(Self::create_block))
+            .capture_action(cx.listener(Self::move_to_block_start))
+            .capture_action(cx.listener(Self::move_to_block_end))
+            .capture_action(cx.listener(Self::select_block_or_all))
             .child(
                 TitleBar::new().child(
                     h_flex()
@@ -407,7 +407,7 @@ impl Render for Scratchpad {
                         .justify_between()
                         .child(div().text_sm().child("Scratchpad"))
                         .child(h_flex().gap_2().child(syntax_selector).when_some(
-                            new_note_shortcut,
+                            new_block_shortcut,
                             |bar, shortcut| {
                                 bar.child(
                                     h_flex()
@@ -415,7 +415,7 @@ impl Render for Scratchpad {
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(shortcut)
-                                        .child("New note"),
+                                        .child("New block"),
                                 )
                             },
                         )),

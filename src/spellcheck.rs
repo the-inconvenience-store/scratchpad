@@ -4,7 +4,7 @@ use gpui::{App, BorrowAppContext as _, Context, Global, HighlightStyle, Underlin
 use gpui_component::{ActiveTheme as _, input::TextDecoration};
 use os_spellcheck::SpellChecker;
 
-use crate::{app::Scratchpad, language::PLAIN_TEXT_ID, model::NoteLayout};
+use crate::{app::Scratchpad, language::PLAIN_TEXT_ID, model::BlockLayout};
 
 const MARKDOWN_ID: &str = "markdown";
 const SPELLCHECK_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -65,13 +65,13 @@ impl Scratchpad {
             )
             .collect::<Vec<_>>();
         let misspellings = self
-            .notes
+            .blocks
             .iter()
-            .zip(&self.note_layouts)
-            .filter(|(note, _)| supports_spellcheck(&note.syntax))
-            .flat_map(|(note, layout)| {
+            .zip(&self.block_layouts)
+            .filter(|(block, _)| supports_spellcheck(&block.syntax))
+            .flat_map(|(block, layout)| {
                 checker
-                    .check(&note.body)
+                    .check(&block.body)
                     .into_iter()
                     .map(move |range| offset_range(range, layout))
             })
@@ -104,7 +104,7 @@ impl Scratchpad {
     }
 }
 
-fn offset_range(range: Range<usize>, layout: &NoteLayout) -> Range<usize> {
+fn offset_range(range: Range<usize>, layout: &BlockLayout) -> Range<usize> {
     layout.range.start + range.start..layout.range.start + range.end
 }
 
@@ -125,8 +125,8 @@ mod tests {
     }
 
     #[test]
-    fn note_offsets_should_map_into_the_document() {
-        let layout = NoteLayout {
+    fn block_offsets_should_map_into_the_document() {
+        let layout = BlockLayout {
             range: 20..40,
             start_row: 3,
             row_count: 2,

@@ -17,9 +17,9 @@ const INPUT_CONTEXT: &str = "Input";
 actions!(
     scratchpad,
     [
-        CreateNote,
-        MoveToNoteStart,
-        MoveToNoteEnd,
+        CreateBlock,
+        MoveToBlockStart,
+        MoveToBlockEnd,
         OpenSettings,
         QuitScratchpad
     ]
@@ -27,11 +27,11 @@ actions!(
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum BindingId {
-    CreateNote,
+    CreateBlock,
     OpenSettings,
     QuitScratchpad,
-    MoveToNoteStart,
-    MoveToNoteEnd,
+    MoveToBlockStart,
+    MoveToBlockEnd,
     SelectAll,
     Search,
     Undo,
@@ -51,10 +51,10 @@ pub struct BindingDefinition {
 
 pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
     BindingDefinition {
-        id: BindingId::CreateNote,
-        category: "Notes",
-        title: "New note",
-        description: "Create a note below the active note and move the cursor to it.",
+        id: BindingId::CreateBlock,
+        category: "Blocks",
+        title: "New block",
+        description: "Create a block below the active block and move the cursor to it.",
     },
     BindingDefinition {
         id: BindingId::OpenSettings,
@@ -69,22 +69,22 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
         description: "Save pending changes and quit the application.",
     },
     BindingDefinition {
-        id: BindingId::MoveToNoteStart,
+        id: BindingId::MoveToBlockStart,
         category: "Editor",
-        title: "Start of note / scratchpad",
-        description: "Move to the start of the active note; press again to move to the first note.",
+        title: "Start of block / scratchpad",
+        description: "Move to the start of the active block; press again to move to the first block.",
     },
     BindingDefinition {
-        id: BindingId::MoveToNoteEnd,
+        id: BindingId::MoveToBlockEnd,
         category: "Editor",
-        title: "End of note / scratchpad",
-        description: "Move to the end of the active note; press again to move to the final note.",
+        title: "End of block / scratchpad",
+        description: "Move to the end of the active block; press again to move to the final block.",
     },
     BindingDefinition {
         id: BindingId::SelectAll,
         category: "Editor",
-        title: "Select note / select all",
-        description: "Select the active note; press again to select every note.",
+        title: "Select block / select all",
+        description: "Select the active block; press again to select every block.",
     },
     BindingDefinition {
         id: BindingId::Search,
@@ -184,11 +184,11 @@ pub enum KeybindingError {
 impl BindingId {
     pub fn storage_key(self) -> &'static str {
         match self {
-            Self::CreateNote => "create_note",
+            Self::CreateBlock => "create_block",
             Self::OpenSettings => "open_settings",
             Self::QuitScratchpad => "quit_scratchpad",
-            Self::MoveToNoteStart => "move_to_note_start",
-            Self::MoveToNoteEnd => "move_to_note_end",
+            Self::MoveToBlockStart => "move_to_block_start",
+            Self::MoveToBlockEnd => "move_to_block_end",
             Self::SelectAll => "select_all",
             Self::Search => "search",
             Self::Undo => "undo",
@@ -287,11 +287,11 @@ fn definition(id: BindingId) -> &'static BindingDefinition {
 
 fn default_binding(id: BindingId) -> &'static str {
     match id {
-        BindingId::CreateNote => "secondary-enter",
+        BindingId::CreateBlock => "secondary-enter",
         BindingId::OpenSettings => "secondary-,",
         BindingId::QuitScratchpad => "secondary-q",
-        BindingId::MoveToNoteStart => "secondary-up",
-        BindingId::MoveToNoteEnd => "secondary-down",
+        BindingId::MoveToBlockStart => "secondary-up",
+        BindingId::MoveToBlockEnd => "secondary-down",
         BindingId::SelectAll => "secondary-a",
         BindingId::Search => "secondary-f",
         BindingId::Undo => "secondary-z",
@@ -307,11 +307,11 @@ fn default_binding(id: BindingId) -> &'static str {
 
 fn action_name(id: BindingId) -> &'static str {
     match id {
-        BindingId::CreateNote => CreateNote.name(),
+        BindingId::CreateBlock => CreateBlock.name(),
         BindingId::OpenSettings => OpenSettings.name(),
         BindingId::QuitScratchpad => QuitScratchpad.name(),
-        BindingId::MoveToNoteStart => MoveToNoteStart.name(),
-        BindingId::MoveToNoteEnd => MoveToNoteEnd.name(),
+        BindingId::MoveToBlockStart => MoveToBlockStart.name(),
+        BindingId::MoveToBlockEnd => MoveToBlockEnd.name(),
         BindingId::SelectAll => SelectAll.name(),
         BindingId::Search => Search.name(),
         BindingId::Undo => Undo.name(),
@@ -324,9 +324,9 @@ fn action_name(id: BindingId) -> &'static str {
 
 fn context(id: BindingId) -> Option<&'static str> {
     match id {
-        BindingId::CreateNote | BindingId::OpenSettings | BindingId::QuitScratchpad => None,
-        BindingId::MoveToNoteStart
-        | BindingId::MoveToNoteEnd
+        BindingId::CreateBlock | BindingId::OpenSettings | BindingId::QuitScratchpad => None,
+        BindingId::MoveToBlockStart
+        | BindingId::MoveToBlockEnd
         | BindingId::SelectAll
         | BindingId::Search
         | BindingId::Undo
@@ -348,11 +348,11 @@ fn bind_replacement(cx: &mut App, id: BindingId, previous: &str, replacement: &s
 
 fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
     match id {
-        BindingId::CreateNote => KeyBinding::new(binding, CreateNote, context(id)),
+        BindingId::CreateBlock => KeyBinding::new(binding, CreateBlock, context(id)),
         BindingId::OpenSettings => KeyBinding::new(binding, OpenSettings, context(id)),
         BindingId::QuitScratchpad => KeyBinding::new(binding, QuitScratchpad, context(id)),
-        BindingId::MoveToNoteStart => KeyBinding::new(binding, MoveToNoteStart, context(id)),
-        BindingId::MoveToNoteEnd => KeyBinding::new(binding, MoveToNoteEnd, context(id)),
+        BindingId::MoveToBlockStart => KeyBinding::new(binding, MoveToBlockStart, context(id)),
+        BindingId::MoveToBlockEnd => KeyBinding::new(binding, MoveToBlockEnd, context(id)),
         BindingId::SelectAll => KeyBinding::new(binding, SelectAll, context(id)),
         BindingId::Search => KeyBinding::new(binding, Search, context(id)),
         BindingId::Undo => KeyBinding::new(binding, Undo, context(id)),
@@ -401,26 +401,26 @@ mod tests {
     #[test]
     fn config_should_fall_back_to_defaults_for_invalid_persisted_binding() {
         let overrides = BTreeMap::from([(
-            BindingId::CreateNote.storage_key().to_owned(),
+            BindingId::CreateBlock.storage_key().to_owned(),
             "not-a-valid--binding".to_owned(),
         )]);
         let config = KeybindingConfig::from_overrides(overrides);
 
         assert_eq!(
-            config.binding(BindingId::CreateNote),
-            default_binding(BindingId::CreateNote)
+            config.binding(BindingId::CreateBlock),
+            default_binding(BindingId::CreateBlock)
         );
     }
 
     #[test]
     fn config_should_use_valid_persisted_binding() {
         let overrides = BTreeMap::from([(
-            BindingId::CreateNote.storage_key().to_owned(),
+            BindingId::CreateBlock.storage_key().to_owned(),
             "secondary-shift-n".to_owned(),
         )]);
         let config = KeybindingConfig::from_overrides(overrides);
 
-        assert_eq!(config.binding(BindingId::CreateNote), "secondary-shift-n");
+        assert_eq!(config.binding(BindingId::CreateBlock), "secondary-shift-n");
     }
 
     #[test]
@@ -433,17 +433,17 @@ mod tests {
         };
 
         assert_eq!(
-            config.conflict(BindingId::CreateNote, "secondary-,"),
+            config.conflict(BindingId::CreateBlock, "secondary-,"),
             Some(BindingId::OpenSettings)
         );
     }
 
     #[test]
-    fn create_note_should_override_the_focused_editor_context() {
+    fn create_block_should_override_the_focused_editor_context() {
         use gpui::{KeyContext, Keymap};
         use gpui_component::input::Enter;
 
-        let shortcut = default_binding(BindingId::CreateNote);
+        let shortcut = default_binding(BindingId::CreateBlock);
         let keymap = Keymap::new(vec![
             KeyBinding::new(
                 shortcut,
@@ -453,7 +453,7 @@ mod tests {
                 },
                 Some(INPUT_CONTEXT),
             ),
-            key_binding(BindingId::CreateNote, shortcut),
+            key_binding(BindingId::CreateBlock, shortcut),
         ]);
         let Ok(app_context) = KeyContext::parse(SCRATCHPAD_CONTEXT) else {
             panic!("invalid app key context");
@@ -471,18 +471,18 @@ mod tests {
         assert!(
             matches
                 .first()
-                .is_some_and(|binding| binding.action().partial_eq(&CreateNote))
+                .is_some_and(|binding| binding.action().partial_eq(&CreateBlock))
         );
     }
 
     #[test]
-    fn note_start_should_override_the_editors_document_start_action() {
+    fn block_start_should_override_the_editors_document_start_action() {
         use gpui::{KeyContext, Keymap};
 
-        let shortcut = default_binding(BindingId::MoveToNoteStart);
+        let shortcut = default_binding(BindingId::MoveToBlockStart);
         let keymap = Keymap::new(vec![
             KeyBinding::new(shortcut, MoveToStart, Some(INPUT_CONTEXT)),
-            key_binding(BindingId::MoveToNoteStart, shortcut),
+            key_binding(BindingId::MoveToBlockStart, shortcut),
         ]);
         let Ok(input_context) = KeyContext::parse(INPUT_CONTEXT) else {
             panic!("invalid editor key context");
@@ -496,7 +496,7 @@ mod tests {
         assert!(
             matches
                 .first()
-                .is_some_and(|binding| binding.action().partial_eq(&MoveToNoteStart))
+                .is_some_and(|binding| binding.action().partial_eq(&MoveToBlockStart))
         );
     }
 }

@@ -27,7 +27,7 @@ use crate::{
 
 fn run() -> Result<()> {
     let store = Store::open_default().context("failed to open the Scratchpad database")?;
-    let notes = store.load().context("failed to load notes")?;
+    let blocks = store.load().context("failed to load blocks")?;
     let keybindings =
         KeybindingConfig::load(&store).context("failed to load keyboard shortcuts")?;
     let editor_preferences =
@@ -61,7 +61,7 @@ fn run() -> Result<()> {
             ..Default::default()
         };
 
-        let notes_for_window = notes.clone();
+        let blocks_for_window = blocks.clone();
         let store_for_window = store.clone();
         let keybindings_for_window = keybindings.clone();
         let editor_preferences_for_window = editor_preferences.clone();
@@ -69,7 +69,7 @@ fn run() -> Result<()> {
         if let Err(error) = cx.open_window(window_options, move |window, cx| {
             let view = cx.new(|cx| {
                 Scratchpad::new(
-                    notes_for_window,
+                    blocks_for_window,
                     store_for_window,
                     keybindings_for_window,
                     editor_preferences_for_window,
