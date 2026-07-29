@@ -658,37 +658,38 @@ fn render_editor_row(
                 .child(
                     v_flex()
                         .flex_1()
+                        .min_w_0()
                         .gap_1()
                         .child(div().text_sm().child(definition.title))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_xs()
+                                .whitespace_normal()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(definition.description),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(control)
-                        .when(!snapshot.is_default, |row| {
-                            row.child(
-                                Button::new(format!("reset-{}", id.storage_key()))
-                                    .ghost()
-                                    .with_size(options.size)
-                                    .label("Reset")
-                                    .disabled(options.disabled)
-                                    .on_click({
-                                        let view = view.clone();
-                                        move |_, window, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.reset_editor_preference(id, window, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                        }),
-                ),
+                .child(h_flex().flex_shrink_0().gap_2().child(control).when(
+                    !snapshot.is_default,
+                    |row| {
+                        row.child(
+                            Button::new(format!("reset-{}", id.storage_key()))
+                                .ghost()
+                                .with_size(options.size)
+                                .label("Reset")
+                                .disabled(options.disabled)
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.reset_editor_preference(id, window, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                    },
+                )),
         )
         .when_some(snapshot.error.clone(), |row, error| {
             row.child(div().text_xs().text_color(cx.theme().danger).child(error))
@@ -717,17 +718,21 @@ fn render_binding_row(
                 .child(
                     v_flex()
                         .flex_1()
+                        .min_w_0()
                         .gap_1()
                         .child(div().text_sm().child(definition.title))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_xs()
+                                .whitespace_normal()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(definition.description),
                         ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_2()
                         .child(
                             Button::new(format!("record-{}", id.storage_key()))

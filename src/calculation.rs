@@ -8,11 +8,11 @@ use fend_core::{Context as FendContext, ExchangeRateFnV2, ExchangeRateFnV2Option
 use gpui::{App, BorrowAppContext as _, Context, Entity, Global, HighlightStyle, Task, Window};
 use gpui_component::{
     ActiveTheme as _,
-    input::{CompletionProvider, InputState, Rope, TextDecoration},
+    input::{CompletionProvider, HoverProvider, InputState, Rope, RopeExt as _, TextDecoration},
 };
 use lsp_types::{
-    CompletionContext, CompletionResponse, InlineCompletionContext, InlineCompletionItem,
-    InlineCompletionResponse,
+    CompletionContext, CompletionResponse, Hover, HoverContents, InlineCompletionContext,
+    InlineCompletionItem, InlineCompletionResponse, MarkedString,
 };
 
 use crate::{
@@ -126,6 +126,29 @@ impl CompletionProvider for CalculationCompletionProvider {
 
     fn is_completion_trigger(&self, _: usize, _: &str, _: &mut Context<InputState>) -> bool {
         false
+    }
+}
+
+impl HoverProvider for CalculationCompletionProvider {
+    fn hover(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<Result<Option<Hover>>> {
+        let state = self.state.borrow();
+        let hover = state.enabled.then(|| {
+            let range = text.word_range(offset)?;
+            let document = text.to_string();
+            let (name, value) =
+                variable_value_at(&document, &range, &state.notes, state.rates.clone())?;
+            Some(Hover {
+                contents: HoverContents::Scalar(MarkedString::String(format!("{name} = {value}"))),
+                range: None,
+            })
+        });
+        Task::ready(Ok(hover.flatten()))
     }
 }
 
@@ -553,6 +576,47 @@ fn calculation_suggestion(
     Some(format!("{prefix}{}", value.get_main_result()))
 }
 
+fn variable_value_at(
+    document: &str,
+    word_range: &Range<usize>,
+    notes: &[Note],
+    rates: Arc<HashMap<String, f64>>,
+) -> Option<(String, String)> {
+    let note_layouts = layouts(document);
+    let note_index = note_layouts.iter().position(|layout| {
+        word_range.start >= layout.range.start && word_range.end <= layout.range.end
+    })?;
+    let note = notes.get(note_index)?;
+    if !supports_calculations(&note.syntax) {
+        return None;
+    }
+
+    let layout = &note_layouts[note_index];
+    let body = document.get(layout.range.clone())?;
+    let local_range = word_range.start.checked_sub(layout.range.start)?
+        ..word_range.end.checked_sub(layout.range.start)?;
+    if note.syntax == MARKDOWN_ID && is_inside_markdown_fence(body, local_range.start) {
+        return None;
+    }
+
+    let name = body.get(local_range)?;
+    if !is_identifier(name)
+        || !formula_lines(body)
+            .iter()
+            .filter_map(|formula| formula.assignment.as_deref())
+            .any(|defined| defined == name)
+    {
+        return None;
+    }
+
+    let mut context = context_with_assignments(body, rates);
+    let value = fend_core::evaluate(name, &mut context).ok()?;
+    if value.output_is_empty() {
+        return None;
+    }
+    Some((name.to_owned(), value.get_main_result().to_owned()))
+}
+
 fn is_inside_markdown_fence(body: &str, offset: usize) -> bool {
     body[..offset]
         .lines()
@@ -931,6 +995,47 @@ mod tests {
         let document = encode(&notes);
         let result =
             calculation_suggestion(&document, document.len(), &notes, Arc::new(HashMap::new()));
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn variable_hover_should_show_the_current_value_at_a_use() {
+        let body = "Airfare = $100\nTotal = Airfare * 2 =";
+        let start = body.len() - "Airfare * 2 =".len();
+        let result = variable_value_at(
+            body,
+            &(start..start + "Airfare".len()),
+            &[note(body, "text")],
+            Arc::new(HashMap::new()),
+        );
+
+        assert_eq!(result, Some(("Airfare".to_owned(), "$100".to_owned())));
+    }
+
+    #[test]
+    fn variable_hover_should_resolve_a_later_definition() {
+        let body = "Lodging = $300 x Days =\nDays = 3";
+        let start = "Lodging = $300 x ".len();
+        let result = variable_value_at(
+            body,
+            &(start..start + "Days".len()),
+            &[note(body, "markdown")],
+            Arc::new(HashMap::new()),
+        );
+
+        assert_eq!(result, Some(("Days".to_owned(), "3".to_owned())));
+    }
+
+    #[test]
+    fn variable_hover_should_ignore_code_notes() {
+        let body = "Price = 10";
+        let result = variable_value_at(
+            body,
+            &(0.."Price".len()),
+            &[note(body, "rust")],
+            Arc::new(HashMap::new()),
+        );
 
         assert_eq!(result, None);
     }

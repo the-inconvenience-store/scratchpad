@@ -5,8 +5,8 @@ use std::{
 
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Render, Styled as _, Subscription,
+    Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Root, Sizable as _, TITLE_BAR_HEIGHT, Theme, TitleBar,
@@ -22,6 +22,7 @@ use crate::{
     calculation::{
         CalculationCompletionProvider, CalculationState, ProtectedResult, calculation_snapshot,
     },
+    editor::PendingNoteBoundaryMove,
     editor_preferences::EditorPreferences,
     keybinds::{CreateNote, KeybindingConfig, SCRATCHPAD_CONTEXT},
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
@@ -34,7 +35,9 @@ use crate::{
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
 const MAX_DIRTY_AGE: Duration = Duration::from_secs(2);
-pub(crate) const LINE_NUMBER_GUTTER_WIDTH: f32 = 56.0;
+// gpui-component installs its hover popover after 150 ms without notifying the
+// editor to repaint. Refresh just after that delay so the new popover is shown.
+const HOVER_REPAINT_DELAY: Duration = Duration::from_millis(175);
 
 pub struct Scratchpad {
     pub(crate) editor: Entity<InputState>,
@@ -55,8 +58,10 @@ pub struct Scratchpad {
     pub(crate) calculation_results: Vec<ProtectedResult>,
     pub(crate) calculation_variables: Vec<std::ops::Range<usize>>,
     pub(crate) applying_calculation_update: bool,
+    pub(crate) pending_note_boundary_move: Option<PendingNoteBoundaryMove>,
     pub(crate) layout_refresh_pending: bool,
     pub(crate) last_viewport_width: Option<Pixels>,
+    hover_repaint_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -80,6 +85,7 @@ impl Scratchpad {
             calculation_rates,
         );
         let completion_provider_for_editor = calculation_completion_provider.clone();
+        let hover_provider_for_editor = calculation_completion_provider.clone();
         let editor_preferences_for_state = editor_preferences.clone();
         let editor = cx.new(|cx| {
             let mut editor = editor_preferences_for_state.configure(
@@ -90,6 +96,7 @@ impl Scratchpad {
                     .placeholder("Type code, notes, or anything else…"),
             );
             editor.lsp.completion_provider = Some(completion_provider_for_editor);
+            editor.lsp.hover_provider = Some(hover_provider_for_editor);
             editor
         });
         let calculation_decorations = editor.update(cx, |editor, cx| {
@@ -163,7 +170,13 @@ impl Scratchpad {
                     this.flush_now(cx);
                 }
             }),
-            cx.observe_in(&editor, window, |this, _, _, cx| {
+            cx.observe_in(&editor, window, |this, editor, _, cx| {
+                if this
+                    .pending_note_boundary_move
+                    .is_some_and(|pending| editor.read(cx).cursor() != pending.target)
+                {
+                    this.pending_note_boundary_move = None;
+                }
                 this.request_editor_layout_refresh();
                 cx.notify();
             }),
@@ -200,8 +213,10 @@ impl Scratchpad {
             calculation_results: Vec::new(),
             calculation_variables: Vec::new(),
             applying_calculation_update: false,
+            pending_note_boundary_move: None,
             layout_refresh_pending: true,
             last_viewport_width: None,
+            hover_repaint_task: None,
             _subscriptions,
         };
         scratchpad.schedule_spellcheck(cx);
@@ -211,6 +226,20 @@ impl Scratchpad {
 
     pub(crate) fn request_editor_layout_refresh(&mut self) {
         self.layout_refresh_pending = true;
+    }
+
+    fn repaint_editor_after_hover_delay(
+        &mut self,
+        _: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover_repaint_task.take();
+        let editor = self.editor.clone();
+        self.hover_repaint_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(HOVER_REPAINT_DELAY).await;
+            editor.update(cx, |_, cx| cx.notify());
+        }));
     }
 
     pub(crate) fn mark_dirty_and_schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -345,7 +374,8 @@ impl Render for Scratchpad {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
 
-        let (backgrounds, line_numbers) = self.visible_note_rows(cx);
+        let line_number_gutter_width = self.line_number_gutter_width(window, cx);
+        let (backgrounds, line_numbers) = self.visible_note_rows(line_number_gutter_width, cx);
         let active_note_index = note_index_at(&self.note_layouts, self.editor.read(cx).cursor())
             .unwrap_or_else(|| self.notes.len().saturating_sub(1));
         let syntax_selector = self.render_syntax_selector(active_note_index, cx);
@@ -360,6 +390,8 @@ impl Render for Scratchpad {
             .overflow_hidden()
             .bg(cx.theme().background)
             .capture_action(cx.listener(Self::create_note))
+            .capture_action(cx.listener(Self::move_to_note_start))
+            .capture_action(cx.listener(Self::move_to_note_end))
             .capture_action(cx.listener(Self::select_note_or_all))
             .child(
                 TitleBar::new().child(
@@ -390,13 +422,14 @@ impl Render for Scratchpad {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .on_mouse_move(cx.listener(Self::repaint_editor_after_hover_delay))
                     .children(backgrounds)
                     .child(
                         Input::new(&self.editor)
                             .appearance(false)
                             .bordered(false)
                             .focus_bordered(false)
-                            .pl(px(LINE_NUMBER_GUTTER_WIDTH))
+                            .pl(line_number_gutter_width)
                             .py_0()
                             .h_full(),
                     )

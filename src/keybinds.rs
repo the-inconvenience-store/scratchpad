@@ -4,7 +4,9 @@ use gpui::{
     Action as _, App, KeyBinding, Keystroke, Menu, MenuItem, OsAction, SystemMenuType, Unbind,
     actions,
 };
-use gpui_component::input::{Copy, Cut, Paste, Redo, Search, SelectAll, Undo};
+use gpui_component::input::{
+    Copy, Cut, MoveToEnd, MoveToStart, Paste, Redo, Search, SelectAll, Undo,
+};
 use thiserror::Error;
 
 use crate::store::{Store, StoreError};
@@ -12,13 +14,24 @@ use crate::store::{Store, StoreError};
 pub const SCRATCHPAD_CONTEXT: &str = "Scratchpad";
 const INPUT_CONTEXT: &str = "Input";
 
-actions!(scratchpad, [CreateNote, OpenSettings, QuitScratchpad]);
+actions!(
+    scratchpad,
+    [
+        CreateNote,
+        MoveToNoteStart,
+        MoveToNoteEnd,
+        OpenSettings,
+        QuitScratchpad
+    ]
+);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum BindingId {
     CreateNote,
     OpenSettings,
     QuitScratchpad,
+    MoveToNoteStart,
+    MoveToNoteEnd,
     SelectAll,
     Search,
     Undo,
@@ -54,6 +67,18 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
         category: "Application",
         title: "Quit Scratchpad",
         description: "Save pending changes and quit the application.",
+    },
+    BindingDefinition {
+        id: BindingId::MoveToNoteStart,
+        category: "Editor",
+        title: "Start of note / scratchpad",
+        description: "Move to the start of the active note; press again to move to the first note.",
+    },
+    BindingDefinition {
+        id: BindingId::MoveToNoteEnd,
+        category: "Editor",
+        title: "End of note / scratchpad",
+        description: "Move to the end of the active note; press again to move to the final note.",
     },
     BindingDefinition {
         id: BindingId::SelectAll,
@@ -162,6 +187,8 @@ impl BindingId {
             Self::CreateNote => "create_note",
             Self::OpenSettings => "open_settings",
             Self::QuitScratchpad => "quit_scratchpad",
+            Self::MoveToNoteStart => "move_to_note_start",
+            Self::MoveToNoteEnd => "move_to_note_end",
             Self::SelectAll => "select_all",
             Self::Search => "search",
             Self::Undo => "undo",
@@ -178,6 +205,19 @@ impl BindingId {
 }
 
 pub fn install(config: &KeybindingConfig, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new(
+            "cmd-up",
+            Unbind(MoveToStart.name().into()),
+            Some(INPUT_CONTEXT),
+        ),
+        KeyBinding::new(
+            "cmd-down",
+            Unbind(MoveToEnd.name().into()),
+            Some(INPUT_CONTEXT),
+        ),
+    ]);
     for definition in BINDING_DEFINITIONS {
         cx.bind_keys([key_binding(definition.id, config.binding(definition.id))]);
     }
@@ -250,6 +290,8 @@ fn default_binding(id: BindingId) -> &'static str {
         BindingId::CreateNote => "secondary-enter",
         BindingId::OpenSettings => "secondary-,",
         BindingId::QuitScratchpad => "secondary-q",
+        BindingId::MoveToNoteStart => "secondary-up",
+        BindingId::MoveToNoteEnd => "secondary-down",
         BindingId::SelectAll => "secondary-a",
         BindingId::Search => "secondary-f",
         BindingId::Undo => "secondary-z",
@@ -268,6 +310,8 @@ fn action_name(id: BindingId) -> &'static str {
         BindingId::CreateNote => CreateNote.name(),
         BindingId::OpenSettings => OpenSettings.name(),
         BindingId::QuitScratchpad => QuitScratchpad.name(),
+        BindingId::MoveToNoteStart => MoveToNoteStart.name(),
+        BindingId::MoveToNoteEnd => MoveToNoteEnd.name(),
         BindingId::SelectAll => SelectAll.name(),
         BindingId::Search => Search.name(),
         BindingId::Undo => Undo.name(),
@@ -281,7 +325,9 @@ fn action_name(id: BindingId) -> &'static str {
 fn context(id: BindingId) -> Option<&'static str> {
     match id {
         BindingId::CreateNote | BindingId::OpenSettings | BindingId::QuitScratchpad => None,
-        BindingId::SelectAll
+        BindingId::MoveToNoteStart
+        | BindingId::MoveToNoteEnd
+        | BindingId::SelectAll
         | BindingId::Search
         | BindingId::Undo
         | BindingId::Redo
@@ -305,6 +351,8 @@ fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
         BindingId::CreateNote => KeyBinding::new(binding, CreateNote, context(id)),
         BindingId::OpenSettings => KeyBinding::new(binding, OpenSettings, context(id)),
         BindingId::QuitScratchpad => KeyBinding::new(binding, QuitScratchpad, context(id)),
+        BindingId::MoveToNoteStart => KeyBinding::new(binding, MoveToNoteStart, context(id)),
+        BindingId::MoveToNoteEnd => KeyBinding::new(binding, MoveToNoteEnd, context(id)),
         BindingId::SelectAll => KeyBinding::new(binding, SelectAll, context(id)),
         BindingId::Search => KeyBinding::new(binding, Search, context(id)),
         BindingId::Undo => KeyBinding::new(binding, Undo, context(id)),
@@ -424,6 +472,31 @@ mod tests {
             matches
                 .first()
                 .is_some_and(|binding| binding.action().partial_eq(&CreateNote))
+        );
+    }
+
+    #[test]
+    fn note_start_should_override_the_editors_document_start_action() {
+        use gpui::{KeyContext, Keymap};
+
+        let shortcut = default_binding(BindingId::MoveToNoteStart);
+        let keymap = Keymap::new(vec![
+            KeyBinding::new(shortcut, MoveToStart, Some(INPUT_CONTEXT)),
+            key_binding(BindingId::MoveToNoteStart, shortcut),
+        ]);
+        let Ok(input_context) = KeyContext::parse(INPUT_CONTEXT) else {
+            panic!("invalid editor key context");
+        };
+        let Ok(keystroke) = Keystroke::parse(shortcut) else {
+            panic!("invalid default shortcut");
+        };
+        let (matches, pending) = keymap.bindings_for_input(&[keystroke], &[input_context]);
+
+        assert!(!pending);
+        assert!(
+            matches
+                .first()
+                .is_some_and(|binding| binding.action().partial_eq(&MoveToNoteStart))
         );
     }
 }

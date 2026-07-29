@@ -1,6 +1,6 @@
 use gpui::{
-    App, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    App, Context, Entity, Font, IntoElement, ParentElement as _, Pixels, Styled as _, TextRun,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, RopeExt as _, TITLE_BAR_HEIGHT,
@@ -10,11 +10,26 @@ use gpui_component::{
 use ropey::Rope;
 
 use crate::{
-    app::{LINE_NUMBER_GUTTER_WIDTH, Scratchpad},
-    keybinds::CreateNote,
+    app::Scratchpad,
+    keybinds::{CreateNote, MoveToNoteEnd, MoveToNoteStart},
     language::{PLAIN_TEXT_ID, detect_syntax, syntax_by_id},
     model::{Note, NoteLayout, decode, encode, insert_note_after, layouts, note_index_at},
 };
+
+const LINE_NUMBER_HORIZONTAL_INSET: Pixels = px(8.0);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NoteBoundaryDirection {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingNoteBoundaryMove {
+    direction: NoteBoundaryDirection,
+    note_index: usize,
+    pub(crate) target: usize,
+}
 
 impl Scratchpad {
     pub(crate) fn editor_changed(
@@ -23,6 +38,7 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_note_boundary_move = None;
         let value = editor.read(cx).value();
         let previous_document = encode(&self.notes);
         let applying_calculation_update = self.applying_calculation_update;
@@ -81,6 +97,7 @@ impl Scratchpad {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
+        self.pending_note_boundary_move = None;
         let cursor = self.editor.read(cx).cursor();
         let active = note_index_at(&self.note_layouts, cursor)
             .unwrap_or_else(|| self.notes.len().saturating_sub(1));
@@ -107,12 +124,50 @@ impl Scratchpad {
         cx.notify();
     }
 
+    pub(crate) fn move_to_note_start(
+        &mut self,
+        _: &MoveToNoteStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_to_note_boundary(NoteBoundaryDirection::Start, cx);
+    }
+
+    pub(crate) fn move_to_note_end(
+        &mut self,
+        _: &MoveToNoteEnd,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_to_note_boundary(NoteBoundaryDirection::End, cx);
+    }
+
+    fn move_to_note_boundary(&mut self, direction: NoteBoundaryDirection, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let cursor = self.editor.read(cx).cursor();
+        let document_len = self.editor.read(cx).value().len();
+        let Some((target, pending)) = note_boundary_destination(
+            cursor,
+            &self.note_layouts,
+            document_len,
+            direction,
+            self.pending_note_boundary_move,
+        ) else {
+            return;
+        };
+        self.pending_note_boundary_move = pending;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(target..target, cx);
+        });
+    }
+
     pub(crate) fn select_note_or_all(
         &mut self,
         _: &SelectAll,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_note_boundary_move = None;
         let (cursor, selected, document_len) = {
             let editor = self.editor.read(cx);
             (
@@ -184,6 +239,7 @@ impl Scratchpad {
 
     pub(crate) fn visible_note_rows(
         &self,
+        gutter_width: Pixels,
         cx: &App,
     ) -> (Vec<gpui::AnyElement>, Vec<gpui::AnyElement>) {
         let editor = self.editor.read(cx);
@@ -234,13 +290,14 @@ impl Scratchpad {
                         .absolute()
                         .left_0()
                         .top(top)
-                        .w(px(LINE_NUMBER_GUTTER_WIDTH))
+                        .w(gutter_width)
                         .h(line_number_height)
-                        .pr_3()
+                        .pr(LINE_NUMBER_HORIZONTAL_INSET)
                         .flex()
                         .items_center()
                         .justify_end()
-                        .text_sm()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(cx.theme().mono_font_size)
                         .text_color(cx.theme().muted_foreground)
                         .child((row - note.start_row + 1).to_string())
                         .into_any_element(),
@@ -249,6 +306,29 @@ impl Scratchpad {
         }
 
         (backgrounds, line_numbers)
+    }
+
+    pub(crate) fn line_number_gutter_width(&self, window: &mut Window, cx: &App) -> Pixels {
+        let label = largest_line_number(&self.note_layouts).to_string();
+        let font = Font {
+            family: cx.theme().mono_font_family.clone(),
+            ..window.text_style().font()
+        };
+        let shaped = window.text_system().shape_line(
+            label.clone().into(),
+            cx.theme().mono_font_size,
+            &[TextRun {
+                len: label.len(),
+                font,
+                color: cx.theme().muted_foreground,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+
+        shaped.width + LINE_NUMBER_HORIZONTAL_INSET * 2.0
     }
 
     pub(crate) fn detect_automatic_syntaxes(notes: &mut [Note]) {
@@ -292,5 +372,135 @@ impl Scratchpad {
         }
 
         decorations
+    }
+}
+
+fn note_boundary_destination(
+    cursor: usize,
+    layouts: &[NoteLayout],
+    document_len: usize,
+    direction: NoteBoundaryDirection,
+    pending: Option<PendingNoteBoundaryMove>,
+) -> Option<(usize, Option<PendingNoteBoundaryMove>)> {
+    let note_index = note_index_at(layouts, cursor)?;
+    let note = layouts.get(note_index)?;
+    let note_target = match direction {
+        NoteBoundaryDirection::Start => note.range.start,
+        NoteBoundaryDirection::End => note.range.end,
+    };
+    let is_second_press = pending.is_some_and(|pending| {
+        pending.direction == direction
+            && pending.note_index == note_index
+            && pending.target == cursor
+    });
+    if is_second_press {
+        let document_target = match direction {
+            NoteBoundaryDirection::Start => 0,
+            NoteBoundaryDirection::End => document_len,
+        };
+        Some((document_target, None))
+    } else {
+        Some((
+            note_target,
+            Some(PendingNoteBoundaryMove {
+                direction,
+                note_index,
+                target: note_target,
+            }),
+        ))
+    }
+}
+
+fn largest_line_number(note_layouts: &[NoteLayout]) -> usize {
+    note_layouts
+        .iter()
+        .map(|layout| layout.row_count)
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn largest_line_number_should_use_the_longest_note() {
+        let mut layouts = layouts();
+        layouts[1].row_count = 12;
+
+        assert_eq!(largest_line_number(&layouts), 12);
+    }
+
+    fn layouts() -> Vec<NoteLayout> {
+        vec![
+            NoteLayout {
+                range: 0..10,
+                start_row: 0,
+                row_count: 1,
+            },
+            NoteLayout {
+                range: 14..30,
+                start_row: 2,
+                row_count: 1,
+            },
+            NoteLayout {
+                range: 34..48,
+                start_row: 4,
+                row_count: 1,
+            },
+        ]
+    }
+
+    #[test]
+    fn move_to_start_should_target_the_active_note_on_first_press() {
+        let result =
+            note_boundary_destination(22, &layouts(), 48, NoteBoundaryDirection::Start, None);
+
+        assert_eq!(result.map(|(target, _)| target), Some(14));
+    }
+
+    #[test]
+    fn move_to_start_should_target_the_document_on_second_press() {
+        let pending = PendingNoteBoundaryMove {
+            direction: NoteBoundaryDirection::Start,
+            note_index: 1,
+            target: 14,
+        };
+        let result = note_boundary_destination(
+            14,
+            &layouts(),
+            48,
+            NoteBoundaryDirection::Start,
+            Some(pending),
+        );
+
+        assert_eq!(result, Some((0, None)));
+    }
+
+    #[test]
+    fn move_to_end_should_target_the_active_note_on_first_press() {
+        let result =
+            note_boundary_destination(22, &layouts(), 48, NoteBoundaryDirection::End, None);
+
+        assert_eq!(result.map(|(target, _)| target), Some(30));
+    }
+
+    #[test]
+    fn move_to_end_should_target_the_document_on_second_press() {
+        let pending = PendingNoteBoundaryMove {
+            direction: NoteBoundaryDirection::End,
+            note_index: 1,
+            target: 30,
+        };
+        let result = note_boundary_destination(
+            30,
+            &layouts(),
+            48,
+            NoteBoundaryDirection::End,
+            Some(pending),
+        );
+
+        assert_eq!(result, Some((48, None)));
     }
 }
