@@ -21,6 +21,7 @@ use crate::{
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
     model::{Note, NoteLayout, encode, layouts, note_index_at},
     settings::{SettingsView, register_settings_launcher},
+    spellcheck::SpellcheckPreference,
     store::Store,
     theme_preferences::ThemePreference,
 };
@@ -32,12 +33,15 @@ pub(crate) const LINE_NUMBER_GUTTER_WIDTH: f32 = 56.0;
 pub struct Scratchpad {
     pub(crate) editor: Entity<InputState>,
     pub(crate) syntax_decorations: TextDecorationCollection,
+    pub(crate) spellcheck_decorations: TextDecorationCollection,
     pub(crate) syntax_styles: Vec<Vec<TextDecoration>>,
     pub(crate) notes: Vec<Note>,
     pub(crate) note_layouts: Vec<NoteLayout>,
     store: Store,
     dirty_since: Option<Instant>,
     save_task: Option<Task<()>>,
+    pub(crate) spellcheck_enabled: bool,
+    pub(crate) spellcheck_task: Option<Task<()>>,
     pub(crate) layout_refresh_pending: bool,
     pub(crate) last_viewport_width: Option<Pixels>,
     _subscriptions: Vec<Subscription>,
@@ -69,6 +73,9 @@ impl Scratchpad {
         let syntax_decorations = editor.update(cx, |editor, cx| {
             editor.create_decorations_collection(Vec::new(), cx)
         });
+        let spellcheck_decorations = editor.update(cx, |editor, cx| {
+            editor.create_decorations_collection(Vec::new(), cx)
+        });
         let syntax_styles = notes
             .iter()
             .map(|note| Self::build_note_syntax_styles(note, cx))
@@ -91,7 +98,12 @@ impl Scratchpad {
         register_settings_launcher(cx.entity_id(), settings.clone(), cx);
 
         let quit_store = store.clone();
+        let spellcheck_enabled = cx.global::<SpellcheckPreference>().enabled;
         let _subscriptions = vec![
+            cx.observe_global::<SpellcheckPreference>(|this, cx| {
+                this.spellcheck_enabled = cx.global::<SpellcheckPreference>().enabled;
+                this.schedule_spellcheck(cx);
+            }),
             cx.observe_global::<Theme>(|this, cx| {
                 this.syntax_styles = this
                     .notes
@@ -99,6 +111,7 @@ impl Scratchpad {
                     .map(|note| Self::build_note_syntax_styles(note, cx))
                     .collect();
                 this.refresh_syntax_decorations(cx);
+                this.schedule_spellcheck(cx);
                 cx.notify();
             }),
             cx.subscribe_in(
@@ -133,19 +146,24 @@ impl Scratchpad {
         let focus_handle = editor.focus_handle(cx);
         window.defer(cx, move |window, cx| focus_handle.focus(window, cx));
 
-        Self {
+        let mut scratchpad = Self {
             editor,
             syntax_decorations,
+            spellcheck_decorations,
             syntax_styles,
             notes,
             note_layouts,
             store,
             dirty_since: None,
             save_task: None,
+            spellcheck_enabled,
+            spellcheck_task: None,
             layout_refresh_pending: true,
             last_viewport_width: None,
             _subscriptions,
-        }
+        };
+        scratchpad.schedule_spellcheck(cx);
+        scratchpad
     }
 
     pub(crate) fn request_editor_layout_refresh(&mut self) {

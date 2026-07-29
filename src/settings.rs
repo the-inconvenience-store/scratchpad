@@ -20,6 +20,7 @@ use crate::{
         self, BINDING_DEFINITIONS, BindingDefinition, BindingId, KeybindingConfig, OpenSettings,
         definition_categories, display_binding,
     },
+    spellcheck::set_spellcheck_enabled,
     store::Store,
     theme_preferences::{DEFAULT_THEME_NAME, ThemePreference, available_theme_names},
 };
@@ -76,6 +77,13 @@ const TAB_WIDTHS: &[usize] = &[2, 4, 8];
 const SCROLL_MARGINS: &[usize] = &[0, 2, 4, 8, 12];
 const CURSOR_MARGINS: &[usize] = &[0, 1, 2, 4, 8];
 const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
+    EditorSettingDefinition {
+        id: EditorPreferenceId::Spellcheck,
+        group: "Writing",
+        title: "Spellcheck",
+        description: "Underline possible misspellings in Plain Text and Markdown notes.",
+        control: EditorControl::Toggle,
+    },
     EditorSettingDefinition {
         id: EditorPreferenceId::Replaceable,
         group: "Search",
@@ -234,7 +242,7 @@ impl SettingsView {
                 .title("Color theme")
                 .items([theme_setting_item(self.theme_row_snapshot(cx), &view)]),
         ];
-        let editor_groups = ["Search", "Display", "Indentation", "Scrolling"]
+        let editor_groups = ["Writing", "Search", "Display", "Indentation", "Scrolling"]
             .into_iter()
             .map(|group| {
                 SettingGroup::new().title(group).items(
@@ -383,6 +391,9 @@ impl SettingsView {
             Ok(()) => {
                 self.editor_preferences = next;
                 self.editor_error = None;
+                if id == EditorPreferenceId::Spellcheck {
+                    set_spellcheck_enabled(self.editor_preferences.spellcheck, cx);
+                }
                 let preferences = self.editor_preferences.clone();
                 self.editor.update(cx, |state, cx| {
                     preferences.apply_live(state, window, cx);

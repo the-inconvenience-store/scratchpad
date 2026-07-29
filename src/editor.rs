@@ -41,6 +41,7 @@ impl Scratchpad {
             }
         }
         self.refresh_syntax_decorations(cx);
+        self.schedule_spellcheck(cx);
         self.mark_dirty_and_schedule_save(cx);
         self.request_editor_layout_refresh();
         cx.notify();
@@ -72,6 +73,7 @@ impl Scratchpad {
             editor.focus(window, cx);
         });
         self.refresh_syntax_decorations(cx);
+        self.schedule_spellcheck(cx);
         self.mark_dirty_and_schedule_save(cx);
         self.request_editor_layout_refresh();
         cx.notify();
@@ -120,6 +122,7 @@ impl Scratchpad {
         note.syntax_manually_selected = true;
         self.syntax_styles[note_index] = Self::build_note_syntax_styles(note, cx);
         self.refresh_syntax_decorations(cx);
+        self.schedule_spellcheck(cx);
         self.mark_dirty_and_schedule_save(cx);
         cx.notify();
     }
@@ -137,6 +140,7 @@ impl Scratchpad {
         note.syntax = detect_syntax(&note.body).id.to_owned();
         self.syntax_styles[note_index] = Self::build_note_syntax_styles(note, cx);
         self.refresh_syntax_decorations(cx);
+        self.schedule_spellcheck(cx);
         self.mark_dirty_and_schedule_save(cx);
         cx.notify();
     }

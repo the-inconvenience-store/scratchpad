@@ -11,6 +11,7 @@ directories = "6.0"
 gpui = { git = "https://github.com/zed-industries/zed" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "runtime_shaders"] }
 gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "f07891005fd9db2daace3fe6a1f1e4b57e70e96c", features = ["tree-sitter-languages"] }
+os-spellcheck = { git = "https://github.com/packetThrower/zorite", package = "os-spellcheck" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 ropey = { version = "=2.0.0-beta.1", features = ["metric_lines_lf", "metric_utf16"] }
 thiserror = "2.0"

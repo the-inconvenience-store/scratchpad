@@ -5,6 +5,7 @@ mod keybinds;
 mod language;
 mod model;
 mod settings;
+mod spellcheck;
 mod store;
 mod theme_preferences;
 
@@ -17,6 +18,7 @@ use crate::{
     editor_preferences::EditorPreferences,
     keybinds::{KeybindingConfig, QuitScratchpad},
     settings::install_settings_action,
+    spellcheck::install_spellcheck_preference,
     store::Store,
     theme_preferences::{ThemePreference, install_bundled_themes},
 };
@@ -33,6 +35,7 @@ fn run() -> Result<()> {
 
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        install_spellcheck_preference(editor_preferences.spellcheck, cx);
         if let Err(error) = install_bundled_themes(cx) {
             eprintln!("failed to load bundled themes: {error:#}");
         }
