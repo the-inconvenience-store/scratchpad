@@ -1,4 +1,112 @@
-# Scratchpad contributor guidance
+# Scratchpad
+
+## What this project is
+
+Scratchpad is a small, keyboard-first macOS application for quickly writing
+Rust, other programming languages, Markdown, and plain text. It is built with
+Rust, GPUI, GPUI Component, and SQLite.
+
+The app presents an ordered collection of independently styled blocks through
+one continuous code editor. Blocks have their own line numbering, syntax,
+spellcheck and inline-calculation behavior, while selection and cursor movement
+can cross block boundaries.
+
+There is no explicit save command. Changes are persisted automatically to a
+local SQLite database using a bounded debounce, with additional flushes when
+the window loses focus and when the application quits.
+
+Only macOS builds are currently required. Code and configurable keybindings
+should continue to use GPUI's platform-neutral modifier conventions so Windows
+and Linux can be supported later.
+
+## Main dependencies
+
+- `gpui`: application, window, input, and rendering framework.
+- `gpui-component`: code editor, settings UI, themes, and other controls.
+- `rusqlite`: local persistence using bundled SQLite.
+- `os-spellcheck`: spellchecking for Plain Text and Markdown blocks.
+- `fend-core`, `betlang`, and `numbat-exchange-rates`: inline calculations,
+  formulas, units, and currency conversion.
+
+## Repository layout
+
+- `src/main.rs`: application startup, globals, native window, and menu setup.
+- `src/app.rs`: top-level `Scratchpad` state, rendering, autosave scheduling,
+  toolbar, and integration between editor features.
+- `src/model.rs`: `Block`, block serialization, invisible block boundaries, and
+  document layouts.
+- `src/editor.rs`: block creation, selection, navigation, gutter rendering, and
+  syntax decorations.
+- `src/keybinds.rs`: actions, default and configurable bindings, native menus,
+  validation, and binding display.
+- `src/settings.rs`: settings window and its pages and controls.
+- `src/editor_preferences.rs`: persisted editor feature preferences.
+- `src/theme_preferences.rs`: theme registration and persistence.
+- `src/language.rs`: supported syntax definitions and automatic detection.
+- `src/calculation.rs`: inline calculation completions, variables, protected
+  results, and hover values.
+- `src/spellcheck.rs`: spellcheck preference and diagnostic decorations.
+- `src/store.rs`: SQLite schema, reads, writes, and compatibility migrations.
+- `themes/`: bundled GPUI Component themes.
+- `.agents/skills/`: project-specific GPUI and Rust implementation guidance.
+
+## Commands
+
+Run the application:
+
+```sh
+cargo run
+```
+
+Format the code:
+
+```sh
+cargo fmt --all
+```
+
+Check formatting without modifying files:
+
+```sh
+cargo fmt --all -- --check
+```
+
+Run the test suite:
+
+```sh
+cargo test --all-targets
+```
+
+Run the configured lints:
+
+```sh
+cargo clippy --all-targets --all-features -- -D warnings
+```
+
+Before handing off a code change, run the formatting check, tests, Clippy, and
+`git diff --check`. Add focused unit tests for model, persistence, calculation,
+or keybinding behavior when changing those areas.
+
+## Development conventions
+
+- Read and follow the applicable project skills before changing GPUI,
+  GPUI Component, or Rust code:
+  - `.agents/skills/gpui/`
+  - `.agents/skills/gpui-component/`
+  - `.agents/skills/rust-best-practices/`
+- Do not use Superbeads skills or the `beads`/`bd` CLI in this repository.
+- Preserve user data and stored preferences. Schema, database filename, or
+  persistence-key changes require a tested compatibility migration.
+- Keep block boundaries structural. Editing boundary-adjacent text must not
+  merge blocks, and creating a block must not insert an editable extra line.
+- Use GPUI's `secondary` modifier for Command on macOS and Control on Windows
+  and Linux. Do not hard-code macOS-only shortcuts unless the behavior is
+  genuinely platform-specific.
+- Put every configurable editor behavior in Settings and persist it through the
+  existing preference system.
+- Theme-aware colors must come from the active GPUI Component theme rather than
+  fixed light or dark values.
+- Avoid `unwrap` and `expect` in production code; the crate denies both through
+  its Clippy configuration. Unsafe code is forbidden.
 
 ## Glossary
 
@@ -7,6 +115,8 @@
   tests, persistence schema, and user-facing copy.
 - **Scratchpad**: The ordered collection of blocks presented as one continuous
   editor.
+- **Document**: The encoded text presented to the shared editor. It contains all
+  blocks and internal, non-user-editable block separators.
 - **Note**: Generic prose only when it does not refer to a Scratchpad block, such
   as third-party syntax metadata or example text. Do not use “note” as a synonym
   for the app's `Block` concept.
