@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -56,6 +57,7 @@ pub struct Scratchpad {
     pub(crate) switching_document: bool,
     pub(crate) store: Store,
     pub(crate) dirty_since: Option<Instant>,
+    pub(crate) dirty_block_ids: BTreeSet<i64>,
     pub(crate) save_task: Option<Task<()>>,
     pub(crate) spellcheck_enabled: bool,
     pub(crate) spellcheck_task: Option<Task<()>>,
@@ -209,9 +211,12 @@ impl Scratchpad {
             cx.on_app_quit(move |this, cx| {
                 let store = quit_store.clone();
                 let blocks = this.blocks.clone();
+                let changed_block_count = this.changed_block_count();
                 let document_id = this.active_document_id;
                 cx.background_executor().spawn(async move {
-                    if let Err(error) = store.save_document(document_id, blocks) {
+                    if let Err(error) =
+                        store.save_document(document_id, blocks, changed_block_count)
+                    {
                         eprintln!("Scratchpad final save failed: {error}");
                     }
                 })
@@ -235,6 +240,7 @@ impl Scratchpad {
             switching_document: false,
             store,
             dirty_since: None,
+            dirty_block_ids: BTreeSet::new(),
             save_task: None,
             spellcheck_enabled,
             spellcheck_task: None,
@@ -285,6 +291,15 @@ impl Scratchpad {
         self.schedule_save(cx);
     }
 
+    pub(crate) fn changed_block_count(&self) -> usize {
+        self.dirty_block_ids.len()
+            + self
+                .blocks
+                .iter()
+                .filter(|block| block.id.is_none())
+                .count()
+    }
+
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         let dirty_since = *self.dirty_since.get_or_insert_with(Instant::now);
         let delay = if dirty_since.elapsed() >= MAX_DIRTY_AGE {
@@ -294,18 +309,21 @@ impl Scratchpad {
         };
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let Ok((store, document_id, blocks)) = this.update(cx, |this, _| {
-                (
-                    this.store.clone(),
-                    this.active_document_id,
-                    this.blocks.clone(),
-                )
-            }) else {
+            let Ok((store, document_id, blocks, changed_block_count)) =
+                this.update(cx, |this, _| {
+                    (
+                        this.store.clone(),
+                        this.active_document_id,
+                        this.blocks.clone(),
+                        this.changed_block_count(),
+                    )
+                })
+            else {
                 return;
             };
             let result = cx
                 .background_executor()
-                .spawn(async move { store.save_document(document_id, blocks) })
+                .spawn(async move { store.save_document(document_id, blocks, changed_block_count) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -314,6 +332,7 @@ impl Scratchpad {
                         if this.active_document_id == document_id {
                             this.blocks = saved;
                             this.dirty_since = None;
+                            this.dirty_block_ids.clear();
                         }
                     }
                     Err(error) => eprintln!("Scratchpad save failed: {error}"),
@@ -330,11 +349,12 @@ impl Scratchpad {
         self.save_task.take();
         let store = self.store.clone();
         let blocks = self.blocks.clone();
+        let changed_block_count = self.changed_block_count();
         let document_id = self.active_document_id;
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { store.save_document(document_id, blocks) })
+                .spawn(async move { store.save_document(document_id, blocks, changed_block_count) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
@@ -342,6 +362,7 @@ impl Scratchpad {
                         if this.active_document_id == document_id {
                             this.blocks = saved;
                             this.dirty_since = None;
+                            this.dirty_block_ids.clear();
                         }
                     }
                     Err(error) => eprintln!("Scratchpad save failed: {error}"),

@@ -84,6 +84,12 @@ impl Scratchpad {
                 block.syntax = detect_syntax(&block.body).id.to_owned();
             }
         }
+        self.dirty_block_ids.extend(
+            blocks
+                .iter()
+                .zip(&synced.changed)
+                .filter_map(|(block, changed)| changed.then_some(block.id).flatten()),
+        );
         self.blocks = blocks;
         self.editor_document = value.clone();
         self.block_layouts = synced.layouts;
@@ -195,6 +201,8 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dirty_block_ids
+            .extend(self.blocks.iter().filter_map(|block| block.id));
         let document: gpui::SharedString = encode(&self.blocks).into();
         self.block_layouts = layouts(&document);
         let target = self
@@ -298,6 +306,9 @@ impl Scratchpad {
         let Some(block) = self.blocks.get_mut(block_index) else {
             return;
         };
+        if let Some(block_id) = block.id {
+            self.dirty_block_ids.insert(block_id);
+        }
         block.syntax = syntax_by_id(syntax_id).id.to_owned();
         block.syntax_manually_selected = true;
         self.syntax_styles[block_index] = Self::build_block_syntax_styles(block, cx);
@@ -317,6 +328,9 @@ impl Scratchpad {
         let Some(block) = self.blocks.get_mut(block_index) else {
             return;
         };
+        if let Some(block_id) = block.id {
+            self.dirty_block_ids.insert(block_id);
+        }
         block.syntax_manually_selected = false;
         block.syntax = detect_syntax(&block.body).id.to_owned();
         self.syntax_styles[block_index] = Self::build_block_syntax_styles(block, cx);

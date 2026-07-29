@@ -367,8 +367,9 @@ fn seed_documents(store: &Store, scenario: &Scenario) -> Result<Vec<(i64, Vec<Bl
             let blocks = (0..scenario.blocks_per_document)
                 .map(|block_index| seed_block(scenario, document_index, block_index))
                 .collect::<Vec<_>>();
+            let changed_block_count = blocks.len();
             let saved = store
-                .save_document(document_id, blocks)
+                .save_document(document_id, blocks, changed_block_count)
                 .context("could not seed a benchmark document")?;
             Ok((document_id, saved))
         })
@@ -428,7 +429,7 @@ fn run_usage(
         if counters.edits.is_multiple_of(scenario.save_every_edits) {
             counters.logical_bytes_written += encoded.len() as u64;
             *blocks = store
-                .save_document(*document_id, std::mem::take(blocks))
+                .save_document(*document_id, std::mem::take(blocks), 1)
                 .context("could not save a benchmark edit")?;
             counters.saves += 1;
         }
@@ -446,7 +447,7 @@ fn run_usage(
         let encoded = encode(blocks);
         counters.logical_bytes_written += encoded.len() as u64;
         *blocks = store
-            .save_document(*document_id, std::mem::take(blocks))
+            .save_document(*document_id, std::mem::take(blocks), 1)
             .context("could not perform the final benchmark flush")?;
         counters.saves += 1;
     }
@@ -477,7 +478,7 @@ fn run_persistence(
 
         let save_started = Instant::now();
         *blocks = store
-            .save_document(*document_id, std::mem::take(blocks))
+            .save_document(*document_id, std::mem::take(blocks), changed_blocks)
             .context("could not save a persistence benchmark operation")?;
         counters
             .operation_latencies_us

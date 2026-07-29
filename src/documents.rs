@@ -411,6 +411,7 @@ impl Scratchpad {
         if was_active {
             self.save_task.take();
             self.dirty_since = None;
+            self.dirty_block_ids.clear();
         }
         if let Err(error) = self.store.delete_document(document_id) {
             eprintln!("Could not delete document: {error}");
@@ -463,6 +464,7 @@ impl Scratchpad {
         self.switching_document = false;
         self.pending_block_boundary_move = None;
         self.dirty_since = None;
+        self.dirty_block_ids.clear();
         self.save_task.take();
         self.clear_calculations(cx);
         self.refresh_syntax_decorations(cx);
@@ -475,10 +477,15 @@ impl Scratchpad {
     fn save_active_document(&mut self) {
         self.save_task.take();
         let blocks = self.blocks.clone();
-        match self.store.save_document(self.active_document_id, blocks) {
+        let changed_block_count = self.changed_block_count();
+        match self
+            .store
+            .save_document(self.active_document_id, blocks, changed_block_count)
+        {
             Ok(saved) => {
                 self.blocks = saved;
                 self.dirty_since = None;
+                self.dirty_block_ids.clear();
             }
             Err(error) => eprintln!("Scratchpad save failed: {error}"),
         }

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -13,6 +13,7 @@ use crate::{documents::Document, model::Block};
 
 const DATABASE_FILENAME: &str = "blocks.sqlite3";
 const LEGACY_DATABASE_FILENAME: &str = "notes.sqlite3";
+const BULK_SAVE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -130,13 +131,15 @@ impl Store {
     #[cfg(test)]
     pub fn save(&self, blocks: Vec<Block>) -> Result<Vec<Block>, StoreError> {
         let document_id = self.active_document_id()?;
-        self.save_document(document_id, blocks)
+        let changed_block_count = blocks.len();
+        self.save_document(document_id, blocks, changed_block_count)
     }
 
     pub fn save_document(
         &self,
         document_id: i64,
         mut blocks: Vec<Block>,
+        changed_block_count: usize,
     ) -> Result<Vec<Block>, StoreError> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
@@ -156,29 +159,34 @@ impl Store {
             })
         });
 
-        if positions_changed {
-            transaction.execute(
-                "UPDATE blocks SET position = -position - 1 WHERE document_id = ?1",
-                [document_id],
-            )?;
-        }
-
-        for (position, block) in blocks.iter_mut().enumerate() {
-            if block
-                .id
-                .is_some_and(|id| existing_positions.remove(&id).is_some())
-            {
-                update_block(&transaction, document_id, position, block)?;
-            } else {
-                block.id = Some(insert_block(&transaction, document_id, position, block)?);
+        if should_bulk_save(&blocks, changed_block_count, positions_changed) {
+            replace_blocks(&transaction, document_id, &mut blocks, &existing_positions)?;
+        } else {
+            if positions_changed {
+                transaction.execute(
+                    "UPDATE blocks SET position = -position - 1 WHERE document_id = ?1",
+                    [document_id],
+                )?;
             }
-        }
 
-        for block_id in existing_positions.keys() {
-            transaction.execute(
-                "DELETE FROM blocks WHERE id = ?1 AND document_id = ?2",
-                params![block_id, document_id],
-            )?;
+            for (position, block) in blocks.iter_mut().enumerate() {
+                if block
+                    .id
+                    .is_some_and(|id| existing_positions.remove(&id).is_some())
+                {
+                    update_block(&transaction, document_id, position, block)?;
+                } else {
+                    block.id = None;
+                    block.id = Some(insert_block(&transaction, document_id, position, block)?);
+                }
+            }
+
+            for block_id in existing_positions.keys() {
+                transaction.execute(
+                    "DELETE FROM blocks WHERE id = ?1 AND document_id = ?2",
+                    params![block_id, document_id],
+                )?;
+            }
         }
         transaction.execute(
             "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
@@ -457,9 +465,10 @@ fn insert_block(
 ) -> Result<i64, rusqlite::Error> {
     transaction.execute(
         "INSERT INTO blocks
-            (document_id, position, body, syntax, syntax_manually_selected, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
+            (id, document_id, position, body, syntax, syntax_manually_selected, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())",
         params![
+            block.id,
             document_id,
             position as i64,
             block.body,
@@ -468,7 +477,44 @@ fn insert_block(
         ],
     )?;
 
-    Ok(transaction.last_insert_rowid())
+    Ok(block.id.unwrap_or_else(|| transaction.last_insert_rowid()))
+}
+
+fn replace_blocks(
+    transaction: &Transaction<'_>,
+    document_id: i64,
+    blocks: &mut [Block],
+    existing_positions: &BTreeMap<i64, i64>,
+) -> Result<(), rusqlite::Error> {
+    let mut retained_ids = BTreeSet::new();
+    for block in blocks.iter_mut() {
+        if !block
+            .id
+            .is_some_and(|id| existing_positions.contains_key(&id) && retained_ids.insert(id))
+        {
+            block.id = None;
+        }
+    }
+
+    transaction.execute("DELETE FROM blocks WHERE document_id = ?1", [document_id])?;
+    for (position, block) in blocks.iter_mut().enumerate() {
+        block.id = Some(insert_block(transaction, document_id, position, block)?);
+    }
+    Ok(())
+}
+
+fn should_bulk_save(blocks: &[Block], changed_block_count: usize, positions_changed: bool) -> bool {
+    let document_bytes = blocks
+        .iter()
+        .map(|block| block.body.len())
+        .fold(0_usize, usize::saturating_add);
+    let effective_changes = if positions_changed {
+        blocks.len()
+    } else {
+        changed_block_count.min(blocks.len())
+    };
+
+    document_bytes <= BULK_SAVE_MAX_BYTES && effective_changes.saturating_mul(2) > blocks.len()
 }
 
 fn update_block(
@@ -606,11 +652,13 @@ mod tests {
             syntax_manually_selected: true,
         }];
 
+        let first_changed_block_count = first_blocks.len();
         store
-            .save_document(first, first_blocks)
+            .save_document(first, first_blocks, first_changed_block_count)
             .unwrap_or_else(|error| panic!("first document should save: {error}"));
+        let second_changed_block_count = second_blocks.len();
         store
-            .save_document(second.id, second_blocks)
+            .save_document(second.id, second_blocks, second_changed_block_count)
             .unwrap_or_else(|error| panic!("second document should save: {error}"));
 
         assert_eq!(
@@ -715,6 +763,9 @@ mod tests {
     #[test]
     fn save_should_preserve_ids_when_updating_existing_blocks() {
         let store = temporary_store();
+        let document_id = store
+            .active_document_id()
+            .unwrap_or_else(|error| panic!("active Document should load: {error}"));
         let blocks = vec![
             Block {
                 id: None,
@@ -736,7 +787,7 @@ mod tests {
         saved[0].body = "updated alpha".to_owned();
 
         let updated = store
-            .save(saved)
+            .save_document(document_id, saved, 1)
             .unwrap_or_else(|error| panic!("update failed: {error}"));
 
         assert_eq!(
@@ -753,7 +804,7 @@ mod tests {
     }
 
     #[test]
-    fn save_should_apply_insertions_deletions_and_reordering_incrementally() {
+    fn save_should_apply_insertions_deletions_and_reordering() {
         let store = temporary_store();
         let blocks = ["alpha", "beta", "gamma"]
             .into_iter()
@@ -794,6 +845,34 @@ mod tests {
             updated
         );
         let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn bulk_save_should_require_a_majority_of_blocks_to_change() {
+        let blocks = vec![
+            Block {
+                id: Some(1),
+                body: "small".to_owned(),
+                syntax: "text".to_owned(),
+                syntax_manually_selected: false,
+            };
+            4
+        ];
+
+        assert!(!should_bulk_save(&blocks, 2, false));
+        assert!(should_bulk_save(&blocks, 3, false));
+    }
+
+    #[test]
+    fn bulk_save_should_keep_large_documents_incremental() {
+        let blocks = vec![Block {
+            id: Some(1),
+            body: "x".repeat(BULK_SAVE_MAX_BYTES + 1),
+            syntax: "text".to_owned(),
+            syntax_manually_selected: false,
+        }];
+
+        assert!(!should_bulk_save(&blocks, 1, false));
     }
 
     #[test]
