@@ -25,7 +25,8 @@ and Linux can be supported later.
 - `gpui-component`: code editor, settings UI, themes, and other controls.
 - `rusqlite`: local persistence using bundled SQLite.
 - `os-spellcheck`: spellchecking for Plain Text and Markdown blocks.
-- `fend-core`, `betlang`, and `numbat-exchange-rates`: inline calculations,
+- `betlang`: language detection
+- `fend-core` and `numbat-exchange-rates`: inline calculations,
   formulas, units, and currency conversion.
 
 ## Repository layout
