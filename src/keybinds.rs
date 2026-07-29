@@ -179,12 +179,7 @@ impl BindingId {
 
 pub fn install(config: &KeybindingConfig, cx: &mut App) {
     for definition in BINDING_DEFINITIONS {
-        bind_replacement(
-            cx,
-            definition.id,
-            default_binding(definition.id),
-            config.binding(definition.id),
-        );
+        cx.bind_keys([key_binding(definition.id, config.binding(definition.id))]);
     }
     install_native_menus(cx);
 }
@@ -285,8 +280,7 @@ fn action_name(id: BindingId) -> &'static str {
 
 fn context(id: BindingId) -> Option<&'static str> {
     match id {
-        BindingId::CreateNote => Some(SCRATCHPAD_CONTEXT),
-        BindingId::OpenSettings | BindingId::QuitScratchpad => None,
+        BindingId::CreateNote | BindingId::OpenSettings | BindingId::QuitScratchpad => None,
         BindingId::SelectAll
         | BindingId::Search
         | BindingId::Undo
@@ -298,20 +292,27 @@ fn context(id: BindingId) -> Option<&'static str> {
 }
 
 fn bind_replacement(cx: &mut App, id: BindingId, previous: &str, replacement: &str) {
+    if previous == replacement {
+        return;
+    }
+
     let unbind = KeyBinding::new(previous, Unbind(action_name(id).into()), context(id));
-    let binding = match id {
-        BindingId::CreateNote => KeyBinding::new(replacement, CreateNote, context(id)),
-        BindingId::OpenSettings => KeyBinding::new(replacement, OpenSettings, context(id)),
-        BindingId::QuitScratchpad => KeyBinding::new(replacement, QuitScratchpad, context(id)),
-        BindingId::SelectAll => KeyBinding::new(replacement, SelectAll, context(id)),
-        BindingId::Search => KeyBinding::new(replacement, Search, context(id)),
-        BindingId::Undo => KeyBinding::new(replacement, Undo, context(id)),
-        BindingId::Redo => KeyBinding::new(replacement, Redo, context(id)),
-        BindingId::Cut => KeyBinding::new(replacement, Cut, context(id)),
-        BindingId::Copy => KeyBinding::new(replacement, Copy, context(id)),
-        BindingId::Paste => KeyBinding::new(replacement, Paste, context(id)),
-    };
-    cx.bind_keys([unbind, binding]);
+    cx.bind_keys([unbind, key_binding(id, replacement)]);
+}
+
+fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
+    match id {
+        BindingId::CreateNote => KeyBinding::new(binding, CreateNote, context(id)),
+        BindingId::OpenSettings => KeyBinding::new(binding, OpenSettings, context(id)),
+        BindingId::QuitScratchpad => KeyBinding::new(binding, QuitScratchpad, context(id)),
+        BindingId::SelectAll => KeyBinding::new(binding, SelectAll, context(id)),
+        BindingId::Search => KeyBinding::new(binding, Search, context(id)),
+        BindingId::Undo => KeyBinding::new(binding, Undo, context(id)),
+        BindingId::Redo => KeyBinding::new(binding, Redo, context(id)),
+        BindingId::Cut => KeyBinding::new(binding, Cut, context(id)),
+        BindingId::Copy => KeyBinding::new(binding, Copy, context(id)),
+        BindingId::Paste => KeyBinding::new(binding, Paste, context(id)),
+    }
 }
 
 pub fn install_native_menus(cx: &mut App) {
@@ -386,6 +387,43 @@ mod tests {
         assert_eq!(
             config.conflict(BindingId::CreateNote, "secondary-,"),
             Some(BindingId::OpenSettings)
+        );
+    }
+
+    #[test]
+    fn create_note_should_override_the_focused_editor_context() {
+        use gpui::{KeyContext, Keymap};
+        use gpui_component::input::Enter;
+
+        let shortcut = default_binding(BindingId::CreateNote);
+        let keymap = Keymap::new(vec![
+            KeyBinding::new(
+                shortcut,
+                Enter {
+                    secondary: true,
+                    shift: false,
+                },
+                Some(INPUT_CONTEXT),
+            ),
+            key_binding(BindingId::CreateNote, shortcut),
+        ]);
+        let Ok(app_context) = KeyContext::parse(SCRATCHPAD_CONTEXT) else {
+            panic!("invalid app key context");
+        };
+        let Ok(input_context) = KeyContext::parse(INPUT_CONTEXT) else {
+            panic!("invalid editor key context");
+        };
+        let contexts = [app_context, input_context];
+        let Ok(keystroke) = Keystroke::parse(shortcut) else {
+            panic!("invalid default shortcut");
+        };
+        let (matches, pending) = keymap.bindings_for_input(&[keystroke], &contexts);
+
+        assert!(!pending);
+        assert!(
+            matches
+                .first()
+                .is_some_and(|binding| binding.action().partial_eq(&CreateNote))
         );
     }
 }

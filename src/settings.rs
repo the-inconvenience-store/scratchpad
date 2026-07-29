@@ -1,6 +1,6 @@
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, Styled as _, Window, div,
+    App, Context, Entity, EntityId, FocusHandle, Focusable, Global, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
@@ -17,10 +17,11 @@ use gpui_component::{
 use crate::{
     editor_preferences::{EditorPreferenceId, EditorPreferences},
     keybinds::{
-        self, BINDING_DEFINITIONS, BindingDefinition, BindingId, KeybindingConfig,
+        self, BINDING_DEFINITIONS, BindingDefinition, BindingId, KeybindingConfig, OpenSettings,
         definition_categories, display_binding,
     },
     store::Store,
+    theme_preferences::{DEFAULT_THEME_NAME, ThemePreference, available_theme_names},
 };
 
 #[derive(Clone, Copy)]
@@ -36,6 +37,39 @@ struct EditorSettingDefinition {
     title: &'static str,
     description: &'static str,
     control: EditorControl,
+}
+
+#[derive(Clone)]
+struct EditorRowSnapshot {
+    definition: EditorSettingDefinition,
+    is_default: bool,
+    error: Option<String>,
+    value: EditorRowValue,
+}
+
+#[derive(Clone)]
+enum EditorRowValue {
+    Toggle(bool),
+    Choice {
+        selected: usize,
+        values: &'static [usize],
+    },
+}
+
+#[derive(Clone)]
+struct KeybindingRowSnapshot {
+    definition: BindingDefinition,
+    is_default: bool,
+    label: String,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct ThemeRowSnapshot {
+    selected: String,
+    themes: Vec<String>,
+    is_default: bool,
+    error: Option<String>,
 }
 
 const TAB_WIDTHS: &[usize] = &[2, 4, 8];
@@ -111,18 +145,29 @@ pub struct SettingsView {
     store: Store,
     config: KeybindingConfig,
     editor_preferences: EditorPreferences,
+    theme_preference: ThemePreference,
     editor: Entity<InputState>,
     recording: Option<BindingId>,
     error: Option<(BindingId, String)>,
     editor_error: Option<(EditorPreferenceId, String)>,
+    theme_error: Option<String>,
     focus_handle: FocusHandle,
 }
+
+#[derive(Clone)]
+struct SettingsLauncher {
+    owner: EntityId,
+    settings: Entity<SettingsView>,
+}
+
+impl Global for SettingsLauncher {}
 
 impl SettingsView {
     pub fn new(
         store: Store,
         config: KeybindingConfig,
         editor_preferences: EditorPreferences,
+        theme_preference: ThemePreference,
         editor: Entity<InputState>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -130,10 +175,12 @@ impl SettingsView {
             store,
             config,
             editor_preferences,
+            theme_preference,
             editor,
             recording: None,
             error: None,
             editor_error: None,
+            theme_error: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -182,6 +229,11 @@ impl SettingsView {
 
     fn setting_pages(&self, cx: &mut Context<Self>) -> Vec<SettingPage> {
         let view = cx.entity();
+        let appearance_groups = vec![
+            SettingGroup::new()
+                .title("Color theme")
+                .items([theme_setting_item(self.theme_row_snapshot(cx), &view)]),
+        ];
         let editor_groups = ["Search", "Display", "Indentation", "Scrolling"]
             .into_iter()
             .map(|group| {
@@ -189,7 +241,9 @@ impl SettingsView {
                     EDITOR_SETTINGS
                         .iter()
                         .filter(|definition| definition.group == group)
-                        .map(|definition| editor_setting_item(*definition, &view)),
+                        .map(|definition| {
+                            editor_setting_item(self.editor_row_snapshot(*definition), &view)
+                        }),
                 )
             })
             .collect::<Vec<_>>();
@@ -199,12 +253,20 @@ impl SettingsView {
                     BINDING_DEFINITIONS
                         .iter()
                         .filter(|definition| definition.category == category)
-                        .map(|definition| keybinding_item(*definition, &view)),
+                        .map(|definition| {
+                            keybinding_item(self.keybinding_row_snapshot(*definition), &view)
+                        }),
                 )
             })
             .collect::<Vec<_>>();
 
         vec![
+            SettingPage::new("Appearance")
+                .icon(Icon::new(IconName::Settings2))
+                .description("Choose a bundled color and syntax theme.")
+                .default_open(false)
+                .resettable(false)
+                .groups(appearance_groups),
             SettingPage::new("Editor")
                 .icon(Icon::new(IconName::Settings2))
                 .description(
@@ -222,6 +284,57 @@ impl SettingsView {
                 .resettable(false)
                 .groups(keybinding_groups),
         ]
+    }
+
+    fn theme_row_snapshot(&self, cx: &App) -> ThemeRowSnapshot {
+        ThemeRowSnapshot {
+            selected: self.theme_preference.theme_name().to_owned(),
+            themes: available_theme_names(cx),
+            is_default: self.theme_preference.is_default(),
+            error: self.theme_error.clone(),
+        }
+    }
+
+    fn editor_row_snapshot(&self, definition: EditorSettingDefinition) -> EditorRowSnapshot {
+        let id = definition.id;
+        let value = match definition.control {
+            EditorControl::Toggle => {
+                EditorRowValue::Toggle(self.editor_preferences.bool_value(id).unwrap_or(false))
+            }
+            EditorControl::Choice(values) => EditorRowValue::Choice {
+                selected: self.editor_preferences.usize_value(id).unwrap_or_default(),
+                values,
+            },
+        };
+
+        EditorRowSnapshot {
+            definition,
+            is_default: self.editor_preferences.is_default(id),
+            error: self
+                .editor_error
+                .as_ref()
+                .filter(|(error_id, _)| *error_id == id)
+                .map(|(_, message)| message.clone()),
+            value,
+        }
+    }
+
+    fn keybinding_row_snapshot(&self, definition: BindingDefinition) -> KeybindingRowSnapshot {
+        let id = definition.id;
+        KeybindingRowSnapshot {
+            definition,
+            is_default: self.config.is_default(id),
+            label: if self.recording == Some(id) {
+                "Press shortcut…".to_owned()
+            } else {
+                display_binding(self.config.binding(id))
+            },
+            error: self
+                .error
+                .as_ref()
+                .filter(|(error_id, _)| *error_id == id)
+                .map(|(_, message)| message.clone()),
+        }
     }
 
     fn set_editor_bool(
@@ -282,197 +395,18 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn render_editor_row(
-        &self,
-        definition: EditorSettingDefinition,
-        options: &RenderOptions,
-        view: &Entity<Self>,
-        cx: &App,
-    ) -> gpui::AnyElement {
-        let id = definition.id;
-        let is_default = self.editor_preferences.is_default(id);
-        let error = self
-            .editor_error
-            .as_ref()
-            .filter(|(error_id, _)| *error_id == id)
-            .map(|(_, message)| message.clone());
-        let control = match definition.control {
-            EditorControl::Toggle => {
-                let checked = self.editor_preferences.bool_value(id).unwrap_or(false);
-                Switch::new(format!("editor-{}", id.storage_key()))
-                    .checked(checked)
-                    .with_size(options.size)
-                    .disabled(options.disabled)
-                    .on_click({
-                        let view = view.clone();
-                        move |checked, window, cx| {
-                            view.update(cx, |this, cx| {
-                                this.set_editor_bool(id, *checked, window, cx);
-                            });
-                        }
-                    })
-                    .into_any_element()
+    fn select_theme(&mut self, theme_name: &str, cx: &mut Context<Self>) {
+        match self.theme_preference.select(theme_name, &self.store, cx) {
+            Ok(()) => self.theme_error = None,
+            Err(error) => {
+                self.theme_error = Some(format!("Could not save this setting: {error}"));
             }
-            EditorControl::Choice(values) => {
-                let selected = self.editor_preferences.usize_value(id).unwrap_or_default();
-                Button::new(format!("editor-{}", id.storage_key()))
-                    .outline()
-                    .with_size(options.size)
-                    .min_w(px(88.0))
-                    .label(selected.to_string())
-                    .disabled(options.disabled)
-                    .dropdown_menu({
-                        let view = view.clone();
-                        move |menu, window, _| {
-                            values.iter().fold(menu, |menu, value| {
-                                let item_view = view.clone();
-                                let value = *value;
-                                menu.item(
-                                    PopupMenuItem::new(value.to_string())
-                                        .checked(value == selected)
-                                        .on_click(window.listener_for(
-                                            &item_view,
-                                            move |this, _, window, cx| {
-                                                this.set_editor_usize(id, value, window, cx);
-                                            },
-                                        )),
-                                )
-                            })
-                        }
-                    })
-                    .into_any_element()
-            }
-        };
-
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(div().text_sm().child(definition.title))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(definition.description),
-                            ),
-                    )
-                    .child(h_flex().gap_2().child(control).when(!is_default, |row| {
-                        row.child(
-                            Button::new(format!("reset-{}", id.storage_key()))
-                                .ghost()
-                                .with_size(options.size)
-                                .label("Reset")
-                                .disabled(options.disabled)
-                                .on_click({
-                                    let view = view.clone();
-                                    move |_, window, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.reset_editor_preference(id, window, cx);
-                                        });
-                                    }
-                                }),
-                        )
-                    })),
-            )
-            .when_some(error, |row, error| {
-                row.child(div().text_xs().text_color(cx.theme().danger).child(error))
-            })
-            .into_any_element()
+        }
+        cx.notify();
     }
 
-    fn render_binding_row(
-        &self,
-        definition: BindingDefinition,
-        options: &RenderOptions,
-        view: &Entity<Self>,
-        cx: &App,
-    ) -> gpui::AnyElement {
-        let id = definition.id;
-        let is_recording = self.recording == Some(id);
-        let is_default = self.config.is_default(id);
-        let label = if is_recording {
-            "Press shortcut…".to_owned()
-        } else {
-            display_binding(self.config.binding(id))
-        };
-        let error = self
-            .error
-            .as_ref()
-            .filter(|(error_id, _)| *error_id == id)
-            .map(|(_, message)| message.clone());
-
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(div().text_sm().child(definition.title))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(definition.description),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new(format!("record-{}", id.storage_key()))
-                                    .outline()
-                                    .with_size(options.size)
-                                    .min_w(px(132.0))
-                                    .label(label)
-                                    .disabled(options.disabled)
-                                    .on_click({
-                                        let view = view.clone();
-                                        move |_, window, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.begin_recording(id, window, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .when(!is_default, |row| {
-                                row.child(
-                                    Button::new(format!("reset-{}", id.storage_key()))
-                                        .ghost()
-                                        .with_size(options.size)
-                                        .label("Reset")
-                                        .disabled(options.disabled)
-                                        .on_click({
-                                            let view = view.clone();
-                                            move |_, _, cx| {
-                                                view.update(cx, |this, cx| {
-                                                    this.reset_binding(id, cx);
-                                                });
-                                            }
-                                        }),
-                                )
-                            }),
-                    ),
-            )
-            .when_some(error, |row, error| {
-                row.child(div().text_xs().text_color(cx.theme().danger).child(error))
-            })
-            .into_any_element()
+    fn reset_theme(&mut self, cx: &mut Context<Self>) {
+        self.select_theme(DEFAULT_THEME_NAME, cx);
     }
 }
 
@@ -507,12 +441,30 @@ pub fn open_settings_dialog(settings: Entity<SettingsView>, window: &mut Window,
     });
 }
 
-fn keybinding_item(definition: BindingDefinition, view: &Entity<SettingsView>) -> SettingItem {
-    let render_view = view.clone();
+pub fn install_settings_action(cx: &mut App) {
+    cx.on_action(|_: &OpenSettings, cx| {
+        let Some(launcher) = cx.try_global::<SettingsLauncher>().cloned() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = cx.with_window(launcher.owner, |window, cx| {
+                if !window.has_active_dialog(cx) {
+                    open_settings_dialog(launcher.settings, window, cx);
+                }
+            });
+        });
+    });
+}
+
+pub fn register_settings_launcher(owner: EntityId, settings: Entity<SettingsView>, cx: &mut App) {
+    cx.set_global(SettingsLauncher { owner, settings });
+}
+
+fn keybinding_item(snapshot: KeybindingRowSnapshot, view: &Entity<SettingsView>) -> SettingItem {
+    let definition = snapshot.definition;
+    let item_view = view.clone();
     SettingItem::render(move |options, _, cx| {
-        render_view
-            .read(cx)
-            .render_binding_row(definition, options, &render_view, cx)
+        render_binding_row(&snapshot, options, &item_view, cx)
     })
     .keywords([
         definition.title,
@@ -521,17 +473,279 @@ fn keybinding_item(definition: BindingDefinition, view: &Entity<SettingsView>) -
     ])
 }
 
-fn editor_setting_item(
-    definition: EditorSettingDefinition,
+fn editor_setting_item(snapshot: EditorRowSnapshot, view: &Entity<SettingsView>) -> SettingItem {
+    let definition = snapshot.definition;
+    let item_view = view.clone();
+    SettingItem::render(move |options, _, cx| render_editor_row(&snapshot, options, &item_view, cx))
+        .keywords([definition.title, definition.description, definition.group])
+}
+
+fn theme_setting_item(snapshot: ThemeRowSnapshot, view: &Entity<SettingsView>) -> SettingItem {
+    let item_view = view.clone();
+    SettingItem::render(move |options, _, cx| render_theme_row(&snapshot, options, &item_view, cx))
+        .keywords(["theme", "appearance", "color", "syntax"])
+}
+
+fn render_theme_row(
+    snapshot: &ThemeRowSnapshot,
+    options: &RenderOptions,
     view: &Entity<SettingsView>,
-) -> SettingItem {
-    let render_view = view.clone();
-    SettingItem::render(move |options, _, cx| {
-        render_view
-            .read(cx)
-            .render_editor_row(definition, options, &render_view, cx)
-    })
-    .keywords([definition.title, definition.description, definition.group])
+    cx: &App,
+) -> gpui::AnyElement {
+    let selected = snapshot.selected.clone();
+    let themes = snapshot.themes.clone();
+    let selector = Button::new("appearance-theme")
+        .outline()
+        .with_size(options.size)
+        .min_w(px(190.0))
+        .label(selected.clone())
+        .disabled(options.disabled)
+        .dropdown_menu({
+            let view = view.clone();
+            move |menu, window, _| {
+                themes.iter().fold(
+                    menu.min_w(px(210.0)).max_h(px(360.0)).scrollable(true),
+                    |menu, theme_name| {
+                        let item_view = view.clone();
+                        let theme_name = theme_name.clone();
+                        menu.item(
+                            PopupMenuItem::new(theme_name.clone())
+                                .checked(theme_name == selected)
+                                .on_click(window.listener_for(
+                                    &item_view,
+                                    move |this, _, _, cx| {
+                                        this.select_theme(&theme_name, cx);
+                                    },
+                                )),
+                        )
+                    },
+                )
+            }
+        });
+
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(div().text_sm().child("Theme"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Applied immediately and restored on the next launch."),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(selector)
+                        .when(!snapshot.is_default, |row| {
+                            row.child(
+                                Button::new("reset-appearance-theme")
+                                    .ghost()
+                                    .with_size(options.size)
+                                    .label("Reset")
+                                    .disabled(options.disabled)
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, _, cx| {
+                                            view.update(cx, |this, cx| this.reset_theme(cx));
+                                        }
+                                    }),
+                            )
+                        }),
+                ),
+        )
+        .when_some(snapshot.error.clone(), |row, error| {
+            row.child(div().text_xs().text_color(cx.theme().danger).child(error))
+        })
+        .into_any_element()
+}
+
+fn render_editor_row(
+    snapshot: &EditorRowSnapshot,
+    options: &RenderOptions,
+    view: &Entity<SettingsView>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let definition = snapshot.definition;
+    let id = definition.id;
+    let control = match snapshot.value {
+        EditorRowValue::Toggle(checked) => Switch::new(format!("editor-{}", id.storage_key()))
+            .checked(checked)
+            .with_size(options.size)
+            .disabled(options.disabled)
+            .on_click({
+                let view = view.clone();
+                move |checked, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.set_editor_bool(id, *checked, window, cx);
+                    });
+                }
+            })
+            .into_any_element(),
+        EditorRowValue::Choice { selected, values } => {
+            Button::new(format!("editor-{}", id.storage_key()))
+                .outline()
+                .with_size(options.size)
+                .min_w(px(88.0))
+                .label(selected.to_string())
+                .disabled(options.disabled)
+                .dropdown_menu({
+                    let view = view.clone();
+                    move |menu, window, _| {
+                        values.iter().fold(menu, |menu, value| {
+                            let item_view = view.clone();
+                            let value = *value;
+                            menu.item(
+                                PopupMenuItem::new(value.to_string())
+                                    .checked(value == selected)
+                                    .on_click(window.listener_for(
+                                        &item_view,
+                                        move |this, _, window, cx| {
+                                            this.set_editor_usize(id, value, window, cx);
+                                        },
+                                    )),
+                            )
+                        })
+                    }
+                })
+                .into_any_element()
+        }
+    };
+
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .gap_1()
+                        .child(div().text_sm().child(definition.title))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(definition.description),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(control)
+                        .when(!snapshot.is_default, |row| {
+                            row.child(
+                                Button::new(format!("reset-{}", id.storage_key()))
+                                    .ghost()
+                                    .with_size(options.size)
+                                    .label("Reset")
+                                    .disabled(options.disabled)
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, window, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.reset_editor_preference(id, window, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                        }),
+                ),
+        )
+        .when_some(snapshot.error.clone(), |row, error| {
+            row.child(div().text_xs().text_color(cx.theme().danger).child(error))
+        })
+        .into_any_element()
+}
+
+fn render_binding_row(
+    snapshot: &KeybindingRowSnapshot,
+    options: &RenderOptions,
+    view: &Entity<SettingsView>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let definition = snapshot.definition;
+    let id = definition.id;
+
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .gap_1()
+                        .child(div().text_sm().child(definition.title))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(definition.description),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new(format!("record-{}", id.storage_key()))
+                                .outline()
+                                .with_size(options.size)
+                                .min_w(px(132.0))
+                                .label(snapshot.label.clone())
+                                .disabled(options.disabled)
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.begin_recording(id, window, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .when(!snapshot.is_default, |row| {
+                            row.child(
+                                Button::new(format!("reset-{}", id.storage_key()))
+                                    .ghost()
+                                    .with_size(options.size)
+                                    .label("Reset")
+                                    .disabled(options.disabled)
+                                    .on_click({
+                                        let view = view.clone();
+                                        move |_, _, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.reset_binding(id, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                        }),
+                ),
+        )
+        .when_some(snapshot.error.clone(), |row, error| {
+            row.child(div().text_xs().text_color(cx.theme().danger).child(error))
+        })
+        .into_any_element()
 }
 
 fn is_modifier_key(key: &str) -> bool {

@@ -6,7 +6,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Sizable as _, TitleBar,
+    ActiveTheme as _, Root, Sizable as _, TITLE_BAR_HEIGHT, Theme, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState, TextDecoration, TextDecorationCollection},
@@ -17,11 +17,12 @@ use gpui_component::{
 
 use crate::{
     editor_preferences::EditorPreferences,
-    keybinds::{CreateNote, KeybindingConfig, OpenSettings, SCRATCHPAD_CONTEXT},
+    keybinds::{CreateNote, KeybindingConfig, SCRATCHPAD_CONTEXT},
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
     model::{Note, NoteLayout, encode, layouts, note_index_at},
-    settings::{SettingsView, open_settings_dialog},
+    settings::{SettingsView, register_settings_launcher},
     store::Store,
+    theme_preferences::ThemePreference,
 };
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
@@ -35,7 +36,6 @@ pub struct Scratchpad {
     pub(crate) notes: Vec<Note>,
     pub(crate) note_layouts: Vec<NoteLayout>,
     store: Store,
-    settings: Entity<SettingsView>,
     dirty_since: Option<Instant>,
     save_task: Option<Task<()>>,
     pub(crate) layout_refresh_pending: bool,
@@ -49,6 +49,7 @@ impl Scratchpad {
         store: Store,
         keybindings: KeybindingConfig,
         editor_preferences: EditorPreferences,
+        theme_preference: ThemePreference,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -82,13 +83,24 @@ impl Scratchpad {
                 store.clone(),
                 keybindings,
                 editor_preferences,
+                theme_preference,
                 editor_for_settings,
                 cx,
             )
         });
+        register_settings_launcher(cx.entity_id(), settings.clone(), cx);
 
         let quit_store = store.clone();
         let _subscriptions = vec![
+            cx.observe_global::<Theme>(|this, cx| {
+                this.syntax_styles = this
+                    .notes
+                    .iter()
+                    .map(|note| Self::build_note_syntax_styles(note, cx))
+                    .collect();
+                this.refresh_syntax_decorations(cx);
+                cx.notify();
+            }),
             cx.subscribe_in(
                 &editor,
                 window,
@@ -128,7 +140,6 @@ impl Scratchpad {
             notes,
             note_layouts,
             store,
-            settings,
             dirty_since: None,
             save_task: None,
             layout_refresh_pending: true,
@@ -200,11 +211,6 @@ impl Scratchpad {
         }));
     }
 
-    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        open_settings_dialog(self.settings.clone(), window, cx);
-        cx.stop_propagation();
-    }
-
     fn render_syntax_selector(
         &self,
         active_note_index: usize,
@@ -225,6 +231,10 @@ impl Scratchpad {
                 let auto_view = view.clone();
                 let mut menu = menu
                     .min_w(px(190.0))
+                    .max_h(
+                        (window.viewport_size().height - TITLE_BAR_HEIGHT - px(8.0)).max(px(64.0)),
+                    )
+                    .scrollable(true)
                     .item(
                         PopupMenuItem::new("Auto Detect")
                             .checked(active_is_automatic)
@@ -280,6 +290,7 @@ impl Render for Scratchpad {
         let syntax_selector = self.render_syntax_selector(active_note_index, cx);
         let new_note_shortcut =
             Kbd::binding_for_action(&CreateNote, Some(SCRATCHPAD_CONTEXT), window);
+        let dialog_layer = Root::render_dialog_layer(window, cx);
 
         v_flex()
             .id("scratchpad")
@@ -289,7 +300,6 @@ impl Render for Scratchpad {
             .bg(cx.theme().background)
             .capture_action(cx.listener(Self::create_note))
             .capture_action(cx.listener(Self::select_note_or_all))
-            .capture_action(cx.listener(Self::open_settings))
             .child(
                 TitleBar::new().child(
                     h_flex()
@@ -326,9 +336,11 @@ impl Render for Scratchpad {
                             .bordered(false)
                             .focus_bordered(false)
                             .pl(px(LINE_NUMBER_GUTTER_WIDTH))
+                            .py_0()
                             .h_full(),
                     )
                     .children(line_numbers),
             )
+            .children(dialog_layer)
     }
 }

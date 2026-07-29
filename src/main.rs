@@ -6,6 +6,7 @@ mod language;
 mod model;
 mod settings;
 mod store;
+mod theme_preferences;
 
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
@@ -15,7 +16,9 @@ use crate::{
     app::Scratchpad,
     editor_preferences::EditorPreferences,
     keybinds::{KeybindingConfig, QuitScratchpad},
+    settings::install_settings_action,
     store::Store,
+    theme_preferences::{ThemePreference, install_bundled_themes},
 };
 
 fn run() -> Result<()> {
@@ -25,9 +28,18 @@ fn run() -> Result<()> {
         KeybindingConfig::load(&store).context("failed to load keyboard shortcuts")?;
     let editor_preferences =
         EditorPreferences::load(&store).context("failed to load editor settings")?;
+    let theme_preference =
+        ThemePreference::load(&store).context("failed to load theme preference")?;
 
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        if let Err(error) = install_bundled_themes(cx) {
+            eprintln!("failed to load bundled themes: {error:#}");
+        }
+        let mut theme_preference = theme_preference.clone();
+        theme_preference.validate(cx);
+        theme_preference.apply(cx);
+        install_settings_action(cx);
         keybinds::install(&keybindings, cx);
         cx.on_action(|_: &QuitScratchpad, cx| cx.quit());
 
@@ -46,6 +58,7 @@ fn run() -> Result<()> {
         let store_for_window = store.clone();
         let keybindings_for_window = keybindings.clone();
         let editor_preferences_for_window = editor_preferences.clone();
+        let theme_preference_for_window = theme_preference.clone();
         if let Err(error) = cx.open_window(window_options, move |window, cx| {
             let view = cx.new(|cx| {
                 Scratchpad::new(
@@ -53,6 +66,7 @@ fn run() -> Result<()> {
                     store_for_window,
                     keybindings_for_window,
                     editor_preferences_for_window,
+                    theme_preference_for_window,
                     window,
                     cx,
                 )
