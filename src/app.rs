@@ -1,0 +1,334 @@
+use std::time::{Duration, Instant};
+
+use gpui::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    ActiveTheme as _, Sizable as _, TitleBar,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState, TextDecoration, TextDecorationCollection},
+    kbd::Kbd,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    v_flex,
+};
+
+use crate::{
+    editor_preferences::EditorPreferences,
+    keybinds::{CreateNote, KeybindingConfig, OpenSettings, SCRATCHPAD_CONTEXT},
+    language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
+    model::{Note, NoteLayout, encode, layouts, note_index_at},
+    settings::{SettingsView, open_settings_dialog},
+    store::Store,
+};
+
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
+const MAX_DIRTY_AGE: Duration = Duration::from_secs(2);
+pub(crate) const LINE_NUMBER_GUTTER_WIDTH: f32 = 56.0;
+
+pub struct Scratchpad {
+    pub(crate) editor: Entity<InputState>,
+    pub(crate) syntax_decorations: TextDecorationCollection,
+    pub(crate) syntax_styles: Vec<Vec<TextDecoration>>,
+    pub(crate) notes: Vec<Note>,
+    pub(crate) note_layouts: Vec<NoteLayout>,
+    store: Store,
+    settings: Entity<SettingsView>,
+    dirty_since: Option<Instant>,
+    save_task: Option<Task<()>>,
+    pub(crate) layout_refresh_pending: bool,
+    pub(crate) last_viewport_width: Option<Pixels>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Scratchpad {
+    pub fn new(
+        mut notes: Vec<Note>,
+        store: Store,
+        keybindings: KeybindingConfig,
+        editor_preferences: EditorPreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::detect_automatic_syntaxes(&mut notes);
+        let document = encode(&notes);
+        let note_layouts = layouts(&document);
+        let editor_preferences_for_state = editor_preferences.clone();
+        let editor = cx.new(|cx| {
+            editor_preferences_for_state.configure(
+                InputState::new(window, cx)
+                    .code_editor(PLAIN_TEXT_ID)
+                    .line_number(false)
+                    .default_value(document)
+                    .placeholder("Type code, notes, or anything else…"),
+            )
+        });
+        let syntax_decorations = editor.update(cx, |editor, cx| {
+            editor.create_decorations_collection(Vec::new(), cx)
+        });
+        let syntax_styles = notes
+            .iter()
+            .map(|note| Self::build_note_syntax_styles(note, cx))
+            .collect::<Vec<_>>();
+        syntax_decorations.set(
+            Self::build_document_syntax_decorations(&syntax_styles, &note_layouts),
+            cx,
+        );
+        let editor_for_settings = editor.clone();
+        let settings = cx.new(|cx| {
+            SettingsView::new(
+                store.clone(),
+                keybindings,
+                editor_preferences,
+                editor_for_settings,
+                cx,
+            )
+        });
+
+        let quit_store = store.clone();
+        let _subscriptions = vec![
+            cx.subscribe_in(
+                &editor,
+                window,
+                |this, editor, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.editor_changed(editor, cx),
+                    InputEvent::Blur => this.flush_now(cx),
+                    InputEvent::Focus | InputEvent::PressEnter { .. } => {}
+                },
+            ),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.flush_now(cx);
+                }
+            }),
+            cx.observe_in(&editor, window, |this, _, _, cx| {
+                this.request_editor_layout_refresh();
+                cx.notify();
+            }),
+            cx.on_app_quit(move |this, cx| {
+                let store = quit_store.clone();
+                let notes = this.notes.clone();
+                cx.background_executor().spawn(async move {
+                    if let Err(error) = store.save(&notes) {
+                        eprintln!("Scratchpad final save failed: {error}");
+                    }
+                })
+            }),
+        ];
+
+        let focus_handle = editor.focus_handle(cx);
+        window.defer(cx, move |window, cx| focus_handle.focus(window, cx));
+
+        Self {
+            editor,
+            syntax_decorations,
+            syntax_styles,
+            notes,
+            note_layouts,
+            store,
+            settings,
+            dirty_since: None,
+            save_task: None,
+            layout_refresh_pending: true,
+            last_viewport_width: None,
+            _subscriptions,
+        }
+    }
+
+    pub(crate) fn request_editor_layout_refresh(&mut self) {
+        self.layout_refresh_pending = true;
+    }
+
+    pub(crate) fn mark_dirty_and_schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.dirty_since.get_or_insert_with(Instant::now);
+        self.schedule_save(cx);
+    }
+
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        let dirty_since = *self.dirty_since.get_or_insert_with(Instant::now);
+        let delay = if dirty_since.elapsed() >= MAX_DIRTY_AGE {
+            Duration::ZERO
+        } else {
+            SAVE_DEBOUNCE
+        };
+        let store = self.store.clone();
+        let notes = self.notes.clone();
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.save(&notes) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(saved) => {
+                        this.notes = saved;
+                        this.dirty_since = None;
+                    }
+                    Err(error) => eprintln!("Scratchpad save failed: {error}"),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn flush_now(&mut self, cx: &mut Context<Self>) {
+        if self.dirty_since.is_none() {
+            return;
+        }
+        self.save_task.take();
+        let store = self.store.clone();
+        let notes = self.notes.clone();
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.save(&notes) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(saved) => {
+                        this.notes = saved;
+                        this.dirty_since = None;
+                    }
+                    Err(error) => eprintln!("Scratchpad save failed: {error}"),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        open_settings_dialog(self.settings.clone(), window, cx);
+        cx.stop_propagation();
+    }
+
+    fn render_syntax_selector(
+        &self,
+        active_note_index: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let active_note = self.notes.get(active_note_index);
+        let active_syntax = active_note
+            .map(|note| syntax_by_id(&note.syntax))
+            .unwrap_or_else(|| syntax_by_id(PLAIN_TEXT_ID));
+        let active_is_automatic = active_note.is_none_or(|note| !note.syntax_manually_selected);
+        let view = cx.entity();
+
+        Button::new("syntax-selector")
+            .xsmall()
+            .ghost()
+            .label(active_syntax.label)
+            .dropdown_menu(move |menu, window, _| {
+                let auto_view = view.clone();
+                let mut menu = menu
+                    .min_w(px(190.0))
+                    .item(
+                        PopupMenuItem::new("Auto Detect")
+                            .checked(active_is_automatic)
+                            .on_click(window.listener_for(
+                                &auto_view,
+                                move |this, _, window, cx| {
+                                    this.select_auto_syntax(active_note_index, window, cx);
+                                },
+                            )),
+                    )
+                    .separator();
+
+                for syntax in SYNTAXES {
+                    let item_view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(syntax.label)
+                            .checked(!active_is_automatic && syntax.id == active_syntax.id)
+                            .on_click(window.listener_for(
+                                &item_view,
+                                move |this, _, window, cx| {
+                                    this.select_syntax(active_note_index, syntax.id, window, cx);
+                                },
+                            )),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+}
+
+impl Focusable for Scratchpad {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
+impl Render for Scratchpad {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_width = window.viewport_size().width;
+        if self.last_viewport_width != Some(viewport_width) {
+            self.last_viewport_width = Some(viewport_width);
+            self.request_editor_layout_refresh();
+        }
+        if self.layout_refresh_pending {
+            self.layout_refresh_pending = false;
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+
+        let (backgrounds, line_numbers) = self.visible_note_rows(cx);
+        let active_note_index = note_index_at(&self.note_layouts, self.editor.read(cx).cursor())
+            .unwrap_or_else(|| self.notes.len().saturating_sub(1));
+        let syntax_selector = self.render_syntax_selector(active_note_index, cx);
+        let new_note_shortcut =
+            Kbd::binding_for_action(&CreateNote, Some(SCRATCHPAD_CONTEXT), window);
+
+        v_flex()
+            .id("scratchpad")
+            .key_context(SCRATCHPAD_CONTEXT)
+            .size_full()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .capture_action(cx.listener(Self::create_note))
+            .capture_action(cx.listener(Self::select_note_or_all))
+            .capture_action(cx.listener(Self::open_settings))
+            .child(
+                TitleBar::new().child(
+                    h_flex()
+                        .w_full()
+                        .pr_3()
+                        .justify_between()
+                        .child(div().text_sm().child("Scratchpad"))
+                        .child(h_flex().gap_2().child(syntax_selector).when_some(
+                            new_note_shortcut,
+                            |bar, shortcut| {
+                                bar.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(shortcut)
+                                        .child("New note"),
+                                )
+                            },
+                        )),
+                ),
+            )
+            .child(
+                div()
+                    .id("editor-body")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .children(backgrounds)
+                    .child(
+                        Input::new(&self.editor)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .pl(px(LINE_NUMBER_GUTTER_WIDTH))
+                            .h_full(),
+                    )
+                    .children(line_numbers),
+            )
+    }
+}
