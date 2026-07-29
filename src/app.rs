@@ -37,6 +37,7 @@ use crate::{
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
 const MAX_DIRTY_AGE: Duration = Duration::from_secs(2);
 pub(crate) const SCRATCHPAD_TITLE_BAR_HEIGHT: Pixels = px(32.0);
+pub(crate) const SCRATCHPAD_TITLE_BAR_HOVER_GROUP: &str = "scratchpad-title-bar";
 // gpui-component installs its hover popover after 150 ms without notifying the
 // editor to repaint. Refresh just after that delay so the new popover is shown.
 const HOVER_REPAINT_DELAY: Duration = Duration::from_millis(175);
@@ -517,9 +518,13 @@ impl Render for Scratchpad {
             .capture_action(cx.listener(Self::move_to_block_end))
             .capture_action(cx.listener(Self::select_block_or_all))
             .child(
-                TitleBar::new()
-                    .h(SCRATCHPAD_TITLE_BAR_HEIGHT)
-                    .child(document_tabs),
+                TitleBar::new().h(SCRATCHPAD_TITLE_BAR_HEIGHT).child(
+                    div()
+                        .group(SCRATCHPAD_TITLE_BAR_HOVER_GROUP)
+                        .flex()
+                        .size_full()
+                        .child(document_tabs),
+                ),
             )
             .child(
                 div()

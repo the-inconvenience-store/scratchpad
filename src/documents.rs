@@ -1,8 +1,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Styled as _,
-    Window, px,
+    AppContext as _, Context, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Styled as _, Window, px,
 };
 use gpui_component::{
     ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
@@ -10,13 +10,13 @@ use gpui_component::{
     dialog::DialogButtonProps,
     h_flex,
     input::{Input, InputState},
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, PopupMenuItem},
     tab::{Tab, TabBar},
     v_flex,
 };
 
 use crate::{
-    app::Scratchpad,
+    app::{SCRATCHPAD_TITLE_BAR_HOVER_GROUP, Scratchpad},
     keybinds::{CloseDocument, CreateDocument, DeleteDocument, OpenDocument, RenameDocument},
     language::detect_syntax,
     model::{Block, encode, layouts},
@@ -188,7 +188,6 @@ impl Scratchpad {
 
         let select_view = view.clone();
         let add_view = view.clone();
-        let library_view = view.clone();
         TabBar::new("document-tabs")
             .h_full()
             .bg(cx.theme().tokens.title_bar)
@@ -208,7 +207,10 @@ impl Scratchpad {
             .children(tabs)
             .suffix(
                 h_flex()
-                    .gap_1()
+                    .invisible()
+                    .group_hover(SCRATCHPAD_TITLE_BAR_HOVER_GROUP, |actions| {
+                        actions.visible()
+                    })
                     .child(
                         Button::new("create-document")
                             .ghost()
@@ -219,37 +221,8 @@ impl Scratchpad {
                                     this.create_document(&CreateDocument, window, cx);
                                 });
                             }),
-                    )
-                    .child(self.render_document_library_button(library_view)),
+                    ),
             )
-            .into_any_element()
-    }
-
-    fn render_document_library_button(&self, view: Entity<Self>) -> gpui::AnyElement {
-        let closed = self
-            .documents
-            .iter()
-            .filter(|document| !document.is_open())
-            .cloned()
-            .collect::<Vec<_>>();
-        Button::new("document-library")
-            .ghost()
-            .xsmall()
-            .icon(IconName::FolderOpen)
-            .dropdown_menu(move |menu, window, _| {
-                if closed.is_empty() {
-                    return menu.item(PopupMenuItem::new("Every document is open").disabled(true));
-                }
-                closed.iter().fold(menu, |menu, document| {
-                    let view = view.clone();
-                    let document_id = document.id;
-                    menu.item(PopupMenuItem::new(document.title.clone()).on_click(
-                        window.listener_for(&view, move |this, _, window, cx| {
-                            this.open_document(document_id, window, cx);
-                        }),
-                    ))
-                })
-            })
             .into_any_element()
     }
 
