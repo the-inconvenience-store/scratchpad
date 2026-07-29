@@ -14,6 +14,19 @@ directory. There is no save command: edits are debounced, flushed at least
 every two seconds while typing, and flushed again when the window loses focus
 or the app quits.
 
+## macOS app bundle
+
+Install the pinned packaging tool once, then build the release application:
+
+```sh
+cargo install cargo-packager --version 0.11.8 --locked
+cargo packager --release
+```
+
+The generated `Scratchpad.app` uses `resources/icons/icon.icns` in Finder,
+Launchpad, and the Dock. The original 1024×1024 export is retained at
+`resources/icons/icon.png`.
+
 ## Keys
 
 - `⌘ Enter` creates a block below the active block and focuses it.

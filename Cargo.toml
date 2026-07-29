@@ -3,6 +3,7 @@ name = "scratchpad"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "A keyboard-first scratchpad for code and text blocks."
 
 [dependencies]
 anyhow = "1.0"
@@ -27,6 +28,18 @@ split-debuginfo = "unpacked"
 gpui.opt-level = 3
 gpui_platform.opt-level = 3
 gpui-component.opt-level = 3
+
+[package.metadata.packager]
+product-name = "Scratchpad"
+identifier = "dev.scratchpad.Scratchpad"
+category = "Productivity"
+description = "A keyboard-first scratchpad for code and text blocks."
+before-packaging-command = "cargo build --release"
+icons = ["resources/icons/icon.icns", "resources/icons/icon.png"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+signing-identity = "-"
 
 [lints.rust]
 unsafe_code = "forbid"

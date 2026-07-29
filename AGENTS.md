@@ -59,6 +59,16 @@ Run the application:
 cargo run
 ```
 
+Build the macOS application bundle:
+
+```sh
+cargo packager --release
+```
+
+The project pins cargo-packager 0.11.8 in its setup documentation. Install it
+with `cargo install cargo-packager --version 0.11.8 --locked` if unavailable.
+The bundle icon source and generated macOS resource live in `resources/icons/`.
+
 Format the code:
 
 ```sh
