@@ -15,7 +15,9 @@
   ],
   "properties": {
     "schema_version": { "const": 1 },
-    "benchmark": { "const": "scratchpad_headless_usage" },
+    "benchmark": {
+      "enum": ["scratchpad_headless_usage", "scratchpad_persistence"]
+    },
     "recorded_at_unix_ms": { "type": "integer", "minimum": 0 },
     "git_revision": { "type": ["string", "null"] },
     "machine": {
@@ -48,6 +50,9 @@
       ],
       "properties": {
         "name": { "type": "string" },
+        "workload": {
+          "enum": ["usage", "persistence"]
+        },
         "document_count": { "type": "integer", "minimum": 1 },
         "blocks_per_document": { "type": "integer", "minimum": 1 },
         "lines_per_block": { "type": "integer", "minimum": 1 },
@@ -55,7 +60,11 @@
         "minimum_edit_operations": { "type": "integer", "minimum": 1 },
         "save_every_edits": { "type": "integer", "minimum": 1 },
         "reload_every_edits": { "type": "integer", "minimum": 1 },
-        "minimum_duration_ms": { "type": "integer", "minimum": 1 }
+        "minimum_duration_ms": { "type": "integer", "minimum": 1 },
+        "changed_blocks_per_save": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        }
       },
       "additionalProperties": false
     },
@@ -115,6 +124,20 @@
         },
         "additionalProperties": false
       }
+    },
+    "operation_latency_us": {
+      "type": ["object", "null"],
+      "required": ["count", "minimum", "p50", "p95", "p99", "maximum", "mean"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 1 },
+        "minimum": { "type": "integer", "minimum": 0 },
+        "p50": { "type": "integer", "minimum": 0 },
+        "p95": { "type": "integer", "minimum": 0 },
+        "p99": { "type": "integer", "minimum": 0 },
+        "maximum": { "type": "integer", "minimum": 0 },
+        "mean": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false

@@ -40,6 +40,8 @@ struct BenchmarkConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Scenario {
     name: String,
+    #[serde(default)]
+    workload: Workload,
     document_count: usize,
     blocks_per_document: usize,
     lines_per_block: usize,
@@ -48,6 +50,16 @@ struct Scenario {
     save_every_edits: usize,
     reload_every_edits: usize,
     minimum_duration_ms: u64,
+    #[serde(default)]
+    changed_blocks_per_save: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Workload {
+    #[default]
+    Usage,
+    Persistence,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,6 +73,7 @@ struct BenchmarkResult {
     summary: Summary,
     phases: Vec<Phase>,
     samples: Vec<Sample>,
+    operation_latency_us: Option<LatencySummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -106,6 +119,17 @@ struct Sample {
     disk_written_bytes: u64,
 }
 
+#[derive(Debug, Serialize)]
+struct LatencySummary {
+    count: usize,
+    minimum: u64,
+    p50: u64,
+    p95: u64,
+    p99: u64,
+    maximum: u64,
+    mean: f64,
+}
+
 #[derive(Default)]
 struct WorkloadCounters {
     edits: usize,
@@ -113,6 +137,7 @@ struct WorkloadCounters {
     reloads: usize,
     logical_bytes_read: u64,
     logical_bytes_written: u64,
+    operation_latencies_us: Vec<u64>,
 }
 
 struct ProcessSampler {
@@ -201,9 +226,15 @@ pub fn run(command: BenchmarkCommand) -> Result<()> {
     };
 
     let usage_started = Instant::now();
-    let counters = run_usage(&store, &scenario, &mut documents)?;
+    let counters = match scenario.workload {
+        Workload::Usage => run_usage(&store, &scenario, &mut documents)?,
+        Workload::Persistence => run_persistence(&store, &scenario, &mut documents)?,
+    };
     let usage_phase = Phase {
-        name: "usage",
+        name: match scenario.workload {
+            Workload::Usage => "usage",
+            Workload::Persistence => "persistence",
+        },
         duration_ms: usage_started.elapsed().as_millis(),
         operations: counters.edits + counters.saves + counters.reloads,
     };
@@ -218,10 +249,14 @@ pub fn run(command: BenchmarkCommand) -> Result<()> {
 
     let benchmark_elapsed = started.elapsed();
     let samples = sampler.finish()?;
+    let operation_latency_us = latency_summary(&counters.operation_latencies_us);
     let summary = summarize(benchmark_elapsed, &samples, counters);
     let result = BenchmarkResult {
         schema_version: RESULT_SCHEMA_VERSION,
-        benchmark: "scratchpad_headless_usage",
+        benchmark: match scenario.workload {
+            Workload::Usage => "scratchpad_headless_usage",
+            Workload::Persistence => "scratchpad_persistence",
+        },
         recorded_at_unix_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock is earlier than the Unix epoch")?
@@ -232,6 +267,7 @@ pub fn run(command: BenchmarkCommand) -> Result<()> {
         summary,
         phases: vec![setup_phase, usage_phase, verification_phase],
         samples,
+        operation_latency_us,
     };
     write_result(&command.output_path, &result)?;
     println!("{}", command.output_path.display());
@@ -286,6 +322,23 @@ fn validate_scenario(scenario: &Scenario) -> Result<()> {
             "minimum_duration_ms must be greater than zero in scenario {:?}",
             scenario.name
         );
+    }
+    if scenario.workload == Workload::Persistence {
+        let changed_blocks = scenario
+            .changed_blocks_per_save
+            .context("persistence scenarios require changed_blocks_per_save")?;
+        if changed_blocks == 0 || changed_blocks > scenario.blocks_per_document {
+            bail!(
+                "changed_blocks_per_save must be between 1 and blocks_per_document in scenario {:?}",
+                scenario.name
+            );
+        }
+        if scenario.document_count != 1 {
+            bail!(
+                "persistence scenarios currently require document_count to be 1 in scenario {:?}",
+                scenario.name
+            );
+        }
     }
     Ok(())
 }
@@ -397,6 +450,41 @@ fn run_usage(
             .context("could not perform the final benchmark flush")?;
         counters.saves += 1;
     }
+    Ok(counters)
+}
+
+fn run_persistence(
+    store: &Store,
+    scenario: &Scenario,
+    documents: &mut [(i64, Vec<Block>)],
+) -> Result<WorkloadCounters> {
+    let changed_blocks = scenario
+        .changed_blocks_per_save
+        .context("persistence scenario is missing changed_blocks_per_save")?;
+    let (document_id, blocks) = documents
+        .first_mut()
+        .context("persistence scenario did not create a Document")?;
+    let mut counters = WorkloadCounters::default();
+
+    for operation in 0..scenario.minimum_edit_operations {
+        let first_changed = operation.saturating_mul(changed_blocks) % blocks.len();
+        for offset in 0..changed_blocks {
+            let block_index = (first_changed + offset) % blocks.len();
+            blocks[block_index].body.push_str("\nchanged");
+        }
+        counters.edits += changed_blocks;
+        counters.logical_bytes_written += encode(blocks).len() as u64;
+
+        let save_started = Instant::now();
+        *blocks = store
+            .save_document(*document_id, blocks)
+            .context("could not save a persistence benchmark operation")?;
+        counters
+            .operation_latencies_us
+            .push(duration_micros(save_started.elapsed()));
+        counters.saves += 1;
+    }
+
     Ok(counters)
 }
 
@@ -541,6 +629,37 @@ fn summarize(elapsed: Duration, samples: &[Sample], counters: WorkloadCounters) 
     }
 }
 
+fn latency_summary(latencies: &[u64]) -> Option<LatencySummary> {
+    if latencies.is_empty() {
+        return None;
+    }
+    let mut sorted = latencies.to_vec();
+    sorted.sort_unstable();
+    Some(LatencySummary {
+        count: sorted.len(),
+        minimum: sorted[0],
+        p50: percentile(&sorted, 50),
+        p95: percentile(&sorted, 95),
+        p99: percentile(&sorted, 99),
+        maximum: sorted[sorted.len() - 1],
+        mean: sorted.iter().map(|value| *value as f64).sum::<f64>() / sorted.len() as f64,
+    })
+}
+
+fn percentile(sorted: &[u64], percentile: usize) -> u64 {
+    let index = sorted
+        .len()
+        .saturating_mul(percentile)
+        .div_ceil(100)
+        .saturating_sub(1)
+        .min(sorted.len().saturating_sub(1));
+    sorted[index]
+}
+
+fn duration_micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 fn machine() -> Machine {
     Machine {
         operating_system: System::name().unwrap_or_else(|| env::consts::OS.to_owned()),
@@ -579,6 +698,7 @@ mod tests {
     fn scenario() -> Scenario {
         Scenario {
             name: "test".to_owned(),
+            workload: Workload::Usage,
             document_count: 1,
             blocks_per_document: 1,
             lines_per_block: 1,
@@ -587,6 +707,7 @@ mod tests {
             save_every_edits: 1,
             reload_every_edits: 1,
             minimum_duration_ms: 1,
+            changed_blocks_per_save: None,
         }
     }
 
@@ -607,5 +728,12 @@ mod tests {
         let block = seed_block(&scenario(), 0, 0);
 
         assert_eq!(block.body.len(), 20);
+    }
+
+    #[test]
+    fn percentile_should_use_nearest_rank() {
+        let values = [1, 2, 3, 4, 5];
+
+        assert_eq!(percentile(&values, 95), 5);
     }
 }
