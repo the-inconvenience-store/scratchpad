@@ -65,12 +65,24 @@ cargo run
 Build the macOS application bundle:
 
 ```sh
-cargo packager --release
+cargo package-app
 ```
 
-The project pins cargo-packager 0.11.8 in its setup documentation. Install it
-with `cargo install cargo-packager --version 0.11.8 --locked` if unavailable.
-The bundle icon source and generated macOS resource live in `resources/icons/`.
+Build the bundle and install or update `/Applications/Scratchpad.app`:
+
+```sh
+cargo install-app
+```
+
+Both tasks use `scripts/package-macos.sh`, which automatically installs the
+project's pinned cargo-packager 0.11.8 when missing. The installation task
+stages and validates the new bundle before replacing the existing app. Quit a
+running Scratchpad instance before updating it. The bundle icon source and
+generated macOS resource live in `resources/icons/`.
+
+The repository pins Rust 1.95 in `rust-toolchain.toml`, matching the minimum
+toolchain required by the current GPUI revision. Rustup installs it
+automatically on the first project command.
 
 Format the code:
 

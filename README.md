@@ -17,12 +17,21 @@ or the app quits.
 
 ## macOS app bundle
 
-Install the pinned packaging tool once, then build the release application:
+Build a release application bundle:
 
 ```sh
-cargo install cargo-packager --version 0.11.8 --locked
-cargo packager --release
+cargo package-app
 ```
+
+Build and install or update Scratchpad in `/Applications`:
+
+```sh
+cargo install-app
+```
+
+The packaging task installs the pinned `cargo-packager` version automatically
+when needed. The repository's Rust toolchain is also pinned and bootstrapped by
+rustup. Quit Scratchpad before running the installation task.
 
 The generated `Scratchpad.app` uses `resources/icons/icon.icns` in Finder,
 Launchpad, and the Dock. The original 1024×1024 export is retained at
