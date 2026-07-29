@@ -60,21 +60,18 @@ pub fn sync_blocks(value: &str, previous: Vec<Block>) -> SyncedBlocks {
     let mut layouts = Vec::with_capacity(ranges.len());
     let mut changed = Vec::with_capacity(ranges.len());
     let mut previous = previous.into_iter();
-    let mut scanned_to = 0;
     let mut start_row = 0;
 
     for range in ranges {
-        start_row += value[scanned_to..range.start]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count();
         let body = &value[range.clone()];
+        let row_count = body.bytes().filter(|byte| *byte == b'\n').count() + 1;
         layouts.push(BlockLayout {
             range: range.clone(),
             start_row,
-            row_count: body.bytes().filter(|byte| *byte == b'\n').count() + 1,
+            row_count,
         });
-        scanned_to = range.start;
+        start_row += row_count.saturating_sub(1)
+            + usize::from(value.as_bytes().get(range.end) == Some(&b'\n'));
 
         if let Some(mut block) = previous.next() {
             let body_changed = block.body != body;
@@ -103,16 +100,11 @@ pub fn sync_blocks(value: &str, previous: Vec<Block>) -> SyncedBlocks {
 }
 
 pub fn layouts(value: &str) -> Vec<BlockLayout> {
-    let mut scanned_to = 0;
     let mut start_row = 0;
 
     block_ranges(value)
         .into_iter()
         .map(|range| {
-            start_row += value[scanned_to..range.start]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count();
             let body = &value[range.clone()];
             let row_count = body.bytes().filter(|byte| *byte == b'\n').count() + 1;
             let layout = BlockLayout {
@@ -121,7 +113,8 @@ pub fn layouts(value: &str) -> Vec<BlockLayout> {
                 row_count,
             };
 
-            scanned_to = range.start;
+            start_row += row_count.saturating_sub(1)
+                + usize::from(value.as_bytes().get(range.end) == Some(&b'\n'));
             layout
         })
         .collect()
@@ -318,7 +311,21 @@ mod tests {
     fn layouts_should_keep_blocks_when_separator_line_has_text() {
         let value = format!("one\nbetween{BLOCK_MARKER}two");
 
-        assert_eq!(layouts(&value).len(), 2);
+        assert_eq!(
+            layouts(&value),
+            vec![
+                BlockLayout {
+                    range: 0..11,
+                    start_row: 0,
+                    row_count: 2,
+                },
+                BlockLayout {
+                    range: 14..17,
+                    start_row: 1,
+                    row_count: 1,
+                },
+            ]
+        );
     }
 
     #[test]
