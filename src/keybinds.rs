@@ -537,7 +537,101 @@ fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
 
 pub fn install_native_menus(cx: &mut App) {
     cx.set_menus(native_menus());
+    #[cfg(target_os = "macos")]
+    native_menu_icons::apply(NATIVE_MENU_ICONS);
 }
+
+#[cfg(target_os = "macos")]
+const NATIVE_MENU_ICONS: &[native_menu_icons::MenuIcon] = &[
+    native_menu_icons::MenuIcon {
+        title: "Settings",
+        symbol: "gearshape",
+    },
+    native_menu_icons::MenuIcon {
+        title: "New Document",
+        symbol: "doc.badge.plus",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Open Document",
+        symbol: "folder",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Close Document",
+        symbol: "xmark",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Rename Document",
+        symbol: "pencil",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Delete Document",
+        symbol: "trash",
+    },
+    native_menu_icons::MenuIcon {
+        title: "New Block",
+        symbol: "plus.square",
+    },
+    native_menu_icons::MenuIcon {
+        title: "After Current",
+        symbol: "arrow.down",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Before Current",
+        symbol: "arrow.up",
+    },
+    native_menu_icons::MenuIcon {
+        title: "At End",
+        symbol: "arrow.down.to.line",
+    },
+    native_menu_icons::MenuIcon {
+        title: "At Start",
+        symbol: "arrow.up.to.line",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Split Block at Cursor",
+        symbol: "square.split.2x1",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Undo",
+        symbol: "arrow.uturn.backward",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Redo",
+        symbol: "arrow.uturn.forward",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Cut",
+        symbol: "scissors",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Copy",
+        symbol: "doc.on.doc",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Paste",
+        symbol: "doc.on.clipboard",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Select Block / Select All",
+        symbol: "rectangle.dashed",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Start of Block / Scratchpad",
+        symbol: "arrow.up.to.line",
+    },
+    native_menu_icons::MenuIcon {
+        title: "End of Block / Scratchpad",
+        symbol: "arrow.down.to.line",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Change Language/Syntax",
+        symbol: "chevron.left.forwardslash.chevron.right",
+    },
+    native_menu_icons::MenuIcon {
+        title: "Find",
+        symbol: "magnifyingglass",
+    },
+];
 
 fn native_menus() -> Vec<Menu> {
     let mut application_items = BINDING_DEFINITIONS

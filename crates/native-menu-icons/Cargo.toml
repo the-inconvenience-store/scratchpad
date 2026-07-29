@@ -1,0 +1,15 @@
+[package]
+name = "native-menu-icons"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+cargo-clippy = []
+
+[dependencies]
+cocoa = "0.26"
+objc = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

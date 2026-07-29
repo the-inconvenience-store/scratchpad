@@ -3818,6 +3818,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "native-menu-icons"
+version = "0.1.0"
+dependencies = [
+ "cocoa 0.26.0",
+ "objc",
+]
+
+[[package]]
 name = "ndk-sys"
 version = "0.6.0+11769913"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5772,6 +5780,7 @@ dependencies = [
  "gpui-component-assets",
  "gpui_platform",
  "lsp-types",
+ "native-menu-icons",
  "numbat-exchange-rates",
  "os-spellcheck",
  "ropey",

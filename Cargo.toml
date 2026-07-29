@@ -22,6 +22,9 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 ropey = { version = "=2.0.0-beta.1", features = ["metric_lines_lf", "metric_utf16"] }
 thiserror = "2.0"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+native-menu-icons = { path = "crates/native-menu-icons" }
+
 [profile.dev]
 debug = "limited"
 split-debuginfo = "unpacked"
