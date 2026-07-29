@@ -7,7 +7,7 @@ use std::{
 use gpui::{
     App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Render,
-    Styled as _, Subscription, Task, Window, div, px,
+    SharedString, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme as _, Root, Sizable as _, Theme, TitleBar,
@@ -44,6 +44,7 @@ const HOVER_REPAINT_DELAY: Duration = Duration::from_millis(175);
 
 pub struct Scratchpad {
     pub(crate) editor: Entity<InputState>,
+    pub(crate) editor_document: SharedString,
     pub(crate) calculation_decorations: TextDecorationCollection,
     pub(crate) syntax_decorations: TextDecorationCollection,
     pub(crate) spellcheck_decorations: TextDecorationCollection,
@@ -99,7 +100,7 @@ impl Scratchpad {
             theme_preference,
         } = init;
         Self::detect_automatic_syntaxes(&mut blocks);
-        let document = encode(&blocks);
+        let document: SharedString = encode(&blocks).into();
         let block_layouts = layouts(&document);
         let (calculations_enabled, calculation_rates) = calculation_snapshot(cx);
         let calculation_completion_provider = CalculationCompletionProvider::new(
@@ -115,7 +116,7 @@ impl Scratchpad {
                 InputState::new(window, cx)
                     .code_editor(PLAIN_TEXT_ID)
                     .line_number(false)
-                    .default_value(document)
+                    .default_value(document.clone())
                     .placeholder("Type code, prose, or anything else…"),
             );
             editor.lsp.completion_provider = Some(completion_provider_for_editor);
@@ -222,6 +223,7 @@ impl Scratchpad {
 
         let mut scratchpad = Self {
             editor,
+            editor_document: document,
             calculation_decorations,
             syntax_decorations,
             spellcheck_decorations,
@@ -290,11 +292,17 @@ impl Scratchpad {
         } else {
             SAVE_DEBOUNCE
         };
-        let store = self.store.clone();
-        let blocks = self.blocks.clone();
-        let document_id = self.active_document_id;
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
+            let Ok((store, document_id, blocks)) = this.update(cx, |this, _| {
+                (
+                    this.store.clone(),
+                    this.active_document_id,
+                    this.blocks.clone(),
+                )
+            }) else {
+                return;
+            };
             let result = cx
                 .background_executor()
                 .spawn(async move { store.save_document(document_id, &blocks) })

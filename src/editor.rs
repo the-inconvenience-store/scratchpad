@@ -17,8 +17,8 @@ use crate::{
     },
     language::{PLAIN_TEXT_ID, detect_syntax, syntax_by_id},
     model::{
-        Block, BlockLayout, block_index_at, decode, encode, insert_block_at, layouts,
-        split_block_at,
+        Block, BlockLayout, block_index_at, encode, insert_block_at, layouts, split_block_at,
+        sync_blocks,
     },
 };
 
@@ -59,7 +59,7 @@ impl Scratchpad {
         }
         self.pending_block_boundary_move = None;
         let value = editor.read(cx).value();
-        let previous_document = encode(&self.blocks);
+        let previous_document = self.editor_document.clone();
         let applying_calculation_update = self.applying_calculation_update;
         if applying_calculation_update {
             self.applying_calculation_update = false;
@@ -77,23 +77,19 @@ impl Scratchpad {
             self.adjust_calculation_ranges_after_edit(&previous_document, &value);
         }
 
-        let mut blocks = decode(&value, &self.blocks);
-        let mut changed_blocks = Vec::with_capacity(blocks.len());
-        for (index, block) in blocks.iter_mut().enumerate() {
-            let changed = self
-                .blocks
-                .get(index)
-                .is_none_or(|previous| previous.body != block.body);
-            if changed && !block.syntax_manually_selected {
+        let synced = sync_blocks(&value, std::mem::take(&mut self.blocks));
+        let mut blocks = synced.blocks;
+        for (block, changed) in blocks.iter_mut().zip(&synced.changed) {
+            if *changed && !block.syntax_manually_selected {
                 block.syntax = detect_syntax(&block.body).id.to_owned();
             }
-            changed_blocks.push(changed);
         }
         self.blocks = blocks;
-        self.block_layouts = layouts(&value);
+        self.editor_document = value.clone();
+        self.block_layouts = synced.layouts;
         self.syntax_styles.resize_with(self.blocks.len(), Vec::new);
         self.syntax_styles.truncate(self.blocks.len());
-        for (index, changed) in changed_blocks.into_iter().enumerate() {
+        for (index, changed) in synced.changed.into_iter().enumerate() {
             if changed {
                 self.syntax_styles[index] =
                     Self::build_block_syntax_styles(&self.blocks[index], cx);
@@ -199,13 +195,14 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let document = encode(&self.blocks);
+        let document: gpui::SharedString = encode(&self.blocks).into();
         self.block_layouts = layouts(&document);
         let target = self
             .block_layouts
             .get(target_block)
             .map(|layout| layout.range.start + local_offset.min(layout.range.len()))
             .unwrap_or(document.len());
+        self.editor_document = document.clone();
 
         self.editor.update(cx, |editor, cx| {
             editor.set_value(document, window, cx);

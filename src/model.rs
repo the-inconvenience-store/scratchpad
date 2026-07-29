@@ -18,29 +18,88 @@ pub struct BlockLayout {
     pub row_count: usize,
 }
 
-pub fn encode(blocks: &[Block]) -> String {
-    blocks
-        .iter()
-        .map(|block| block.body.as_str())
-        .collect::<Vec<_>>()
-        .join(BLOCK_SEPARATOR)
+pub struct SyncedBlocks {
+    pub blocks: Vec<Block>,
+    pub layouts: Vec<BlockLayout>,
+    pub changed: Vec<bool>,
 }
 
+pub fn encode(blocks: &[Block]) -> String {
+    encode_with_spare_capacity(blocks, 0)
+}
+
+pub fn encode_with_spare_capacity(blocks: &[Block], spare_capacity: usize) -> String {
+    let capacity = blocks
+        .iter()
+        .map(|block| block.body.len())
+        .sum::<usize>()
+        .saturating_add(
+            BLOCK_SEPARATOR
+                .len()
+                .saturating_mul(blocks.len().saturating_sub(1)),
+        )
+        .saturating_add(spare_capacity);
+    let mut encoded = String::with_capacity(capacity);
+    for (index, block) in blocks.iter().enumerate() {
+        if index > 0 {
+            encoded.push_str(BLOCK_SEPARATOR);
+        }
+        encoded.push_str(&block.body);
+    }
+    encoded
+}
+
+#[cfg(test)]
 pub fn decode(value: &str, previous: &[Block]) -> Vec<Block> {
-    block_ranges(value)
-        .into_iter()
-        .enumerate()
-        .map(|(index, range)| Block {
-            id: previous.get(index).and_then(|block| block.id),
-            body: value[range].to_owned(),
-            syntax: previous
-                .get(index)
-                .map_or_else(|| "text".to_owned(), |block| block.syntax.clone()),
-            syntax_manually_selected: previous
-                .get(index)
-                .is_some_and(|block| block.syntax_manually_selected),
-        })
-        .collect()
+    sync_blocks(value, previous.to_vec()).blocks
+}
+
+pub fn sync_blocks(value: &str, previous: Vec<Block>) -> SyncedBlocks {
+    let ranges = block_ranges(value);
+    let mut blocks = Vec::with_capacity(ranges.len());
+    let mut layouts = Vec::with_capacity(ranges.len());
+    let mut changed = Vec::with_capacity(ranges.len());
+    let mut previous = previous.into_iter();
+    let mut scanned_to = 0;
+    let mut start_row = 0;
+
+    for range in ranges {
+        start_row += value[scanned_to..range.start]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        let body = &value[range.clone()];
+        layouts.push(BlockLayout {
+            range: range.clone(),
+            start_row,
+            row_count: body.bytes().filter(|byte| *byte == b'\n').count() + 1,
+        });
+        scanned_to = range.start;
+
+        if let Some(mut block) = previous.next() {
+            let body_changed = block.body != body;
+            if body_changed {
+                block.body.clear();
+                block.body.push_str(body);
+            }
+            blocks.push(block);
+            changed.push(body_changed);
+        } else {
+            blocks.push(Block {
+                id: None,
+                body: body.to_owned(),
+                syntax: "text".to_owned(),
+                syntax_manually_selected: false,
+            });
+            changed.push(true);
+        }
+    }
+
+    SyncedBlocks {
+        blocks,
+        layouts,
+        changed,
+    }
 }
 
 pub fn layouts(value: &str) -> Vec<BlockLayout> {
@@ -208,6 +267,51 @@ mod tests {
             decode(&value, &previous),
             vec![block("one"), block("between\ntwo")]
         );
+    }
+
+    #[test]
+    fn sync_blocks_should_reuse_unchanged_body_allocation() {
+        let previous = vec![block("unchanged"), block("before")];
+        let unchanged_body_pointer = previous[0].body.as_ptr();
+
+        let synced = sync_blocks(&encode(&[block("unchanged"), block("after")]), previous);
+
+        assert_eq!(synced.blocks[0].body.as_ptr(), unchanged_body_pointer);
+    }
+
+    #[test]
+    fn sync_blocks_should_report_only_changed_blocks() {
+        let previous = vec![block("unchanged"), block("before")];
+
+        let synced = sync_blocks(&encode(&[block("unchanged"), block("after")]), previous);
+
+        assert_eq!(synced.changed, vec![false, true]);
+    }
+
+    #[test]
+    fn sync_blocks_should_reuse_changed_body_capacity() {
+        let mut body = String::with_capacity(64);
+        body.push_str("before");
+        let body_pointer = body.as_ptr();
+        let previous = vec![Block {
+            id: None,
+            body,
+            syntax: "text".to_owned(),
+            syntax_manually_selected: false,
+        }];
+
+        let synced = sync_blocks("after", previous);
+
+        assert_eq!(synced.blocks[0].body.as_ptr(), body_pointer);
+    }
+
+    #[test]
+    fn sync_blocks_should_return_document_layouts() {
+        let value = encode(&[block("first\nline"), block("\nsecond")]);
+
+        let synced = sync_blocks(&value, Vec::new());
+
+        assert_eq!(synced.layouts, layouts(&value));
     }
 
     #[test]

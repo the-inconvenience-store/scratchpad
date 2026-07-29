@@ -16,11 +16,12 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 use tempfile::TempDir;
 
 use crate::{
-    model::{Block, decode, encode, layouts},
+    model::{Block, encode, encode_with_spare_capacity, sync_blocks},
     store::Store,
 };
 
 const RESULT_SCHEMA_VERSION: u32 = 1;
+const BENCHMARK_EDIT: &str = "\nlet measured_value = 42;";
 
 #[derive(Debug)]
 pub struct BenchmarkCommand {
@@ -361,17 +362,14 @@ fn run_usage(
     {
         let document_index = counters.edits % documents.len();
         let (document_id, blocks) = &mut documents[document_index];
-        let block_index = counters.edits % blocks.len();
-        blocks[block_index]
-            .body
-            .push_str("\nlet measured_value = 42;");
-
-        let encoded = encode(blocks);
-        let block_layouts = layouts(&encoded);
-        if block_layouts.len() != blocks.len() {
+        let block_count = blocks.len();
+        let mut encoded = encode_with_spare_capacity(blocks, BENCHMARK_EDIT.len());
+        encoded.push_str(BENCHMARK_EDIT);
+        let synced = sync_blocks(&encoded, std::mem::take(blocks));
+        if synced.layouts.len() != block_count {
             bail!("layout generation changed the number of Blocks");
         }
-        *blocks = decode(&encoded, blocks);
+        *blocks = synced.blocks;
         counters.edits += 1;
 
         if counters.edits.is_multiple_of(scenario.save_every_edits) {

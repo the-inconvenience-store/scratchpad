@@ -445,9 +445,10 @@ impl Scratchpad {
                 block.syntax = detect_syntax(&block.body).id.to_owned();
             }
         }
-        let document = encode(&blocks);
+        let document: gpui::SharedString = encode(&blocks).into();
         self.blocks = blocks;
         self.block_layouts = layouts(&document);
+        self.editor_document = document.clone();
         self.syntax_styles = self
             .blocks
             .iter()
