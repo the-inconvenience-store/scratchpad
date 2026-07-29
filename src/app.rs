@@ -10,7 +10,7 @@ use gpui::{
     Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Root, Sizable as _, TITLE_BAR_HEIGHT, Theme, TitleBar,
+    ActiveTheme as _, Root, Sizable as _, Theme, TitleBar,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, TextDecoration, TextDecorationCollection},
     menu::{PopupMenu, PopupMenuItem},
@@ -22,6 +22,7 @@ use crate::{
     calculation::{
         CalculationCompletionProvider, CalculationState, ProtectedResult, calculation_snapshot,
     },
+    documents::Document,
     editor::PendingBlockBoundaryMove,
     editor_preferences::EditorPreferences,
     keybinds::{ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT},
@@ -35,6 +36,7 @@ use crate::{
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
 const MAX_DIRTY_AGE: Duration = Duration::from_secs(2);
+pub(crate) const SCRATCHPAD_TITLE_BAR_HEIGHT: Pixels = px(32.0);
 // gpui-component installs its hover popover after 150 ms without notifying the
 // editor to repaint. Refresh just after that delay so the new popover is shown.
 const HOVER_REPAINT_DELAY: Duration = Duration::from_millis(175);
@@ -47,9 +49,12 @@ pub struct Scratchpad {
     pub(crate) syntax_styles: Vec<Vec<TextDecoration>>,
     pub(crate) blocks: Vec<Block>,
     pub(crate) block_layouts: Vec<BlockLayout>,
-    store: Store,
-    dirty_since: Option<Instant>,
-    save_task: Option<Task<()>>,
+    pub(crate) documents: Vec<Document>,
+    pub(crate) active_document_id: i64,
+    pub(crate) switching_document: bool,
+    pub(crate) store: Store,
+    pub(crate) dirty_since: Option<Instant>,
+    pub(crate) save_task: Option<Task<()>>,
     pub(crate) spellcheck_enabled: bool,
     pub(crate) spellcheck_task: Option<Task<()>>,
     pub(crate) calculations_enabled: bool,
@@ -71,16 +76,27 @@ pub struct Scratchpad {
     _subscriptions: Vec<Subscription>,
 }
 
+pub struct ScratchpadInit {
+    pub blocks: Vec<Block>,
+    pub documents: Vec<Document>,
+    pub active_document_id: i64,
+    pub store: Store,
+    pub keybindings: KeybindingConfig,
+    pub editor_preferences: EditorPreferences,
+    pub theme_preference: ThemePreference,
+}
+
 impl Scratchpad {
-    pub fn new(
-        mut blocks: Vec<Block>,
-        store: Store,
-        keybindings: KeybindingConfig,
-        editor_preferences: EditorPreferences,
-        theme_preference: ThemePreference,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(init: ScratchpadInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let ScratchpadInit {
+            mut blocks,
+            documents,
+            active_document_id,
+            store,
+            keybindings,
+            editor_preferences,
+            theme_preference,
+        } = init;
         Self::detect_automatic_syntaxes(&mut blocks);
         let document = encode(&blocks);
         let block_layouts = layouts(&document);
@@ -191,8 +207,9 @@ impl Scratchpad {
             cx.on_app_quit(move |this, cx| {
                 let store = quit_store.clone();
                 let blocks = this.blocks.clone();
+                let document_id = this.active_document_id;
                 cx.background_executor().spawn(async move {
-                    if let Err(error) = store.save(&blocks) {
+                    if let Err(error) = store.save_document(document_id, &blocks) {
                         eprintln!("Scratchpad final save failed: {error}");
                     }
                 })
@@ -210,6 +227,9 @@ impl Scratchpad {
             syntax_styles,
             blocks,
             block_layouts,
+            documents,
+            active_document_id,
+            switching_document: false,
             store,
             dirty_since: None,
             save_task: None,
@@ -271,18 +291,21 @@ impl Scratchpad {
         };
         let store = self.store.clone();
         let blocks = self.blocks.clone();
+        let document_id = self.active_document_id;
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let result = cx
                 .background_executor()
-                .spawn(async move { store.save(&blocks) })
+                .spawn(async move { store.save_document(document_id, &blocks) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(saved) => {
-                        this.blocks = saved;
-                        this.dirty_since = None;
+                        if this.active_document_id == document_id {
+                            this.blocks = saved;
+                            this.dirty_since = None;
+                        }
                     }
                     Err(error) => eprintln!("Scratchpad save failed: {error}"),
                 }
@@ -298,16 +321,19 @@ impl Scratchpad {
         self.save_task.take();
         let store = self.store.clone();
         let blocks = self.blocks.clone();
+        let document_id = self.active_document_id;
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { store.save(&blocks) })
+                .spawn(async move { store.save_document(document_id, &blocks) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(saved) => {
-                        this.blocks = saved;
-                        this.dirty_since = None;
+                        if this.active_document_id == document_id {
+                            this.blocks = saved;
+                            this.dirty_since = None;
+                        }
                     }
                     Err(error) => eprintln!("Scratchpad save failed: {error}"),
                 }
@@ -382,7 +408,8 @@ impl Scratchpad {
                     .action_context(editor_focus)
                     .min_w(px(190.0))
                     .max_h(
-                        (window.viewport_size().height - TITLE_BAR_HEIGHT - px(8.0)).max(px(64.0)),
+                        (window.viewport_size().height - SCRATCHPAD_TITLE_BAR_HEIGHT - px(8.0))
+                            .max(px(64.0)),
                     )
                     .scrollable(true)
                     .item(
@@ -466,6 +493,7 @@ impl Render for Scratchpad {
         let active_block_index = block_index_at(&self.block_layouts, self.editor.read(cx).cursor())
             .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
         let footer = self.render_footer(active_block_index, cx);
+        let document_tabs = self.render_document_tabs(cx);
         let dialog_layer = Root::render_dialog_layer(window, cx);
 
         v_flex()
@@ -480,10 +508,19 @@ impl Render for Scratchpad {
             .capture_action(cx.listener(Self::create_block_at_start))
             .capture_action(cx.listener(Self::split_block))
             .capture_action(cx.listener(Self::change_syntax))
+            .capture_action(cx.listener(Self::create_document))
+            .capture_action(cx.listener(Self::open_document_picker))
+            .capture_action(cx.listener(Self::close_active_document))
+            .capture_action(cx.listener(Self::rename_active_document))
+            .capture_action(cx.listener(Self::delete_active_document))
             .capture_action(cx.listener(Self::move_to_block_start))
             .capture_action(cx.listener(Self::move_to_block_end))
             .capture_action(cx.listener(Self::select_block_or_all))
-            .child(TitleBar::new())
+            .child(
+                TitleBar::new()
+                    .h(SCRATCHPAD_TITLE_BAR_HEIGHT)
+                    .child(document_tabs),
+            )
             .child(
                 div()
                     .id("editor-body")

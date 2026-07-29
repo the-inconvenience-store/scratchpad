@@ -3,14 +3,14 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, RopeExt as _, TITLE_BAR_HEIGHT,
+    ActiveTheme as _, RopeExt as _,
     highlighter::SyntaxHighlighter,
     input::{InputState, SelectAll, TextDecoration},
 };
 use ropey::Rope;
 
 use crate::{
-    app::Scratchpad,
+    app::{SCRATCHPAD_TITLE_BAR_HEIGHT, Scratchpad},
     keybinds::{
         CreateBlockAfter, CreateBlockAtEnd, CreateBlockAtStart, CreateBlockBefore, MoveToBlockEnd,
         MoveToBlockStart, SplitBlock,
@@ -54,6 +54,9 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.switching_document {
+            return;
+        }
         self.pending_block_boundary_move = None;
         let value = editor.read(cx).value();
         let previous_document = encode(&self.blocks);
@@ -358,10 +361,9 @@ impl Scratchpad {
                 let Some(bounds) = editor.range_to_bounds(&(line_start..line_end)) else {
                     continue;
                 };
-                let top = bounds.origin.y - TITLE_BAR_HEIGHT;
+                let top = bounds.origin.y - SCRATCHPAD_TITLE_BAR_HEIGHT;
                 let height = bounds.size.height;
                 let line_number_height = editor.line_height().unwrap_or(height);
-                let is_first_row = row == block_rows.start;
                 let is_last_row = row + 1 == block_rows.end;
 
                 backgrounds.push(
@@ -376,7 +378,6 @@ impl Scratchpad {
                         } else {
                             cx.theme().muted.opacity(0.28)
                         })
-                        .when(is_first_row, |row| row.border_t_1())
                         .when(is_last_row, |row| row.border_b_1())
                         .border_color(cx.theme().border.opacity(0.55))
                         .into_any_element(),

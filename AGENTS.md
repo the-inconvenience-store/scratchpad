@@ -6,10 +6,11 @@ Scratchpad is a small, keyboard-first macOS application for quickly writing
 Rust, other programming languages, Markdown, and plain text. It is built with
 Rust, GPUI, GPUI Component, and SQLite.
 
-The app presents an ordered collection of independently styled blocks through
-one continuous code editor. Blocks have their own line numbering, syntax,
-spellcheck and inline-calculation behavior, while selection and cursor movement
-can cross block boundaries.
+The app manages multiple persisted documents. Each document presents an
+ordered collection of independently styled blocks through one continuous code
+editor. Blocks have their own line numbering, syntax, spellcheck and
+inline-calculation behavior, while selection and cursor movement can cross
+block boundaries within the active document.
 
 There is no explicit save command. Changes are persisted automatically to a
 local SQLite database using a bounded debounce, with additional flushes when
@@ -34,6 +35,8 @@ and Linux can be supported later.
 - `src/main.rs`: application startup, globals, native window, and menu setup.
 - `src/app.rs`: top-level `Scratchpad` state, rendering, autosave scheduling,
   toolbar, and integration between editor features.
+- `src/documents.rs`: document tabs, create/open/close/rename/delete flows, and
+  switching the shared editor between persisted documents.
 - `src/model.rs`: `Block`, block serialization, invisible block boundaries, and
   document layouts.
 - `src/editor.rs`: block creation, selection, navigation, gutter rendering, and
@@ -127,10 +130,13 @@ or keybinding behavior when changing those areas.
 - **Block**: One independently styled, editable, syntax-aware section in the
   Scratchpad. Use `Block` in domain types, functions, fields, actions, settings,
   tests, persistence schema, and user-facing copy.
-- **Scratchpad**: The ordered collection of blocks presented as one continuous
-  editor.
-- **Document**: The encoded text presented to the shared editor. It contains all
-  blocks and internal, non-user-editable block separators.
+- **Scratchpad**: The application and its persisted collection of documents.
+- **Document**: One named, persisted workspace containing an ordered collection
+  of Blocks. Documents can be open as tabs, closed without deletion, renamed,
+  reopened, or permanently deleted.
+- **Editor buffer**: The encoded text for the active Document presented to the
+  shared editor. It contains all of that Document's Blocks and internal,
+  non-user-editable block separators.
 - **Note**: Generic prose only when it does not refer to a Scratchpad block, such
   as third-party syntax metadata or example text. Do not use “note” as a synonym
   for the app's `Block` concept.

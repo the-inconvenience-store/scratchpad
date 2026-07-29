@@ -9,7 +9,7 @@ use directories::ProjectDirs;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use thiserror::Error;
 
-use crate::model::Block;
+use crate::{documents::Document, model::Block};
 
 const DATABASE_FILENAME: &str = "blocks.sqlite3";
 const LEGACY_DATABASE_FILENAME: &str = "notes.sqlite3";
@@ -46,15 +46,26 @@ impl Store {
         migrate_legacy_block_table(&connection)?;
         connection.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS documents (
+                id           INTEGER PRIMARY KEY,
+                title        TEXT NOT NULL,
+                tab_position INTEGER,
+                active       INTEGER NOT NULL DEFAULT 0,
+                created_at   INTEGER NOT NULL DEFAULT (unixepoch()),
+                updated_at   INTEGER NOT NULL DEFAULT (unixepoch())
+            );
+            INSERT INTO documents (id, title, tab_position, active)
+                SELECT 1, 'Scratchpad', 0, 1
+                WHERE NOT EXISTS (SELECT 1 FROM documents);
             CREATE TABLE IF NOT EXISTS blocks (
                 id          INTEGER PRIMARY KEY,
+                document_id INTEGER NOT NULL DEFAULT 1,
                 position    INTEGER NOT NULL,
                 body        TEXT NOT NULL,
                 syntax      TEXT NOT NULL DEFAULT 'text',
                 syntax_manually_selected INTEGER NOT NULL DEFAULT 0,
                 updated_at  INTEGER NOT NULL DEFAULT (unixepoch())
             );
-            CREATE UNIQUE INDEX IF NOT EXISTS blocks_position ON blocks(position);
             CREATE TABLE IF NOT EXISTS keybindings (
                 action      TEXT PRIMARY KEY,
                 keystroke   TEXT NOT NULL,
@@ -68,17 +79,33 @@ impl Store {
             ",
         )?;
         migrate_block_language_columns(&connection)?;
+        migrate_block_document_column(&connection)?;
+        connection.execute_batch(
+            "
+            DROP INDEX IF EXISTS blocks_position;
+            CREATE UNIQUE INDEX IF NOT EXISTS blocks_document_position
+                ON blocks(document_id, position);
+            ",
+        )?;
         migrate_legacy_keybinding_ids(&connection)?;
         Ok(store)
     }
 
+    #[cfg(test)]
     pub fn load(&self) -> Result<Vec<Block>, StoreError> {
+        let document_id = self.active_document_id()?;
+        self.load_document(document_id)
+    }
+
+    pub fn load_document(&self, document_id: i64) -> Result<Vec<Block>, StoreError> {
         let connection = self.connect()?;
         let mut statement = connection.prepare(
             "SELECT id, body, syntax, syntax_manually_selected
-                 FROM blocks ORDER BY position ASC",
+                 FROM blocks
+                 WHERE document_id = ?1
+                 ORDER BY position ASC",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map([document_id], |row| {
             Ok(Block {
                 id: Some(row.get(0)?),
                 body: row.get(1)?,
@@ -100,19 +127,126 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub fn save(&self, blocks: &[Block]) -> Result<Vec<Block>, StoreError> {
+        let document_id = self.active_document_id()?;
+        self.save_document(document_id, blocks)
+    }
+
+    pub fn save_document(
+        &self,
+        document_id: i64,
+        blocks: &[Block],
+    ) -> Result<Vec<Block>, StoreError> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
-        transaction.execute("DELETE FROM blocks", [])?;
+        transaction.execute("DELETE FROM blocks WHERE document_id = ?1", [document_id])?;
 
         let saved = blocks
             .iter()
             .enumerate()
-            .map(|(position, block)| save_block(&transaction, position, block))
+            .map(|(position, block)| save_block(&transaction, document_id, position, block))
             .collect::<Result<Vec<_>, _>>()?;
+        transaction.execute(
+            "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
+            [document_id],
+        )?;
 
         transaction.commit()?;
         Ok(saved)
+    }
+
+    pub fn load_documents(&self) -> Result<Vec<Document>, StoreError> {
+        let connection = self.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT id, title, tab_position, active
+             FROM documents
+             ORDER BY
+                CASE WHEN tab_position IS NULL THEN 1 ELSE 0 END,
+                tab_position,
+                updated_at DESC,
+                id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(Document {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                tab_position: row.get(2)?,
+                active: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn create_document(&self) -> Result<Document, StoreError> {
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction()?;
+        let title = next_untitled_title(&transaction)?;
+        let tab_position = next_tab_position(&transaction)?;
+        transaction.execute("UPDATE documents SET active = 0", [])?;
+        transaction.execute(
+            "INSERT INTO documents (title, tab_position, active, updated_at)
+             VALUES (?1, ?2, 1, unixepoch())",
+            params![title, tab_position],
+        )?;
+        let document = Document {
+            id: transaction.last_insert_rowid(),
+            title,
+            tab_position: Some(tab_position),
+            active: true,
+        };
+        transaction.commit()?;
+        Ok(document)
+    }
+
+    pub fn activate_document(&self, document_id: i64) -> Result<(), StoreError> {
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction()?;
+        let tab_position = transaction
+            .query_row(
+                "SELECT tab_position FROM documents WHERE id = ?1",
+                [document_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )?
+            .unwrap_or(next_tab_position(&transaction)?);
+        transaction.execute("UPDATE documents SET active = 0", [])?;
+        transaction.execute(
+            "UPDATE documents
+             SET active = 1, tab_position = ?2, updated_at = unixepoch()
+             WHERE id = ?1",
+            params![document_id, tab_position],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn close_document(&self, document_id: i64) -> Result<(), StoreError> {
+        let connection = self.connect()?;
+        connection.execute(
+            "UPDATE documents
+             SET active = 0, tab_position = NULL, updated_at = unixepoch()
+             WHERE id = ?1",
+            [document_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_document(&self, document_id: i64, title: &str) -> Result<(), StoreError> {
+        let connection = self.connect()?;
+        connection.execute(
+            "UPDATE documents SET title = ?2, updated_at = unixepoch() WHERE id = ?1",
+            params![document_id, title],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_document(&self, document_id: i64) -> Result<(), StoreError> {
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction()?;
+        transaction.execute("DELETE FROM blocks WHERE document_id = ?1", [document_id])?;
+        transaction.execute("DELETE FROM documents WHERE id = ?1", [document_id])?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn load_keybindings(&self) -> Result<BTreeMap<String, String>, StoreError> {
@@ -163,6 +297,16 @@ impl Store {
             connection.execute("DELETE FROM preferences WHERE key = ?1", [key])?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn active_document_id(&self) -> Result<i64, StoreError> {
+        let connection = self.connect()?;
+        Ok(connection.query_row(
+            "SELECT id FROM documents ORDER BY active DESC, id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     fn connect(&self) -> Result<Connection, StoreError> {
@@ -241,6 +385,20 @@ fn migrate_block_language_columns(connection: &Connection) -> Result<(), rusqlit
     Ok(())
 }
 
+fn migrate_block_document_column(connection: &Connection) -> Result<(), rusqlite::Error> {
+    let mut statement = connection.prepare("PRAGMA table_info(blocks)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|column| column == "document_id") {
+        connection.execute(
+            "ALTER TABLE blocks ADD COLUMN document_id INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn migrate_legacy_keybinding_ids(connection: &Connection) -> Result<(), rusqlite::Error> {
     for (legacy_id, block_id) in [
         ("create_block", "create_block_after"),
@@ -260,14 +418,16 @@ fn migrate_legacy_keybinding_ids(connection: &Connection) -> Result<(), rusqlite
 
 fn save_block(
     transaction: &Transaction<'_>,
+    document_id: i64,
     position: usize,
     block: &Block,
 ) -> Result<Block, rusqlite::Error> {
     transaction.execute(
         "INSERT INTO blocks
-            (position, body, syntax, syntax_manually_selected, updated_at)
-         VALUES (?1, ?2, ?3, ?4, unixepoch())",
+            (document_id, position, body, syntax, syntax_manually_selected, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
         params![
+            document_id,
             position as i64,
             block.body,
             block.syntax,
@@ -281,6 +441,34 @@ fn save_block(
         syntax: block.syntax.clone(),
         syntax_manually_selected: block.syntax_manually_selected,
     })
+}
+
+fn next_tab_position(transaction: &Transaction<'_>) -> Result<i64, rusqlite::Error> {
+    transaction.query_row(
+        "SELECT COALESCE(MAX(tab_position), -1) + 1 FROM documents",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn next_untitled_title(transaction: &Transaction<'_>) -> Result<String, rusqlite::Error> {
+    let mut candidate = "Untitled".to_owned();
+    let mut suffix = 2;
+    loop {
+        let exists = transaction
+            .query_row(
+                "SELECT 1 FROM documents WHERE title = ?1 LIMIT 1",
+                [&candidate],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Ok(candidate);
+        }
+        candidate = format!("Untitled {suffix}");
+        suffix += 1;
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +499,118 @@ mod tests {
                 syntax: "text".to_owned(),
                 syntax_manually_selected: false,
             }]
+        );
+        let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn new_database_should_create_one_open_active_document() {
+        let store = temporary_store();
+        let documents = store
+            .load_documents()
+            .unwrap_or_else(|error| panic!("documents should load: {error}"));
+
+        assert_eq!(
+            documents,
+            vec![Document {
+                id: 1,
+                title: "Scratchpad".to_owned(),
+                tab_position: Some(0),
+                active: true,
+            }]
+        );
+        let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn blocks_should_be_isolated_between_documents() {
+        let store = temporary_store();
+        let first = store
+            .load_documents()
+            .unwrap_or_else(|error| panic!("documents should load: {error}"))[0]
+            .id;
+        let second = store
+            .create_document()
+            .unwrap_or_else(|error| panic!("document should be created: {error}"));
+        let first_blocks = vec![Block {
+            id: None,
+            body: "first document".to_owned(),
+            syntax: "text".to_owned(),
+            syntax_manually_selected: false,
+        }];
+        let second_blocks = vec![Block {
+            id: None,
+            body: "second document".to_owned(),
+            syntax: "markdown".to_owned(),
+            syntax_manually_selected: true,
+        }];
+
+        store
+            .save_document(first, &first_blocks)
+            .unwrap_or_else(|error| panic!("first document should save: {error}"));
+        store
+            .save_document(second.id, &second_blocks)
+            .unwrap_or_else(|error| panic!("second document should save: {error}"));
+
+        assert_eq!(
+            store
+                .load_document(first)
+                .unwrap_or_else(|error| panic!("first document should load: {error}"))[0]
+                .body,
+            "first document"
+        );
+        assert_eq!(
+            store
+                .load_document(second.id)
+                .unwrap_or_else(|error| panic!("second document should load: {error}"))[0]
+                .body,
+            "second document"
+        );
+        let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn document_lifecycle_should_persist_open_title_and_delete_state() {
+        let store = temporary_store();
+        let document = store
+            .create_document()
+            .unwrap_or_else(|error| panic!("document should be created: {error}"));
+        store
+            .rename_document(document.id, "Ideas")
+            .unwrap_or_else(|error| panic!("document should rename: {error}"));
+        store
+            .close_document(document.id)
+            .unwrap_or_else(|error| panic!("document should close: {error}"));
+        let closed = store
+            .load_documents()
+            .unwrap_or_else(|error| panic!("documents should load: {error}"))
+            .into_iter()
+            .find(|candidate| candidate.id == document.id)
+            .unwrap_or_else(|| panic!("closed document should remain stored"));
+        assert_eq!(closed.title, "Ideas");
+        assert!(!closed.is_open());
+
+        store
+            .activate_document(document.id)
+            .unwrap_or_else(|error| panic!("document should reopen: {error}"));
+        let reopened = store
+            .load_documents()
+            .unwrap_or_else(|error| panic!("documents should load: {error}"))
+            .into_iter()
+            .find(|candidate| candidate.id == document.id)
+            .unwrap_or_else(|| panic!("reopened document should remain stored"));
+        assert!(reopened.is_open());
+        assert!(reopened.active);
+
+        store
+            .delete_document(document.id)
+            .unwrap_or_else(|error| panic!("document should delete: {error}"));
+        assert!(
+            store
+                .load_documents()
+                .unwrap_or_else(|error| panic!("documents should load: {error}"))
+                .into_iter()
+                .all(|candidate| candidate.id != document.id)
         );
         let _ = fs::remove_file(store.path());
     }
@@ -386,6 +686,13 @@ mod tests {
         assert_eq!(blocks[0].body, "# Existing block");
         assert_eq!(blocks[0].syntax, "text");
         assert!(!blocks[0].syntax_manually_selected);
+        assert_eq!(
+            store
+                .load_documents()
+                .unwrap_or_else(|error| panic!("migrated document should load: {error}"))[0]
+                .title,
+            "Scratchpad"
+        );
         let _ = fs::remove_file(path);
     }
 

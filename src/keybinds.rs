@@ -16,6 +16,11 @@ const INPUT_CONTEXT: &str = "Input";
 actions!(
     scratchpad,
     [
+        CreateDocument,
+        OpenDocument,
+        CloseDocument,
+        RenameDocument,
+        DeleteDocument,
         CreateBlockAfter,
         CreateBlockBefore,
         CreateBlockAtEnd,
@@ -31,6 +36,11 @@ actions!(
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum BindingId {
+    CreateDocument,
+    OpenDocument,
+    CloseDocument,
+    RenameDocument,
+    DeleteDocument,
     CreateBlockAfter,
     CreateBlockBefore,
     CreateBlockAtEnd,
@@ -62,7 +72,10 @@ pub struct BindingDefinition {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NativeMenuSection {
     Application,
-    File,
+    FileOpen,
+    FileManage,
+    FileNewBlock,
+    FileBlocks,
     EditHistory,
     EditClipboard,
     EditSelection,
@@ -72,51 +85,86 @@ enum NativeMenuSection {
 
 pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
     BindingDefinition {
+        id: BindingId::CreateDocument,
+        category: "Documents",
+        title: "New Document",
+        description: "Create and open a new document.",
+        native_menu_section: NativeMenuSection::FileOpen,
+    },
+    BindingDefinition {
+        id: BindingId::OpenDocument,
+        category: "Documents",
+        title: "Open Document",
+        description: "Choose an existing document to open.",
+        native_menu_section: NativeMenuSection::FileOpen,
+    },
+    BindingDefinition {
+        id: BindingId::CloseDocument,
+        category: "Documents",
+        title: "Close Document",
+        description: "Close the active document without deleting it.",
+        native_menu_section: NativeMenuSection::FileManage,
+    },
+    BindingDefinition {
+        id: BindingId::RenameDocument,
+        category: "Documents",
+        title: "Rename Document",
+        description: "Rename the active document.",
+        native_menu_section: NativeMenuSection::FileManage,
+    },
+    BindingDefinition {
+        id: BindingId::DeleteDocument,
+        category: "Documents",
+        title: "Delete Document",
+        description: "Permanently delete the active document and all of its blocks.",
+        native_menu_section: NativeMenuSection::FileManage,
+    },
+    BindingDefinition {
         id: BindingId::CreateBlockAfter,
-        category: "Document",
-        title: "New block after current",
+        category: "Blocks",
+        title: "New Block After Current",
         description: "Create a block below the active block and move the cursor to it.",
-        native_menu_section: NativeMenuSection::File,
+        native_menu_section: NativeMenuSection::FileNewBlock,
     },
     BindingDefinition {
         id: BindingId::CreateBlockBefore,
-        category: "Document",
-        title: "New block before current",
+        category: "Blocks",
+        title: "New Block Before Current",
         description: "Create a block above the active block and move the cursor to it.",
-        native_menu_section: NativeMenuSection::File,
+        native_menu_section: NativeMenuSection::FileNewBlock,
     },
     BindingDefinition {
         id: BindingId::CreateBlockAtEnd,
-        category: "Document",
-        title: "New block at end",
+        category: "Blocks",
+        title: "New Block at End",
         description: "Append a block to the scratchpad and move the cursor to it.",
-        native_menu_section: NativeMenuSection::File,
+        native_menu_section: NativeMenuSection::FileNewBlock,
     },
     BindingDefinition {
         id: BindingId::CreateBlockAtStart,
-        category: "Document",
-        title: "New block at start",
+        category: "Blocks",
+        title: "New Block at Start",
         description: "Prepend a block to the scratchpad and move the cursor to it.",
-        native_menu_section: NativeMenuSection::File,
+        native_menu_section: NativeMenuSection::FileNewBlock,
     },
     BindingDefinition {
         id: BindingId::SplitBlock,
-        category: "Document",
-        title: "Split block at cursor",
+        category: "Blocks",
+        title: "Split Block at Cursor",
         description: "Move the text after the cursor into a new block.",
-        native_menu_section: NativeMenuSection::File,
+        native_menu_section: NativeMenuSection::FileBlocks,
     },
     BindingDefinition {
         id: BindingId::ChangeSyntax,
         category: "Editor",
-        title: "Change language/syntax",
+        title: "Change Language/Syntax",
         description: "Open the language and syntax selector for the active block.",
         native_menu_section: NativeMenuSection::EditNavigation,
     },
     BindingDefinition {
         id: BindingId::OpenSettings,
         category: "Application",
-        title: "Open Settings",
+        title: "Settings",
         description: "Open Scratchpad settings.",
         native_menu_section: NativeMenuSection::Application,
     },
@@ -130,21 +178,21 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
     BindingDefinition {
         id: BindingId::MoveToBlockStart,
         category: "Editor",
-        title: "Start of block / scratchpad",
+        title: "Start of Block / Scratchpad",
         description: "Move to the start of the active block; press again to move to the first block.",
         native_menu_section: NativeMenuSection::EditNavigation,
     },
     BindingDefinition {
         id: BindingId::MoveToBlockEnd,
         category: "Editor",
-        title: "End of block / scratchpad",
+        title: "End of Block / Scratchpad",
         description: "Move to the end of the active block; press again to move to the final block.",
         native_menu_section: NativeMenuSection::EditNavigation,
     },
     BindingDefinition {
         id: BindingId::SelectAll,
         category: "Editor",
-        title: "Select block / select all",
+        title: "Select Block / Select All",
         description: "Select the active block; press again to select every block.",
         native_menu_section: NativeMenuSection::EditSelection,
     },
@@ -252,6 +300,11 @@ pub enum KeybindingError {
 impl BindingId {
     pub fn storage_key(self) -> &'static str {
         match self {
+            Self::CreateDocument => "create_document",
+            Self::OpenDocument => "open_document",
+            Self::CloseDocument => "close_document",
+            Self::RenameDocument => "rename_document",
+            Self::DeleteDocument => "delete_document",
             Self::CreateBlockAfter => "create_block_after",
             Self::CreateBlockBefore => "create_block_before",
             Self::CreateBlockAtEnd => "create_block_at_end",
@@ -360,6 +413,11 @@ fn definition(id: BindingId) -> &'static BindingDefinition {
 
 fn default_binding(id: BindingId) -> &'static str {
     match id {
+        BindingId::CreateDocument => "secondary-n",
+        BindingId::OpenDocument => "secondary-o",
+        BindingId::CloseDocument => "secondary-w",
+        BindingId::RenameDocument => "secondary-shift-r",
+        BindingId::DeleteDocument => "secondary-shift-backspace",
         BindingId::CreateBlockAfter => "secondary-enter",
         BindingId::CreateBlockBefore => "alt-enter",
         BindingId::CreateBlockAtEnd => "secondary-shift-enter",
@@ -389,6 +447,11 @@ fn action_name(id: BindingId) -> &'static str {
 
 fn boxed_action(id: BindingId) -> Box<dyn Action> {
     match id {
+        BindingId::CreateDocument => Box::new(CreateDocument),
+        BindingId::OpenDocument => Box::new(OpenDocument),
+        BindingId::CloseDocument => Box::new(CloseDocument),
+        BindingId::RenameDocument => Box::new(RenameDocument),
+        BindingId::DeleteDocument => Box::new(DeleteDocument),
         BindingId::CreateBlockAfter => Box::new(CreateBlockAfter),
         BindingId::CreateBlockBefore => Box::new(CreateBlockBefore),
         BindingId::CreateBlockAtEnd => Box::new(CreateBlockAtEnd),
@@ -411,7 +474,12 @@ fn boxed_action(id: BindingId) -> Box<dyn Action> {
 
 fn context(id: BindingId) -> Option<&'static str> {
     match id {
-        BindingId::CreateBlockAfter
+        BindingId::CreateDocument
+        | BindingId::OpenDocument
+        | BindingId::CloseDocument
+        | BindingId::RenameDocument
+        | BindingId::DeleteDocument
+        | BindingId::CreateBlockAfter
         | BindingId::CreateBlockBefore
         | BindingId::CreateBlockAtEnd
         | BindingId::CreateBlockAtStart
@@ -442,6 +510,11 @@ fn bind_replacement(cx: &mut App, id: BindingId, previous: &str, replacement: &s
 
 fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
     match id {
+        BindingId::CreateDocument => KeyBinding::new(binding, CreateDocument, context(id)),
+        BindingId::OpenDocument => KeyBinding::new(binding, OpenDocument, context(id)),
+        BindingId::CloseDocument => KeyBinding::new(binding, CloseDocument, context(id)),
+        BindingId::RenameDocument => KeyBinding::new(binding, RenameDocument, context(id)),
+        BindingId::DeleteDocument => KeyBinding::new(binding, DeleteDocument, context(id)),
         BindingId::CreateBlockAfter => KeyBinding::new(binding, CreateBlockAfter, context(id)),
         BindingId::CreateBlockBefore => KeyBinding::new(binding, CreateBlockBefore, context(id)),
         BindingId::CreateBlockAtEnd => KeyBinding::new(binding, CreateBlockAtEnd, context(id)),
@@ -487,7 +560,22 @@ fn native_menus() -> Vec<Menu> {
             .map(native_menu_item),
     );
 
-    let file_items = menu_section_items(NativeMenuSection::File);
+    let mut file_items = Vec::new();
+    for section in [NativeMenuSection::FileOpen, NativeMenuSection::FileManage] {
+        append_menu_section(&mut file_items, section);
+    }
+    let new_block_items = BINDING_DEFINITIONS
+        .iter()
+        .filter(|definition| definition.native_menu_section == NativeMenuSection::FileNewBlock)
+        .map(|definition| native_menu_item_named(definition, new_block_menu_title(definition.id)))
+        .collect::<Vec<_>>();
+    if !new_block_items.is_empty() {
+        file_items.push(MenuItem::separator());
+        file_items.push(MenuItem::submenu(
+            Menu::new("New Block").items(new_block_items),
+        ));
+    }
+    file_items.extend(menu_section_items(NativeMenuSection::FileBlocks));
     let mut edit_items = Vec::new();
     for section in [
         NativeMenuSection::EditHistory,
@@ -526,6 +614,10 @@ fn menu_section_items(section: NativeMenuSection) -> Vec<MenuItem> {
 }
 
 fn native_menu_item(definition: &BindingDefinition) -> MenuItem {
+    native_menu_item_named(definition, definition.title)
+}
+
+fn native_menu_item_named(definition: &BindingDefinition, name: &'static str) -> MenuItem {
     let os_action = match definition.id {
         BindingId::Cut => Some(OsAction::Cut),
         BindingId::Copy => Some(OsAction::Copy),
@@ -533,7 +625,7 @@ fn native_menu_item(definition: &BindingDefinition) -> MenuItem {
         _ => None,
     };
     MenuItem::Action {
-        name: native_menu_title(definition).into(),
+        name: name.into(),
         action: boxed_action(definition.id),
         os_action,
         checked: false,
@@ -541,12 +633,13 @@ fn native_menu_item(definition: &BindingDefinition) -> MenuItem {
     }
 }
 
-fn native_menu_title(definition: &BindingDefinition) -> &'static str {
-    match definition.id {
-        BindingId::OpenSettings => "Settings…",
-        BindingId::ChangeSyntax => "Change Language/Syntax…",
-        BindingId::Search => "Find…",
-        _ => definition.title,
+fn new_block_menu_title(id: BindingId) -> &'static str {
+    match id {
+        BindingId::CreateBlockAfter => "After Current",
+        BindingId::CreateBlockBefore => "Before Current",
+        BindingId::CreateBlockAtEnd => "At End",
+        BindingId::CreateBlockAtStart => "At Start",
+        _ => definition(id).title,
     }
 }
 
@@ -665,14 +758,20 @@ mod tests {
 
     #[test]
     fn native_menus_should_include_every_configurable_action_once() {
-        let mut actual = native_menus()
-            .into_iter()
-            .flat_map(|menu| menu.items)
-            .filter_map(|item| match item {
-                MenuItem::Action { action, .. } => Some(action.name()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        fn collect_action_names(items: Vec<MenuItem>, names: &mut Vec<&'static str>) {
+            for item in items {
+                match item {
+                    MenuItem::Action { action, .. } => names.push(action.name()),
+                    MenuItem::Submenu(menu) => collect_action_names(menu.items, names),
+                    MenuItem::Separator | MenuItem::SystemMenu(_) => {}
+                }
+            }
+        }
+
+        let mut actual = Vec::new();
+        for menu in native_menus() {
+            collect_action_names(menu.items, &mut actual);
+        }
         actual.sort_unstable();
         let mut expected = BINDING_DEFINITIONS
             .iter()
@@ -691,6 +790,74 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(names, ["Scratchpad", "File", "Edit"]);
+    }
+
+    #[test]
+    fn file_menu_should_separate_document_and_block_actions() {
+        let file_menu = native_menus()
+            .into_iter()
+            .find(|menu| menu.name == "File")
+            .unwrap_or_else(|| panic!("File menu should exist"));
+        let separators = file_menu
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| matches!(item, MenuItem::Separator).then_some(index))
+            .collect::<Vec<_>>();
+
+        assert_eq!(separators, [2, 6]);
+    }
+
+    #[test]
+    fn file_menu_should_group_new_block_actions_in_a_submenu() {
+        let file_menu = native_menus()
+            .into_iter()
+            .find(|menu| menu.name == "File")
+            .unwrap_or_else(|| panic!("File menu should exist"));
+        let submenu = file_menu
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Submenu(menu) if menu.name == "New Block" => Some(menu),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("New Block submenu should exist"));
+        let titles = submenu
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            titles,
+            ["After Current", "Before Current", "At End", "At Start"]
+        );
+    }
+
+    #[test]
+    fn native_menu_titles_should_match_binding_titles_without_ellipses() {
+        fn collect_titles(items: Vec<MenuItem>, titles: &mut Vec<gpui::SharedString>) {
+            for item in items {
+                match item {
+                    MenuItem::Action { name, .. } => titles.push(name),
+                    MenuItem::Submenu(menu) => {
+                        titles.push(menu.name.clone());
+                        collect_titles(menu.items, titles);
+                    }
+                    MenuItem::Separator | MenuItem::SystemMenu(_) => {}
+                }
+            }
+        }
+
+        let mut titles = Vec::new();
+        for menu in native_menus() {
+            collect_titles(menu.items, &mut titles);
+        }
+
+        assert!(titles.iter().all(|title| !title.contains('…')));
     }
 
     #[test]

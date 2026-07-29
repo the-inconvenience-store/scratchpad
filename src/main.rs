@@ -1,5 +1,6 @@
 mod app;
 mod calculation;
+mod documents;
 mod editor;
 mod editor_preferences;
 mod footer;
@@ -17,7 +18,7 @@ use gpui_component::{Root, TitleBar};
 use gpui_component_assets::Assets;
 
 use crate::{
-    app::Scratchpad,
+    app::{Scratchpad, ScratchpadInit},
     calculation::{install_calculations, load_currency_rates},
     editor_preferences::EditorPreferences,
     keybinds::{KeybindingConfig, QuitScratchpad},
@@ -29,7 +30,17 @@ use crate::{
 
 fn run() -> Result<()> {
     let store = Store::open_default().context("failed to open the Scratchpad database")?;
-    let blocks = store.load().context("failed to load blocks")?;
+    let documents = store.load_documents().context("failed to load documents")?;
+    let active_document = documents
+        .iter()
+        .find(|document| document.active)
+        .or_else(|| documents.iter().find(|document| document.is_open()))
+        .or_else(|| documents.first())
+        .context("Scratchpad did not create a default document")?;
+    let blocks = store
+        .load_document(active_document.id)
+        .context("failed to load blocks")?;
+    let active_document_id = active_document.id;
     let keybindings =
         KeybindingConfig::load(&store).context("failed to load keyboard shortcuts")?;
     let editor_preferences =
@@ -66,6 +77,7 @@ fn run() -> Result<()> {
             };
 
             let blocks_for_window = blocks.clone();
+            let documents_for_window = documents.clone();
             let store_for_window = store.clone();
             let keybindings_for_window = keybindings.clone();
             let editor_preferences_for_window = editor_preferences.clone();
@@ -73,11 +85,15 @@ fn run() -> Result<()> {
             if let Err(error) = cx.open_window(window_options, move |window, cx| {
                 let view = cx.new(|cx| {
                     Scratchpad::new(
-                        blocks_for_window,
-                        store_for_window,
-                        keybindings_for_window,
-                        editor_preferences_for_window,
-                        theme_preference_for_window,
+                        ScratchpadInit {
+                            blocks: blocks_for_window,
+                            documents: documents_for_window,
+                            active_document_id,
+                            store: store_for_window,
+                            keybindings: keybindings_for_window,
+                            editor_preferences: editor_preferences_for_window,
+                            theme_preference: theme_preference_for_window,
+                        },
                         window,
                         cx,
                     )

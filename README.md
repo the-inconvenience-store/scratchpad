@@ -1,7 +1,7 @@
 # Scratchpad
 
-A small, keyboard-first scratchpad for Rust code and text blocks on macOS,
-built with GPUI, GPUI Component, and SQLite.
+A small, keyboard-first, multi-document scratchpad for Rust code and text
+blocks on macOS, built with GPUI, GPUI Component, and SQLite.
 Inspired by [Edna](https://github.com/kjk/edna).
 
 ## Run
@@ -30,6 +30,9 @@ Launchpad, and the Dock. The original 1024×1024 export is retained at
 
 ## Keys
 
+- `⌘ N` creates a new document.
+- `⌘ O` opens an existing document.
+- `⌘ W` closes the active document without deleting it.
 - `⌘ Enter` creates a block after the active block.
 - `⌥ Enter` creates a block before the active block.
 - `⇧ ⌘ Enter` creates a block at the end of the scratchpad.
