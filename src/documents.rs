@@ -474,13 +474,15 @@ impl Scratchpad {
 
     fn save_active_document(&mut self) {
         self.save_task.take();
-        if let Err(error) = self
+        match self
             .store
             .save_document(self.active_document_id, &self.blocks)
         {
-            eprintln!("Scratchpad save failed: {error}");
-        } else {
-            self.dirty_since = None;
+            Ok(saved) => {
+                self.blocks = saved;
+                self.dirty_since = None;
+            }
+            Err(error) => eprintln!("Scratchpad save failed: {error}"),
         }
     }
 

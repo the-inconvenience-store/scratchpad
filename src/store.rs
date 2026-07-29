@@ -140,13 +140,49 @@ impl Store {
     ) -> Result<Vec<Block>, StoreError> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
-        transaction.execute("DELETE FROM blocks WHERE document_id = ?1", [document_id])?;
+        let mut existing_positions = {
+            let mut statement = transaction.prepare(
+                "SELECT id, position FROM blocks WHERE document_id = ?1 ORDER BY position",
+            )?;
+            statement
+                .query_map([document_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<BTreeMap<i64, i64>, _>>()?
+        };
+        let positions_changed = blocks.iter().enumerate().any(|(position, block)| {
+            block.id.is_some_and(|id| {
+                existing_positions
+                    .get(&id)
+                    .is_some_and(|saved_position| *saved_position != position as i64)
+            })
+        });
 
-        let saved = blocks
-            .iter()
-            .enumerate()
-            .map(|(position, block)| save_block(&transaction, document_id, position, block))
-            .collect::<Result<Vec<_>, _>>()?;
+        if positions_changed {
+            transaction.execute(
+                "UPDATE blocks SET position = -position - 1 WHERE document_id = ?1",
+                [document_id],
+            )?;
+        }
+
+        let mut saved = Vec::with_capacity(blocks.len());
+        for (position, block) in blocks.iter().enumerate() {
+            let saved_block = if block
+                .id
+                .is_some_and(|id| existing_positions.remove(&id).is_some())
+            {
+                update_block(&transaction, document_id, position, block)?;
+                block.clone()
+            } else {
+                insert_block(&transaction, document_id, position, block)?
+            };
+            saved.push(saved_block);
+        }
+
+        for block_id in existing_positions.keys() {
+            transaction.execute(
+                "DELETE FROM blocks WHERE id = ?1 AND document_id = ?2",
+                params![block_id, document_id],
+            )?;
+        }
         transaction.execute(
             "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
             [document_id],
@@ -416,7 +452,7 @@ fn migrate_legacy_keybinding_ids(connection: &Connection) -> Result<(), rusqlite
     Ok(())
 }
 
-fn save_block(
+fn insert_block(
     transaction: &Transaction<'_>,
     document_id: i64,
     position: usize,
@@ -441,6 +477,39 @@ fn save_block(
         syntax: block.syntax.clone(),
         syntax_manually_selected: block.syntax_manually_selected,
     })
+}
+
+fn update_block(
+    transaction: &Transaction<'_>,
+    document_id: i64,
+    position: usize,
+    block: &Block,
+) -> Result<(), rusqlite::Error> {
+    transaction.execute(
+        "UPDATE blocks
+         SET position = ?3,
+             body = ?4,
+             syntax = ?5,
+             syntax_manually_selected = ?6,
+             updated_at = unixepoch()
+         WHERE id = ?1
+           AND document_id = ?2
+           AND (
+               position != ?3
+               OR body != ?4
+               OR syntax != ?5
+               OR syntax_manually_selected != ?6
+           )",
+        params![
+            block.id,
+            document_id,
+            position as i64,
+            block.body,
+            block.syntax,
+            block.syntax_manually_selected
+        ],
+    )?;
+    Ok(())
 }
 
 fn next_tab_position(transaction: &Transaction<'_>) -> Result<i64, rusqlite::Error> {
@@ -647,6 +716,90 @@ mod tests {
                 ("second".to_owned(), "rust".to_owned(), true),
                 ("first".to_owned(), "markdown".to_owned(), false),
             ]
+        );
+        let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn save_should_preserve_ids_when_updating_existing_blocks() {
+        let store = temporary_store();
+        let blocks = vec![
+            Block {
+                id: None,
+                body: "alpha".to_owned(),
+                syntax: "text".to_owned(),
+                syntax_manually_selected: false,
+            },
+            Block {
+                id: None,
+                body: "beta".to_owned(),
+                syntax: "rust".to_owned(),
+                syntax_manually_selected: true,
+            },
+        ];
+        let mut saved = store
+            .save(&blocks)
+            .unwrap_or_else(|error| panic!("initial save failed: {error}"));
+        let original_ids = saved.iter().map(|block| block.id).collect::<Vec<_>>();
+        saved[0].body = "updated alpha".to_owned();
+
+        let updated = store
+            .save(&saved)
+            .unwrap_or_else(|error| panic!("update failed: {error}"));
+
+        assert_eq!(
+            updated.iter().map(|block| block.id).collect::<Vec<_>>(),
+            original_ids
+        );
+        assert_eq!(
+            store
+                .load()
+                .unwrap_or_else(|error| panic!("load failed: {error}")),
+            updated
+        );
+        let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn save_should_apply_insertions_deletions_and_reordering_incrementally() {
+        let store = temporary_store();
+        let blocks = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(|body| Block {
+                id: None,
+                body: body.to_owned(),
+                syntax: "text".to_owned(),
+                syntax_manually_selected: false,
+            })
+            .collect::<Vec<_>>();
+        let saved = store
+            .save(&blocks)
+            .unwrap_or_else(|error| panic!("initial save failed: {error}"));
+        let removed_id = saved[1].id;
+        let reordered = vec![
+            saved[2].clone(),
+            Block {
+                id: None,
+                body: "new".to_owned(),
+                syntax: "markdown".to_owned(),
+                syntax_manually_selected: true,
+            },
+            saved[0].clone(),
+        ];
+
+        let updated = store
+            .save(&reordered)
+            .unwrap_or_else(|error| panic!("structural update failed: {error}"));
+
+        assert_eq!(updated[0].id, saved[2].id);
+        assert!(updated[1].id.is_some());
+        assert_eq!(updated[2].id, saved[0].id);
+        assert!(updated.iter().all(|block| block.id != removed_id));
+        assert_eq!(
+            store
+                .load()
+                .unwrap_or_else(|error| panic!("load failed: {error}")),
+            updated
         );
         let _ = fs::remove_file(store.path());
     }
