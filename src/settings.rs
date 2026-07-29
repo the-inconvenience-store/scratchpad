@@ -358,7 +358,7 @@ impl SettingsView {
         }
     }
 
-    fn set_editor_bool(
+    pub(crate) fn set_editor_bool(
         &mut self,
         id: EditorPreferenceId,
         value: bool,

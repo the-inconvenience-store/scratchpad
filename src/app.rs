@@ -5,17 +5,16 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Render, Styled as _, Subscription,
-    Task, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Render,
+    Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme as _, Root, Sizable as _, TITLE_BAR_HEIGHT, Theme, TitleBar,
     button::{Button, ButtonVariants as _},
-    h_flex,
     input::{Input, InputEvent, InputState, TextDecoration, TextDecorationCollection},
-    kbd::Kbd,
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{PopupMenu, PopupMenuItem},
+    popover::Popover,
     v_flex,
 };
 
@@ -25,7 +24,7 @@ use crate::{
     },
     editor::PendingBlockBoundaryMove,
     editor_preferences::EditorPreferences,
-    keybinds::{CreateBlock, KeybindingConfig, SCRATCHPAD_CONTEXT},
+    keybinds::{ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT},
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
     model::{Block, BlockLayout, block_index_at, encode, layouts},
     settings::{SettingsView, register_settings_launcher},
@@ -63,6 +62,11 @@ pub struct Scratchpad {
     pub(crate) layout_refresh_pending: bool,
     pub(crate) last_viewport_width: Option<Pixels>,
     pub(crate) folding_enabled: Rc<Cell<bool>>,
+    pub(crate) settings: Entity<SettingsView>,
+    syntax_selector_open: bool,
+    syntax_menu: Option<Entity<PopupMenu>>,
+    pub(crate) footer_timestamp: String,
+    pub(crate) footer_clock_task: Option<Task<()>>,
     hover_repaint_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -221,9 +225,15 @@ impl Scratchpad {
             layout_refresh_pending: true,
             last_viewport_width: None,
             folding_enabled,
+            settings,
+            syntax_selector_open: false,
+            syntax_menu: None,
+            footer_timestamp: crate::footer::formatted_local_time(),
+            footer_clock_task: None,
             hover_repaint_task: None,
             _subscriptions,
         };
+        scratchpad.start_footer_clock(cx);
         scratchpad.schedule_spellcheck(cx);
         scratchpad.schedule_calculations(window, cx);
         scratchpad
@@ -306,7 +316,7 @@ impl Scratchpad {
         }));
     }
 
-    fn render_syntax_selector(
+    pub(crate) fn render_syntax_selector(
         &self,
         active_block_index: usize,
         cx: &mut Context<Self>,
@@ -315,16 +325,61 @@ impl Scratchpad {
         let active_syntax = active_block
             .map(|block| syntax_by_id(&block.syntax))
             .unwrap_or_else(|| syntax_by_id(PLAIN_TEXT_ID));
-        let active_is_automatic = active_block.is_none_or(|block| !block.syntax_manually_selected);
         let view = cx.entity();
+        let mut selector = Popover::new("syntax-selector-popover")
+            .appearance(false)
+            .overlay_closable(true)
+            .open(self.syntax_selector_open)
+            .on_open_change({
+                let view = view.clone();
+                move |open, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if *open {
+                            this.open_syntax_selector(window, cx);
+                        } else {
+                            this.close_syntax_selector(window, cx);
+                        }
+                    });
+                }
+            })
+            .trigger(
+                Button::new("syntax-selector")
+                    .xsmall()
+                    .ghost()
+                    .label(active_syntax.label),
+            );
 
-        Button::new("syntax-selector")
-            .xsmall()
-            .ghost()
-            .label(active_syntax.label)
-            .dropdown_menu(move |menu, window, _| {
+        if let Some(menu) = self.syntax_menu.clone() {
+            let menu_focus = menu.focus_handle(cx);
+            selector = selector
+                .track_focus(&menu_focus)
+                .content(move |_, _, _| menu.clone());
+        }
+
+        selector.into_any_element()
+    }
+
+    fn open_syntax_selector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.syntax_menu.as_ref() {
+            menu.focus_handle(cx).focus(window, cx);
+            return;
+        }
+
+        let active_block_index = block_index_at(&self.block_layouts, self.editor.read(cx).cursor())
+            .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
+        let active_block = self.blocks.get(active_block_index);
+        let active_syntax = active_block
+            .map(|block| syntax_by_id(&block.syntax))
+            .unwrap_or_else(|| syntax_by_id(PLAIN_TEXT_ID));
+        let active_is_automatic = active_block.is_none_or(|block| !block.syntax_manually_selected);
+        let editor_focus = self.editor.focus_handle(cx);
+        let view = cx.entity();
+        let menu = PopupMenu::build(window, cx, {
+            let view = view.clone();
+            move |menu, window, _| {
                 let auto_view = view.clone();
                 let mut menu = menu
+                    .action_context(editor_focus)
                     .min_w(px(190.0))
                     .max_h(
                         (window.viewport_size().height - TITLE_BAR_HEIGHT - px(8.0)).max(px(64.0)),
@@ -356,8 +411,34 @@ impl Scratchpad {
                     );
                 }
                 menu
+            }
+        });
+        window
+            .subscribe(&menu, cx, {
+                let view = view.clone();
+                move |_, _: &DismissEvent, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.close_syntax_selector(window, cx);
+                    });
+                }
             })
-            .into_any_element()
+            .detach();
+        self.syntax_selector_open = true;
+        self.syntax_menu = Some(menu.clone());
+        menu.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_syntax_selector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.syntax_selector_open = false;
+        self.syntax_menu = None;
+        self.editor.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn change_syntax(&mut self, _: &ChangeSyntax, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.open_syntax_selector(window, cx);
     }
 }
 
@@ -384,9 +465,7 @@ impl Render for Scratchpad {
         let (backgrounds, line_numbers) = self.visible_block_rows(line_number_gutter_width, cx);
         let active_block_index = block_index_at(&self.block_layouts, self.editor.read(cx).cursor())
             .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
-        let syntax_selector = self.render_syntax_selector(active_block_index, cx);
-        let new_block_shortcut =
-            Kbd::binding_for_action(&CreateBlock, Some(SCRATCHPAD_CONTEXT), window);
+        let footer = self.render_footer(active_block_index, cx);
         let dialog_layer = Root::render_dialog_layer(window, cx);
 
         v_flex()
@@ -395,32 +474,16 @@ impl Render for Scratchpad {
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .capture_action(cx.listener(Self::create_block))
+            .capture_action(cx.listener(Self::create_block_after))
+            .capture_action(cx.listener(Self::create_block_before))
+            .capture_action(cx.listener(Self::create_block_at_end))
+            .capture_action(cx.listener(Self::create_block_at_start))
+            .capture_action(cx.listener(Self::split_block))
+            .capture_action(cx.listener(Self::change_syntax))
             .capture_action(cx.listener(Self::move_to_block_start))
             .capture_action(cx.listener(Self::move_to_block_end))
             .capture_action(cx.listener(Self::select_block_or_all))
-            .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .pr_3()
-                        .justify_between()
-                        .child(div().text_sm().child("Scratchpad"))
-                        .child(h_flex().gap_2().child(syntax_selector).when_some(
-                            new_block_shortcut,
-                            |bar, shortcut| {
-                                bar.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(shortcut)
-                                        .child("New block"),
-                                )
-                            },
-                        )),
-                ),
-            )
+            .child(TitleBar::new())
             .child(
                 div()
                     .id("editor-body")
@@ -439,7 +502,8 @@ impl Render for Scratchpad {
                             .py_0()
                             .h_full(),
                     )
-                    .children(line_numbers),
+                    .children(line_numbers)
+                    .child(footer),
             )
             .children(dialog_layer)
     }

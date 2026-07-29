@@ -11,9 +11,15 @@ use ropey::Rope;
 
 use crate::{
     app::Scratchpad,
-    keybinds::{CreateBlock, MoveToBlockEnd, MoveToBlockStart},
+    keybinds::{
+        CreateBlockAfter, CreateBlockAtEnd, CreateBlockAtStart, CreateBlockBefore, MoveToBlockEnd,
+        MoveToBlockStart, SplitBlock,
+    },
     language::{PLAIN_TEXT_ID, detect_syntax, syntax_by_id},
-    model::{Block, BlockLayout, block_index_at, decode, encode, insert_block_after, layouts},
+    model::{
+        Block, BlockLayout, block_index_at, decode, encode, insert_block_at, layouts,
+        split_block_at,
+    },
 };
 
 const LINE_NUMBER_HORIZONTAL_INSET: Pixels = px(4.0);
@@ -31,6 +37,14 @@ pub(crate) struct PendingBlockBoundaryMove {
     direction: BlockBoundaryDirection,
     block_index: usize,
     pub(crate) target: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BlockInsertion {
+    BeforeCurrent,
+    AfterCurrent,
+    Start,
+    End,
 }
 
 impl Scratchpad {
@@ -93,9 +107,45 @@ impl Scratchpad {
         cx.notify();
     }
 
-    pub(crate) fn create_block(
+    pub(crate) fn create_block_after(
         &mut self,
-        _: &CreateBlock,
+        _: &CreateBlockAfter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_block(BlockInsertion::AfterCurrent, window, cx);
+    }
+
+    pub(crate) fn create_block_before(
+        &mut self,
+        _: &CreateBlockBefore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_block(BlockInsertion::BeforeCurrent, window, cx);
+    }
+
+    pub(crate) fn create_block_at_end(
+        &mut self,
+        _: &CreateBlockAtEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_block(BlockInsertion::End, window, cx);
+    }
+
+    pub(crate) fn create_block_at_start(
+        &mut self,
+        _: &CreateBlockAtStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_block(BlockInsertion::Start, window, cx);
+    }
+
+    fn create_block(
+        &mut self,
+        insertion: BlockInsertion,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -104,19 +154,59 @@ impl Scratchpad {
         let cursor = self.editor.read(cx).cursor();
         let active = block_index_at(&self.block_layouts, cursor)
             .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
-        let inserted = insert_block_after(&mut self.blocks, active);
+        let insertion_index = block_insertion_index(insertion, active, self.blocks.len());
+        let inserted = insert_block_at(&mut self.blocks, insertion_index);
         self.syntax_styles.insert(inserted, Vec::new());
+        self.apply_block_structure_change(inserted, 0, window, cx);
+    }
+
+    pub(crate) fn split_block(
+        &mut self,
+        _: &SplitBlock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.pending_block_boundary_move = None;
+        let cursor = self.editor.read(cx).cursor();
+        let Some(active) = block_index_at(&self.block_layouts, cursor) else {
+            return;
+        };
+        let Some(layout) = self.block_layouts.get(active) else {
+            return;
+        };
+        let local_offset = cursor
+            .saturating_sub(layout.range.start)
+            .min(layout.range.len());
+        let Some(inserted) = split_block_at(&mut self.blocks, active, local_offset) else {
+            return;
+        };
+        self.syntax_styles[active] = Self::build_block_syntax_styles(&self.blocks[active], cx);
+        self.syntax_styles.insert(
+            inserted,
+            Self::build_block_syntax_styles(&self.blocks[inserted], cx),
+        );
+        self.apply_block_structure_change(inserted, 0, window, cx);
+    }
+
+    fn apply_block_structure_change(
+        &mut self,
+        target_block: usize,
+        local_offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let document = encode(&self.blocks);
         self.block_layouts = layouts(&document);
-        let new_range = self
+        let target = self
             .block_layouts
-            .get(inserted)
-            .map(|layout| layout.range.clone())
-            .unwrap_or(document.len()..document.len());
+            .get(target_block)
+            .map(|layout| layout.range.start + local_offset.min(layout.range.len()))
+            .unwrap_or(document.len());
 
         self.editor.update(cx, |editor, cx| {
             editor.set_value(document, window, cx);
-            editor.set_selected_range(new_range.start..new_range.start, cx);
+            editor.set_selected_range(target..target, cx);
             editor.focus(window, cx);
         });
         self.refresh_syntax_decorations(cx);
@@ -386,6 +476,19 @@ impl Scratchpad {
     }
 }
 
+fn block_insertion_index(
+    insertion: BlockInsertion,
+    active_block: usize,
+    block_count: usize,
+) -> usize {
+    match insertion {
+        BlockInsertion::BeforeCurrent => active_block.min(block_count),
+        BlockInsertion::AfterCurrent => active_block.saturating_add(1).min(block_count),
+        BlockInsertion::Start => 0,
+        BlockInsertion::End => block_count,
+    }
+}
+
 fn block_boundary_destination(
     cursor: usize,
     layouts: &[BlockLayout],
@@ -451,6 +554,19 @@ fn gutter_layout(label_width: Pixels, folding_enabled: bool) -> (Pixels, Pixels)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_insertion_index_should_place_blocks_relative_to_the_active_block() {
+        assert_eq!(
+            [
+                block_insertion_index(BlockInsertion::BeforeCurrent, 2, 5),
+                block_insertion_index(BlockInsertion::AfterCurrent, 2, 5),
+                block_insertion_index(BlockInsertion::Start, 2, 5),
+                block_insertion_index(BlockInsertion::End, 2, 5),
+            ],
+            [2, 3, 0, 5]
+        );
+    }
 
     #[test]
     fn largest_line_number_should_use_the_longest_block() {

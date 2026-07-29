@@ -243,7 +243,8 @@ fn migrate_block_language_columns(connection: &Connection) -> Result<(), rusqlit
 
 fn migrate_legacy_keybinding_ids(connection: &Connection) -> Result<(), rusqlite::Error> {
     for (legacy_id, block_id) in [
-        ("create_note", "create_block"),
+        ("create_block", "create_block_after"),
+        ("create_note", "create_block_after"),
         ("move_to_note_start", "move_to_block_start"),
         ("move_to_note_end", "move_to_block_end"),
     ] {
@@ -414,7 +415,9 @@ mod tests {
                     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
                 );
                 INSERT INTO keybindings (action, keystroke)
-                    VALUES ('create_note', 'secondary-shift-enter');
+                    VALUES
+                        ('create_note', 'secondary-shift-enter'),
+                        ('create_block', 'secondary-alt-n');
                 ",
             )
             .unwrap_or_else(|error| panic!("legacy database setup failed: {error}"));
@@ -431,9 +434,10 @@ mod tests {
 
         assert_eq!(blocks[0].body, "# Existing block");
         assert_eq!(
-            keybindings.get("create_block"),
-            Some(&"secondary-shift-enter".to_owned())
+            keybindings.get("create_block_after"),
+            Some(&"secondary-alt-n".to_owned())
         );
+        assert!(!keybindings.contains_key("create_block"));
         assert!(!keybindings.contains_key("create_note"));
         let _ = fs::remove_file(path);
     }

@@ -5764,10 +5764,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "betlang",
+ "chrono",
  "directories",
  "fend-core",
  "gpui",
  "gpui-component",
+ "gpui-component-assets",
  "gpui_platform",
  "lsp-types",
  "numbat-exchange-rates",

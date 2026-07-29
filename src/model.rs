@@ -106,8 +106,8 @@ pub fn block_index_at(layouts: &[BlockLayout], cursor: usize) -> Option<usize> {
         .or_else(|| layouts.len().checked_sub(1))
 }
 
-pub fn insert_block_after(blocks: &mut Vec<Block>, index: usize) -> usize {
-    let new_index = (index + 1).min(blocks.len());
+pub fn insert_block_at(blocks: &mut Vec<Block>, index: usize) -> usize {
+    let new_index = index.min(blocks.len());
     blocks.insert(
         new_index,
         Block {
@@ -118,6 +118,24 @@ pub fn insert_block_after(blocks: &mut Vec<Block>, index: usize) -> usize {
         },
     );
     new_index
+}
+
+pub fn split_block_at(blocks: &mut Vec<Block>, index: usize, offset: usize) -> Option<usize> {
+    let block = blocks.get_mut(index)?;
+    if !block.body.is_char_boundary(offset) {
+        return None;
+    }
+
+    let trailing_body = block.body.split_off(offset);
+    let trailing_block = Block {
+        id: None,
+        body: trailing_body,
+        syntax: block.syntax.clone(),
+        syntax_manually_selected: block.syntax_manually_selected,
+    };
+    let new_index = index + 1;
+    blocks.insert(new_index, trailing_block);
+    Some(new_index)
 }
 
 #[cfg(test)]
@@ -208,11 +226,44 @@ mod tests {
     }
 
     #[test]
-    fn insert_block_after_should_place_block_below_active_block() {
+    fn insert_block_at_should_place_block_at_requested_index() {
         let mut blocks = vec![block("first"), block("last")];
 
-        let inserted = insert_block_after(&mut blocks, 0);
+        let inserted = insert_block_at(&mut blocks, 1);
 
         assert_eq!(inserted, 1);
+    }
+
+    #[test]
+    fn split_block_at_should_move_trailing_text_into_a_new_block() {
+        let mut blocks = vec![block("beforeafter")];
+
+        let inserted = split_block_at(&mut blocks, 0, 6);
+
+        assert_eq!(inserted, Some(1));
+        assert_eq!(blocks, vec![block("before"), block("after")]);
+    }
+
+    #[test]
+    fn split_block_at_should_preserve_the_selected_syntax() {
+        let mut source = block("let value = 1;");
+        source.syntax = "rust".to_owned();
+        source.syntax_manually_selected = true;
+        let mut blocks = vec![source];
+
+        let inserted = split_block_at(&mut blocks, 0, 4);
+
+        assert!(inserted.is_some());
+        assert_eq!(blocks[1].syntax, "rust");
+        assert!(blocks[1].syntax_manually_selected);
+    }
+
+    #[test]
+    fn split_block_at_should_reject_an_invalid_utf8_boundary() {
+        let mut blocks = vec![block("aé")];
+
+        let inserted = split_block_at(&mut blocks, 0, 2);
+
+        assert_eq!(inserted, None);
     }
 }

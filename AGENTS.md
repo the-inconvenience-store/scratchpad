@@ -112,6 +112,9 @@ or keybinding behavior when changing those areas.
 - Use GPUI's `secondary` modifier for Command on macOS and Control on Windows
   and Linux. Do not hard-code macOS-only shortcuts unless the behavior is
   genuinely platform-specific.
+- Declare user actions in `BINDING_DEFINITIONS`, including their native menu
+  section. Settings and the operating-system menu bar are generated from this
+  shared registry; do not add a shortcut or menu item through a separate list.
 - Put every configurable editor behavior in Settings and persist it through the
   existing preference system.
 - Theme-aware colors must come from the active GPUI Component theme rather than

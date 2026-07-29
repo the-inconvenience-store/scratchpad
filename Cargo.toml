@@ -8,11 +8,13 @@ description = "A keyboard-first scratchpad for code and text blocks."
 [dependencies]
 anyhow = "1.0"
 betlang = "0.1.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6.0"
 fend-core = "1.5.8"
 gpui = { git = "https://github.com/zed-industries/zed" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "runtime_shaders"] }
 gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "f07891005fd9db2daace3fe6a1f1e4b57e70e96c", features = ["tree-sitter-languages"] }
+gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "f07891005fd9db2daace3fe6a1f1e4b57e70e96c" }
 lsp-types = "0.97"
 os-spellcheck = { git = "https://github.com/packetThrower/zorite", package = "os-spellcheck" }
 numbat-exchange-rates = { version = "0.6.0", features = ["fetch-exchangerates"] }

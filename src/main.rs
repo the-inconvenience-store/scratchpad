@@ -2,6 +2,7 @@ mod app;
 mod calculation;
 mod editor;
 mod editor_preferences;
+mod footer;
 mod keybinds;
 mod language;
 mod model;
@@ -13,6 +14,7 @@ mod theme_preferences;
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, TitleBar};
+use gpui_component_assets::Assets;
 
 use crate::{
     app::Scratchpad,
@@ -35,55 +37,57 @@ fn run() -> Result<()> {
     let theme_preference =
         ThemePreference::load(&store).context("failed to load theme preference")?;
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        gpui_component::init(cx);
-        install_calculations(editor_preferences.calculations, cx);
-        load_currency_rates(cx);
-        install_spellcheck_preference(editor_preferences.spellcheck, cx);
-        if let Err(error) = install_bundled_themes(cx) {
-            eprintln!("failed to load bundled themes: {error:#}");
-        }
-        let mut theme_preference = theme_preference.clone();
-        theme_preference.validate(cx);
-        theme_preference.apply(cx);
-        install_settings_action(cx);
-        keybinds::install(&keybindings, cx);
-        cx.on_action(|_: &QuitScratchpad, cx| cx.quit());
+    gpui_platform::application()
+        .with_assets(Assets)
+        .run(move |cx: &mut App| {
+            gpui_component::init(cx);
+            install_calculations(editor_preferences.calculations, cx);
+            load_currency_rates(cx);
+            install_spellcheck_preference(editor_preferences.spellcheck, cx);
+            if let Err(error) = install_bundled_themes(cx) {
+                eprintln!("failed to load bundled themes: {error:#}");
+            }
+            let mut theme_preference = theme_preference.clone();
+            theme_preference.validate(cx);
+            theme_preference.apply(cx);
+            install_settings_action(cx);
+            keybinds::install(&keybindings, cx);
+            cx.on_action(|_: &QuitScratchpad, cx| cx.quit());
 
-        let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(860.0), px(680.0)),
-                cx,
-            ))),
-            app_id: Some("dev.scratchpad.Scratchpad".to_owned()),
-            titlebar: Some(TitleBar::title_bar_options()),
-            ..Default::default()
-        };
-
-        let blocks_for_window = blocks.clone();
-        let store_for_window = store.clone();
-        let keybindings_for_window = keybindings.clone();
-        let editor_preferences_for_window = editor_preferences.clone();
-        let theme_preference_for_window = theme_preference.clone();
-        if let Err(error) = cx.open_window(window_options, move |window, cx| {
-            let view = cx.new(|cx| {
-                Scratchpad::new(
-                    blocks_for_window,
-                    store_for_window,
-                    keybindings_for_window,
-                    editor_preferences_for_window,
-                    theme_preference_for_window,
-                    window,
+            let window_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(860.0), px(680.0)),
                     cx,
-                )
-            });
-            cx.new(|cx| Root::new(view, window, cx))
-        }) {
-            eprintln!("failed to open Scratchpad window: {error}");
-            cx.quit();
-        }
-    });
+                ))),
+                app_id: Some("dev.scratchpad.Scratchpad".to_owned()),
+                titlebar: Some(TitleBar::title_bar_options()),
+                ..Default::default()
+            };
+
+            let blocks_for_window = blocks.clone();
+            let store_for_window = store.clone();
+            let keybindings_for_window = keybindings.clone();
+            let editor_preferences_for_window = editor_preferences.clone();
+            let theme_preference_for_window = theme_preference.clone();
+            if let Err(error) = cx.open_window(window_options, move |window, cx| {
+                let view = cx.new(|cx| {
+                    Scratchpad::new(
+                        blocks_for_window,
+                        store_for_window,
+                        keybindings_for_window,
+                        editor_preferences_for_window,
+                        theme_preference_for_window,
+                        window,
+                        cx,
+                    )
+                });
+                cx.new(|cx| Root::new(view, window, cx))
+            }) {
+                eprintln!("failed to open Scratchpad window: {error}");
+                cx.quit();
+            }
+        });
 
     Ok(())
 }
