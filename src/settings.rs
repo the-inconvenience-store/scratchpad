@@ -1,3 +1,5 @@
+use std::{cell::Cell, rc::Rc};
+
 use gpui::{
     App, Context, Entity, EntityId, FocusHandle, Focusable, Global, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _, Window, div,
@@ -163,6 +165,7 @@ pub struct SettingsView {
     editor_preferences: EditorPreferences,
     theme_preference: ThemePreference,
     editor: Entity<InputState>,
+    folding_enabled: Rc<Cell<bool>>,
     recording: Option<BindingId>,
     error: Option<(BindingId, String)>,
     editor_error: Option<(EditorPreferenceId, String)>,
@@ -185,6 +188,7 @@ impl SettingsView {
         editor_preferences: EditorPreferences,
         theme_preference: ThemePreference,
         editor: Entity<InputState>,
+        folding_enabled: Rc<Cell<bool>>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -193,6 +197,7 @@ impl SettingsView {
             editor_preferences,
             theme_preference,
             editor,
+            folding_enabled,
             recording: None,
             error: None,
             editor_error: None,
@@ -405,6 +410,7 @@ impl SettingsView {
                 if id == EditorPreferenceId::Calculations {
                     set_calculations_enabled(self.editor_preferences.calculations, cx);
                 }
+                self.folding_enabled.set(self.editor_preferences.folding);
                 let preferences = self.editor_preferences.clone();
                 self.editor.update(cx, |state, cx| {
                     preferences.apply_live(state, window, cx);

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -61,6 +62,7 @@ pub struct Scratchpad {
     pub(crate) pending_note_boundary_move: Option<PendingNoteBoundaryMove>,
     pub(crate) layout_refresh_pending: bool,
     pub(crate) last_viewport_width: Option<Pixels>,
+    pub(crate) folding_enabled: Rc<Cell<bool>>,
     hover_repaint_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -108,6 +110,7 @@ impl Scratchpad {
         let spellcheck_decorations = editor.update(cx, |editor, cx| {
             editor.create_decorations_collection(Vec::new(), cx)
         });
+        let folding_enabled = Rc::new(Cell::new(editor_preferences.folding));
         let syntax_styles = notes
             .iter()
             .map(|note| Self::build_note_syntax_styles(note, cx))
@@ -124,6 +127,7 @@ impl Scratchpad {
                 editor_preferences,
                 theme_preference,
                 editor_for_settings,
+                folding_enabled.clone(),
                 cx,
             )
         });
@@ -216,6 +220,7 @@ impl Scratchpad {
             pending_note_boundary_move: None,
             layout_refresh_pending: true,
             last_viewport_width: None,
+            folding_enabled,
             hover_repaint_task: None,
             _subscriptions,
         };
@@ -374,7 +379,8 @@ impl Render for Scratchpad {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
 
-        let line_number_gutter_width = self.line_number_gutter_width(window, cx);
+        let (line_number_gutter_width, editor_left_padding) =
+            self.line_number_gutter_layout(window, cx);
         let (backgrounds, line_numbers) = self.visible_note_rows(line_number_gutter_width, cx);
         let active_note_index = note_index_at(&self.note_layouts, self.editor.read(cx).cursor())
             .unwrap_or_else(|| self.notes.len().saturating_sub(1));
@@ -429,7 +435,7 @@ impl Render for Scratchpad {
                             .appearance(false)
                             .bordered(false)
                             .focus_bordered(false)
-                            .pl(line_number_gutter_width)
+                            .pl(editor_left_padding)
                             .py_0()
                             .h_full(),
                     )

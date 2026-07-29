@@ -16,7 +16,9 @@ use crate::{
     model::{Note, NoteLayout, decode, encode, insert_note_after, layouts, note_index_at},
 };
 
-const LINE_NUMBER_HORIZONTAL_INSET: Pixels = px(8.0);
+const LINE_NUMBER_HORIZONTAL_INSET: Pixels = px(4.0);
+const CODE_EDITOR_LINE_NUMBER_MARGIN: Pixels = px(10.0);
+const CODE_EDITOR_FOLDING_MARGIN: Pixels = px(18.0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NoteBoundaryDirection {
@@ -308,7 +310,11 @@ impl Scratchpad {
         (backgrounds, line_numbers)
     }
 
-    pub(crate) fn line_number_gutter_width(&self, window: &mut Window, cx: &App) -> Pixels {
+    pub(crate) fn line_number_gutter_layout(
+        &self,
+        window: &mut Window,
+        cx: &App,
+    ) -> (Pixels, Pixels) {
         let label = largest_line_number(&self.note_layouts).to_string();
         let font = Font {
             family: cx.theme().mono_font_family.clone(),
@@ -328,7 +334,7 @@ impl Scratchpad {
             None,
         );
 
-        shaped.width + LINE_NUMBER_HORIZONTAL_INSET * 2.0
+        gutter_layout(shaped.width, self.folding_enabled.get())
     }
 
     pub(crate) fn detect_automatic_syntaxes(notes: &mut [Note]) {
@@ -420,6 +426,23 @@ fn largest_line_number(note_layouts: &[NoteLayout]) -> usize {
         .max(1)
 }
 
+fn gutter_layout(label_width: Pixels, folding_enabled: bool) -> (Pixels, Pixels) {
+    let component_margin = CODE_EDITOR_LINE_NUMBER_MARGIN
+        + if folding_enabled {
+            CODE_EDITOR_FOLDING_MARGIN
+        } else {
+            px(0.0)
+        };
+    let measured_gutter = label_width + LINE_NUMBER_HORIZONTAL_INSET * 2.0;
+    let gutter_width = if measured_gutter > component_margin {
+        measured_gutter
+    } else {
+        component_margin
+    };
+
+    (gutter_width, gutter_width - component_margin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +453,20 @@ mod tests {
         layouts[1].row_count = 12;
 
         assert_eq!(largest_line_number(&layouts), 12);
+    }
+
+    #[test]
+    fn gutter_layout_should_not_duplicate_the_component_folding_margin() {
+        let (gutter_width, editor_padding) = gutter_layout(px(8.0), true);
+
+        assert_eq!((gutter_width, editor_padding), (px(28.0), px(0.0)));
+    }
+
+    #[test]
+    fn gutter_layout_should_preserve_measured_width_when_folding_is_disabled() {
+        let (gutter_width, editor_padding) = gutter_layout(px(8.0), false);
+
+        assert_eq!((gutter_width, editor_padding), (px(16.0), px(6.0)));
     }
 
     fn layouts() -> Vec<NoteLayout> {
