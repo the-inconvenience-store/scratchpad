@@ -464,7 +464,8 @@ pub fn open_settings_dialog(settings: Entity<SettingsView>, window: &mut Window,
         dialog
             .w(px(820.0))
             .h(px(600.0))
-            .title("Settings")
+            .p_0()
+            .overflow_hidden()
             .child(settings.clone())
     });
 }
