@@ -1,4 +1,5 @@
 mod app;
+mod calculation;
 mod editor;
 mod editor_preferences;
 mod keybinds;
@@ -15,6 +16,7 @@ use gpui_component::{Root, TitleBar};
 
 use crate::{
     app::Scratchpad,
+    calculation::{install_calculations, load_currency_rates},
     editor_preferences::EditorPreferences,
     keybinds::{KeybindingConfig, QuitScratchpad},
     settings::install_settings_action,
@@ -35,6 +37,8 @@ fn run() -> Result<()> {
 
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        install_calculations(editor_preferences.calculations, cx);
+        load_currency_rates(cx);
         install_spellcheck_preference(editor_preferences.spellcheck, cx);
         if let Err(error) = install_bundled_themes(cx) {
             eprintln!("failed to load bundled themes: {error:#}");

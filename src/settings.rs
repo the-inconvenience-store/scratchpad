@@ -15,6 +15,7 @@ use gpui_component::{
 };
 
 use crate::{
+    calculation::set_calculations_enabled,
     editor_preferences::{EditorPreferenceId, EditorPreferences},
     keybinds::{
         self, BINDING_DEFINITIONS, BindingDefinition, BindingId, KeybindingConfig, OpenSettings,
@@ -77,6 +78,13 @@ const TAB_WIDTHS: &[usize] = &[2, 4, 8];
 const SCROLL_MARGINS: &[usize] = &[0, 2, 4, 8, 12];
 const CURSOR_MARGINS: &[usize] = &[0, 1, 2, 4, 8];
 const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
+    EditorSettingDefinition {
+        id: EditorPreferenceId::Calculations,
+        group: "Writing",
+        title: "Inline calculations",
+        description: "Calculate formulas, variables, units, temperatures, and currencies in Plain Text and Markdown notes.",
+        control: EditorControl::Toggle,
+    },
     EditorSettingDefinition {
         id: EditorPreferenceId::Spellcheck,
         group: "Writing",
@@ -393,6 +401,9 @@ impl SettingsView {
                 self.editor_error = None;
                 if id == EditorPreferenceId::Spellcheck {
                     set_spellcheck_enabled(self.editor_preferences.spellcheck, cx);
+                }
+                if id == EditorPreferenceId::Calculations {
+                    set_calculations_enabled(self.editor_preferences.calculations, cx);
                 }
                 let preferences = self.editor_preferences.clone();
                 self.editor.update(cx, |state, cx| {

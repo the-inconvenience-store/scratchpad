@@ -7,6 +7,7 @@ use crate::store::{Store, StoreError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EditorPreferenceId {
+    Calculations,
     Spellcheck,
     Replaceable,
     ShowWhitespaces,
@@ -21,6 +22,7 @@ pub enum EditorPreferenceId {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EditorPreferences {
+    pub calculations: bool,
     pub spellcheck: bool,
     pub replaceable: bool,
     pub show_whitespaces: bool,
@@ -36,6 +38,7 @@ pub struct EditorPreferences {
 impl Default for EditorPreferences {
     fn default() -> Self {
         Self {
+            calculations: true,
             spellcheck: true,
             replaceable: true,
             show_whitespaces: false,
@@ -58,6 +61,8 @@ impl EditorPreferences {
     fn from_values(values: BTreeMap<String, String>) -> Self {
         let defaults = Self::default();
         Self {
+            calculations: parse_bool(&values, EditorPreferenceId::Calculations)
+                .unwrap_or(defaults.calculations),
             spellcheck: parse_bool(&values, EditorPreferenceId::Spellcheck)
                 .unwrap_or(defaults.spellcheck),
             replaceable: parse_bool(&values, EditorPreferenceId::Replaceable)
@@ -90,6 +95,7 @@ impl EditorPreferences {
 
     pub fn bool_value(&self, id: EditorPreferenceId) -> Option<bool> {
         match id {
+            EditorPreferenceId::Calculations => Some(self.calculations),
             EditorPreferenceId::Spellcheck => Some(self.spellcheck),
             EditorPreferenceId::Replaceable => Some(self.replaceable),
             EditorPreferenceId::ShowWhitespaces => Some(self.show_whitespaces),
@@ -109,6 +115,7 @@ impl EditorPreferences {
             EditorPreferenceId::ScrollBeyondLastLine => Some(self.scroll_beyond_last_line),
             EditorPreferenceId::CursorSurroundingLines => Some(self.cursor_surrounding_lines),
             EditorPreferenceId::Replaceable
+            | EditorPreferenceId::Calculations
             | EditorPreferenceId::Spellcheck
             | EditorPreferenceId::ShowWhitespaces
             | EditorPreferenceId::SoftWrap
@@ -120,6 +127,7 @@ impl EditorPreferences {
 
     pub fn set_bool(&mut self, id: EditorPreferenceId, value: bool) {
         match id {
+            EditorPreferenceId::Calculations => self.calculations = value,
             EditorPreferenceId::Spellcheck => self.spellcheck = value,
             EditorPreferenceId::Replaceable => self.replaceable = value,
             EditorPreferenceId::ShowWhitespaces => self.show_whitespaces = value,
@@ -143,6 +151,7 @@ impl EditorPreferences {
                 self.cursor_surrounding_lines = value.min(20);
             }
             EditorPreferenceId::Replaceable
+            | EditorPreferenceId::Calculations
             | EditorPreferenceId::Spellcheck
             | EditorPreferenceId::ShowWhitespaces
             | EditorPreferenceId::SoftWrap
@@ -217,6 +226,7 @@ impl EditorPreferences {
 impl EditorPreferenceId {
     pub fn storage_key(self) -> &'static str {
         match self {
+            Self::Calculations => "editor.calculations",
             Self::Spellcheck => "editor.spellcheck",
             Self::Replaceable => "editor.replaceable",
             Self::ShowWhitespaces => "editor.show_whitespaces",
@@ -267,12 +277,14 @@ mod tests {
     #[test]
     fn valid_values_should_override_defaults() {
         let values = BTreeMap::from([
+            ("editor.calculations".to_owned(), "false".to_owned()),
             ("editor.spellcheck".to_owned(), "false".to_owned()),
             ("editor.show_whitespaces".to_owned(), "true".to_owned()),
             ("editor.tab_width".to_owned(), "8".to_owned()),
         ]);
         let preferences = EditorPreferences::from_values(values);
 
+        assert!(!preferences.calculations);
         assert!(!preferences.spellcheck);
         assert!(preferences.show_whitespaces);
         assert_eq!(preferences.tab_width, 8);

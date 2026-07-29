@@ -54,6 +54,16 @@ impl Scratchpad {
         // NSSpellChecker must be called from the main thread. This method runs
         // on GPUI's foreground executor after the debounce timer completes.
         let checker = SpellChecker::new();
+        let calculation_ranges = self
+            .calculation_variables
+            .iter()
+            .cloned()
+            .chain(
+                self.calculation_results
+                    .iter()
+                    .map(|result| result.output.clone()),
+            )
+            .collect::<Vec<_>>();
         let misspellings = self
             .notes
             .iter()
@@ -64,6 +74,11 @@ impl Scratchpad {
                     .check(&note.body)
                     .into_iter()
                     .map(move |range| offset_range(range, layout))
+            })
+            .filter(|range| {
+                !calculation_ranges
+                    .iter()
+                    .any(|calculation| ranges_overlap(range, calculation))
             })
             .collect::<Vec<_>>();
 
@@ -91,6 +106,10 @@ impl Scratchpad {
 
 fn offset_range(range: Range<usize>, layout: &NoteLayout) -> Range<usize> {
     layout.range.start + range.start..layout.range.start + range.end
+}
+
+fn ranges_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
+    left.start < right.end && right.start < left.end
 }
 
 #[cfg(test)]

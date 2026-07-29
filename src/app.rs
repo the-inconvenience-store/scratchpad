@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
@@ -16,6 +19,9 @@ use gpui_component::{
 };
 
 use crate::{
+    calculation::{
+        CalculationCompletionProvider, CalculationState, ProtectedResult, calculation_snapshot,
+    },
     editor_preferences::EditorPreferences,
     keybinds::{CreateNote, KeybindingConfig, SCRATCHPAD_CONTEXT},
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
@@ -32,6 +38,7 @@ pub(crate) const LINE_NUMBER_GUTTER_WIDTH: f32 = 56.0;
 
 pub struct Scratchpad {
     pub(crate) editor: Entity<InputState>,
+    pub(crate) calculation_decorations: TextDecorationCollection,
     pub(crate) syntax_decorations: TextDecorationCollection,
     pub(crate) spellcheck_decorations: TextDecorationCollection,
     pub(crate) syntax_styles: Vec<Vec<TextDecoration>>,
@@ -42,6 +49,12 @@ pub struct Scratchpad {
     save_task: Option<Task<()>>,
     pub(crate) spellcheck_enabled: bool,
     pub(crate) spellcheck_task: Option<Task<()>>,
+    pub(crate) calculations_enabled: bool,
+    pub(crate) calculation_completion_provider: Rc<CalculationCompletionProvider>,
+    pub(crate) calculation_task: Option<Task<()>>,
+    pub(crate) calculation_results: Vec<ProtectedResult>,
+    pub(crate) calculation_variables: Vec<std::ops::Range<usize>>,
+    pub(crate) applying_calculation_update: bool,
     pub(crate) layout_refresh_pending: bool,
     pub(crate) last_viewport_width: Option<Pixels>,
     _subscriptions: Vec<Subscription>,
@@ -60,15 +73,27 @@ impl Scratchpad {
         Self::detect_automatic_syntaxes(&mut notes);
         let document = encode(&notes);
         let note_layouts = layouts(&document);
+        let (calculations_enabled, calculation_rates) = calculation_snapshot(cx);
+        let calculation_completion_provider = CalculationCompletionProvider::new(
+            calculations_enabled,
+            notes.clone(),
+            calculation_rates,
+        );
+        let completion_provider_for_editor = calculation_completion_provider.clone();
         let editor_preferences_for_state = editor_preferences.clone();
         let editor = cx.new(|cx| {
-            editor_preferences_for_state.configure(
+            let mut editor = editor_preferences_for_state.configure(
                 InputState::new(window, cx)
                     .code_editor(PLAIN_TEXT_ID)
                     .line_number(false)
                     .default_value(document)
                     .placeholder("Type code, notes, or anything else…"),
-            )
+            );
+            editor.lsp.completion_provider = Some(completion_provider_for_editor);
+            editor
+        });
+        let calculation_decorations = editor.update(cx, |editor, cx| {
+            editor.create_decorations_collection(Vec::new(), cx)
         });
         let syntax_decorations = editor.update(cx, |editor, cx| {
             editor.create_decorations_collection(Vec::new(), cx)
@@ -104,6 +129,15 @@ impl Scratchpad {
                 this.spellcheck_enabled = cx.global::<SpellcheckPreference>().enabled;
                 this.schedule_spellcheck(cx);
             }),
+            cx.observe_global_in::<CalculationState>(window, |this, window, cx| {
+                this.calculations_enabled = calculation_snapshot(cx).0;
+                this.sync_calculation_completion_provider(cx);
+                if this.calculations_enabled {
+                    this.schedule_calculations(window, cx);
+                } else {
+                    this.clear_calculations(cx);
+                }
+            }),
             cx.observe_global::<Theme>(|this, cx| {
                 this.syntax_styles = this
                     .notes
@@ -111,14 +145,15 @@ impl Scratchpad {
                     .map(|note| Self::build_note_syntax_styles(note, cx))
                     .collect();
                 this.refresh_syntax_decorations(cx);
+                this.refresh_calculation_decorations(cx);
                 this.schedule_spellcheck(cx);
                 cx.notify();
             }),
             cx.subscribe_in(
                 &editor,
                 window,
-                |this, editor, event: &InputEvent, _, cx| match event {
-                    InputEvent::Change => this.editor_changed(editor, cx),
+                |this, editor, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => this.editor_changed(editor, window, cx),
                     InputEvent::Blur => this.flush_now(cx),
                     InputEvent::Focus | InputEvent::PressEnter { .. } => {}
                 },
@@ -148,6 +183,7 @@ impl Scratchpad {
 
         let mut scratchpad = Self {
             editor,
+            calculation_decorations,
             syntax_decorations,
             spellcheck_decorations,
             syntax_styles,
@@ -158,11 +194,18 @@ impl Scratchpad {
             save_task: None,
             spellcheck_enabled,
             spellcheck_task: None,
+            calculations_enabled,
+            calculation_completion_provider,
+            calculation_task: None,
+            calculation_results: Vec::new(),
+            calculation_variables: Vec::new(),
+            applying_calculation_update: false,
             layout_refresh_pending: true,
             last_viewport_width: None,
             _subscriptions,
         };
         scratchpad.schedule_spellcheck(cx);
+        scratchpad.schedule_calculations(window, cx);
         scratchpad
     }
 

@@ -17,8 +17,31 @@ use crate::{
 };
 
 impl Scratchpad {
-    pub(crate) fn editor_changed(&mut self, editor: &Entity<InputState>, cx: &mut Context<Self>) {
+    pub(crate) fn editor_changed(
+        &mut self,
+        editor: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let value = editor.read(cx).value();
+        let previous_document = encode(&self.notes);
+        let applying_calculation_update = self.applying_calculation_update;
+        if applying_calculation_update {
+            self.applying_calculation_update = false;
+        } else if self.calculations_enabled
+            && self.calculation_edit_is_protected(&previous_document, &value)
+        {
+            let selection = editor.read(cx).selected_range();
+            editor.update(cx, |editor, cx| {
+                editor.set_value(previous_document, window, cx);
+                let cursor = selection.start.min(editor.value().len());
+                editor.set_selected_range(cursor..cursor, cx);
+            });
+            return;
+        } else {
+            self.adjust_calculation_ranges_after_edit(&previous_document, &value);
+        }
+
         let mut notes = decode(&value, &self.notes);
         let mut changed_notes = Vec::with_capacity(notes.len());
         for (index, note) in notes.iter_mut().enumerate() {
@@ -41,7 +64,11 @@ impl Scratchpad {
             }
         }
         self.refresh_syntax_decorations(cx);
+        self.refresh_calculation_decorations(cx);
         self.schedule_spellcheck(cx);
+        if !applying_calculation_update {
+            self.schedule_calculations(window, cx);
+        }
         self.mark_dirty_and_schedule_save(cx);
         self.request_editor_layout_refresh();
         cx.notify();
@@ -74,6 +101,7 @@ impl Scratchpad {
         });
         self.refresh_syntax_decorations(cx);
         self.schedule_spellcheck(cx);
+        self.schedule_calculations(window, cx);
         self.mark_dirty_and_schedule_save(cx);
         self.request_editor_layout_refresh();
         cx.notify();
@@ -112,7 +140,7 @@ impl Scratchpad {
         &mut self,
         note_index: usize,
         syntax_id: &'static str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(note) = self.notes.get_mut(note_index) else {
@@ -123,6 +151,7 @@ impl Scratchpad {
         self.syntax_styles[note_index] = Self::build_note_syntax_styles(note, cx);
         self.refresh_syntax_decorations(cx);
         self.schedule_spellcheck(cx);
+        self.schedule_calculations(window, cx);
         self.mark_dirty_and_schedule_save(cx);
         cx.notify();
     }
@@ -130,7 +159,7 @@ impl Scratchpad {
     pub(crate) fn select_auto_syntax(
         &mut self,
         note_index: usize,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(note) = self.notes.get_mut(note_index) else {
@@ -141,6 +170,7 @@ impl Scratchpad {
         self.syntax_styles[note_index] = Self::build_note_syntax_styles(note, cx);
         self.refresh_syntax_decorations(cx);
         self.schedule_spellcheck(cx);
+        self.schedule_calculations(window, cx);
         self.mark_dirty_and_schedule_save(cx);
         cx.notify();
     }
