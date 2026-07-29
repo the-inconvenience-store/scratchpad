@@ -128,7 +128,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub fn save(&self, blocks: &[Block]) -> Result<Vec<Block>, StoreError> {
+    pub fn save(&self, blocks: Vec<Block>) -> Result<Vec<Block>, StoreError> {
         let document_id = self.active_document_id()?;
         self.save_document(document_id, blocks)
     }
@@ -136,7 +136,7 @@ impl Store {
     pub fn save_document(
         &self,
         document_id: i64,
-        blocks: &[Block],
+        mut blocks: Vec<Block>,
     ) -> Result<Vec<Block>, StoreError> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
@@ -163,18 +163,15 @@ impl Store {
             )?;
         }
 
-        let mut saved = Vec::with_capacity(blocks.len());
-        for (position, block) in blocks.iter().enumerate() {
-            let saved_block = if block
+        for (position, block) in blocks.iter_mut().enumerate() {
+            if block
                 .id
                 .is_some_and(|id| existing_positions.remove(&id).is_some())
             {
                 update_block(&transaction, document_id, position, block)?;
-                block.clone()
             } else {
-                insert_block(&transaction, document_id, position, block)?
-            };
-            saved.push(saved_block);
+                block.id = Some(insert_block(&transaction, document_id, position, block)?);
+            }
         }
 
         for block_id in existing_positions.keys() {
@@ -189,7 +186,7 @@ impl Store {
         )?;
 
         transaction.commit()?;
-        Ok(saved)
+        Ok(blocks)
     }
 
     pub fn load_documents(&self) -> Result<Vec<Document>, StoreError> {
@@ -457,7 +454,7 @@ fn insert_block(
     document_id: i64,
     position: usize,
     block: &Block,
-) -> Result<Block, rusqlite::Error> {
+) -> Result<i64, rusqlite::Error> {
     transaction.execute(
         "INSERT INTO blocks
             (document_id, position, body, syntax, syntax_manually_selected, updated_at)
@@ -471,12 +468,7 @@ fn insert_block(
         ],
     )?;
 
-    Ok(Block {
-        id: Some(transaction.last_insert_rowid()),
-        body: block.body.clone(),
-        syntax: block.syntax.clone(),
-        syntax_manually_selected: block.syntax_manually_selected,
-    })
+    Ok(transaction.last_insert_rowid())
 }
 
 fn update_block(
@@ -615,10 +607,10 @@ mod tests {
         }];
 
         store
-            .save_document(first, &first_blocks)
+            .save_document(first, first_blocks)
             .unwrap_or_else(|error| panic!("first document should save: {error}"));
         store
-            .save_document(second.id, &second_blocks)
+            .save_document(second.id, second_blocks)
             .unwrap_or_else(|error| panic!("second document should save: {error}"));
 
         assert_eq!(
@@ -702,7 +694,7 @@ mod tests {
             },
         ];
         store
-            .save(&blocks)
+            .save(blocks)
             .unwrap_or_else(|error| panic!("save failed: {error}"));
 
         assert_eq!(
@@ -738,13 +730,13 @@ mod tests {
             },
         ];
         let mut saved = store
-            .save(&blocks)
+            .save(blocks)
             .unwrap_or_else(|error| panic!("initial save failed: {error}"));
         let original_ids = saved.iter().map(|block| block.id).collect::<Vec<_>>();
         saved[0].body = "updated alpha".to_owned();
 
         let updated = store
-            .save(&saved)
+            .save(saved)
             .unwrap_or_else(|error| panic!("update failed: {error}"));
 
         assert_eq!(
@@ -773,7 +765,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let saved = store
-            .save(&blocks)
+            .save(blocks)
             .unwrap_or_else(|error| panic!("initial save failed: {error}"));
         let removed_id = saved[1].id;
         let reordered = vec![
@@ -788,7 +780,7 @@ mod tests {
         ];
 
         let updated = store
-            .save(&reordered)
+            .save(reordered)
             .unwrap_or_else(|error| panic!("structural update failed: {error}"));
 
         assert_eq!(updated[0].id, saved[2].id);

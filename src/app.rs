@@ -211,7 +211,7 @@ impl Scratchpad {
                 let blocks = this.blocks.clone();
                 let document_id = this.active_document_id;
                 cx.background_executor().spawn(async move {
-                    if let Err(error) = store.save_document(document_id, &blocks) {
+                    if let Err(error) = store.save_document(document_id, blocks) {
                         eprintln!("Scratchpad final save failed: {error}");
                     }
                 })
@@ -305,7 +305,7 @@ impl Scratchpad {
             };
             let result = cx
                 .background_executor()
-                .spawn(async move { store.save_document(document_id, &blocks) })
+                .spawn(async move { store.save_document(document_id, blocks) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -334,7 +334,7 @@ impl Scratchpad {
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { store.save_document(document_id, &blocks) })
+                .spawn(async move { store.save_document(document_id, blocks) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {

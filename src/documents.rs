@@ -474,10 +474,8 @@ impl Scratchpad {
 
     fn save_active_document(&mut self) {
         self.save_task.take();
-        match self
-            .store
-            .save_document(self.active_document_id, &self.blocks)
-        {
+        let blocks = self.blocks.clone();
+        match self.store.save_document(self.active_document_id, blocks) {
             Ok(saved) => {
                 self.blocks = saved;
                 self.dirty_since = None;
