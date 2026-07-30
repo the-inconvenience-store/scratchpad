@@ -264,6 +264,39 @@ pub fn block_index_at(layouts: &[BlockLayout], cursor: usize) -> Option<usize> {
         .or_else(|| layouts.len().checked_sub(1))
 }
 
+pub fn text_for_selection(
+    value: &str,
+    blocks: &[Block],
+    layouts: &[BlockLayout],
+    selection: Range<usize>,
+) -> String {
+    let selection = selection.start.min(value.len())..selection.end.min(value.len());
+    let mut selected = String::new();
+    let mut has_text_block = false;
+
+    for (block, layout) in blocks.iter().zip(layouts) {
+        if block.kind != BlockKind::Text
+            || selection.end <= layout.range.start
+            || selection.start >= layout.range.end
+        {
+            continue;
+        }
+
+        let start = selection.start.max(layout.range.start);
+        let end = selection.end.min(layout.range.end);
+        let Some(body) = value.get(start..end) else {
+            continue;
+        };
+        if has_text_block {
+            selected.push('\n');
+        }
+        selected.push_str(body);
+        has_text_block = true;
+    }
+
+    selected
+}
+
 pub fn insert_block_at(blocks: &mut Vec<Block>, index: usize) -> usize {
     let new_index = index.min(blocks.len());
     blocks.insert(
@@ -464,6 +497,28 @@ mod tests {
         let block_layouts = layouts(&value);
 
         assert_eq!(block_index_at(&block_layouts, 3), Some(0));
+    }
+
+    #[test]
+    fn text_for_selection_should_omit_whiteboard_spacer_rows() {
+        let blocks = vec![block("before"), persisted_whiteboard(2), block("after")];
+        let value = encode_for_editor(&blocks, 40);
+        let block_layouts = layouts(&value);
+
+        let selected = text_for_selection(&value, &blocks, &block_layouts, 0..value.len());
+
+        assert_eq!(selected, "before\nafter");
+    }
+
+    #[test]
+    fn text_for_selection_should_preserve_selection_within_one_text_block() {
+        let blocks = vec![block("before"), persisted_whiteboard(2), block("after")];
+        let value = encode_for_editor(&blocks, 40);
+        let block_layouts = layouts(&value);
+
+        let selected = text_for_selection(&value, &blocks, &block_layouts, 1..5);
+
+        assert_eq!(selected, "efor");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use gpui::{
     Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, ParentElement as _, PathPromptOptions, Pixels, Styled as _, Window, div,
 };
-use gpui_component::input::{Copy, Cut, Paste, Redo, Undo};
+use gpui_component::input::{Copy, Cut, InputState, Paste, Redo, Undo};
 use gpui_component::{ActiveTheme as _, RopeExt as _, Theme};
 use gpui_whiteboard::{
     BoardThumbnailView, LocalThumbnailSnapshot, RunStyle, Scene, StyleSpan, Tool,
@@ -30,10 +30,34 @@ use crate::{
     },
     keybinds::{WhiteboardAction, WhiteboardBinding},
     language::{PLAIN_TEXT_ID, detect_syntax},
-    model::{Block, BlockKind},
+    model::{Block, BlockKind, BlockLayout},
 };
 
 static IMAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn whiteboard_overlay_geometry(
+    editor: &InputState,
+    layout: &BlockLayout,
+    next_layout: Option<&BlockLayout>,
+    line_height: Pixels,
+) -> Option<(Pixels, Pixels)> {
+    let line_start = editor.text().line_start_offset(layout.start_row);
+    let line_end = editor.text().line_end_offset(layout.start_row);
+    let bounds = editor.range_to_bounds(&(line_start..line_end))?;
+    let reserved_height = line_height * layout.row_count as f32;
+    let height = next_layout
+        .and_then(|next| {
+            let next_start = editor.text().line_start_offset(next.start_row);
+            let next_end = editor.text().line_end_offset(next.start_row);
+            editor.range_to_bounds(&(next_start..next_end))
+        })
+        .map_or(reserved_height, |next_bounds| {
+            (next_bounds.origin.y - bounds.origin.y)
+                .max(line_height)
+                .min(reserved_height)
+        });
+    Some((bounds.origin.y - SCRATCHPAD_TITLE_BAR_HEIGHT, height))
+}
 
 fn whiteboard_text_features(content: &str, cx: &mut App) -> Vec<StyleSpan> {
     let syntax = detect_syntax(content);
@@ -477,11 +501,12 @@ impl Scratchpad {
         let line_height = editor.line_height().unwrap_or(Pixels::from(18.0));
         let mut previews = Vec::new();
 
-        for ((block, layout), thumbnail) in self
+        for (index, ((block, layout), thumbnail)) in self
             .blocks
             .iter()
             .zip(&self.block_layouts)
             .zip(&self.whiteboard_thumbnails)
+            .enumerate()
         {
             if block.kind != BlockKind::Whiteboard {
                 continue;
@@ -489,9 +514,12 @@ impl Scratchpad {
             let Some(thumbnail) = thumbnail else {
                 continue;
             };
-            let line_start = editor.text().line_start_offset(layout.start_row);
-            let line_end = editor.text().line_end_offset(layout.start_row);
-            let Some(bounds) = editor.range_to_bounds(&(line_start..line_end)) else {
+            let Some((top, height)) = whiteboard_overlay_geometry(
+                editor,
+                layout,
+                self.block_layouts.get(index + 1),
+                line_height,
+            ) else {
                 continue;
             };
             previews.push(
@@ -499,8 +527,8 @@ impl Scratchpad {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(bounds.origin.y - SCRATCHPAD_TITLE_BAR_HEIGHT)
-                    .h(line_height * layout.row_count as f32)
+                    .top(top)
+                    .h(height)
                     .overflow_hidden()
                     .border_y_1()
                     .border_color(cx.theme().border)
@@ -525,9 +553,12 @@ impl Scratchpad {
             if block.kind != BlockKind::Whiteboard {
                 continue;
             }
-            let line_start = editor.text().line_start_offset(layout.start_row);
-            let line_end = editor.text().line_end_offset(layout.start_row);
-            let Some(bounds) = editor.range_to_bounds(&(line_start..line_end)) else {
+            let Some((top, height)) = whiteboard_overlay_geometry(
+                editor,
+                layout,
+                self.block_layouts.get(index + 1),
+                line_height,
+            ) else {
                 continue;
             };
             let parent = parent.clone();
@@ -537,8 +568,8 @@ impl Scratchpad {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(bounds.origin.y - SCRATCHPAD_TITLE_BAR_HEIGHT)
-                    .h(line_height * layout.row_count as f32)
+                    .top(top)
+                    .h(height)
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         let _ = parent.update(cx, |scratchpad, cx| {

@@ -1,11 +1,11 @@
 use gpui::{
-    App, Context, Entity, Font, IntoElement, ParentElement as _, Pixels, Styled as _, TextRun,
-    Window, div, prelude::FluentBuilder as _, px,
+    App, ClipboardItem, Context, Entity, Focusable as _, Font, IntoElement, ParentElement as _,
+    Pixels, Styled as _, TextRun, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, RopeExt as _,
     highlighter::SyntaxHighlighter,
-    input::{InputState, SelectAll, TextDecoration},
+    input::{Copy, InputState, MoveDown, MoveUp, SelectAll, TextDecoration},
 };
 use ropey::Rope;
 
@@ -18,7 +18,7 @@ use crate::{
     language::{PLAIN_TEXT_ID, detect_syntax, syntax_by_id},
     model::{
         Block, BlockKind, BlockLayout, block_index_at, encode_for_editor, insert_block_at, layouts,
-        split_block_at, sync_blocks,
+        split_block_at, sync_blocks, text_for_selection,
     },
 };
 
@@ -45,6 +45,12 @@ enum BlockInsertion {
     AfterCurrent,
     Start,
     End,
+}
+
+#[derive(Clone, Copy)]
+enum WhiteboardMoveDirection {
+    Up,
+    Down,
 }
 
 impl Scratchpad {
@@ -344,6 +350,76 @@ impl Scratchpad {
                 editor.set_selected_range(block_range, cx);
             }
         });
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn move_up_over_whiteboard(
+        &mut self,
+        _: &MoveUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_over_whiteboard(WhiteboardMoveDirection::Up, window, cx);
+    }
+
+    pub(crate) fn move_down_over_whiteboard(
+        &mut self,
+        _: &MoveDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_over_whiteboard(WhiteboardMoveDirection::Down, window, cx);
+    }
+
+    fn move_over_whiteboard(
+        &mut self,
+        direction: WhiteboardMoveDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editor.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let (cursor, value) = {
+            let editor = self.editor.read(cx);
+            if !editor.selected_range().is_empty() {
+                return;
+            }
+            (editor.cursor(), editor.value())
+        };
+        let Some(target) = whiteboard_vertical_destination(
+            &value,
+            &self.blocks,
+            &self.block_layouts,
+            cursor,
+            direction,
+        ) else {
+            return;
+        };
+
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(target..target, cx);
+        });
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn copy_text_selection(
+        &mut self,
+        _: &Copy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_whiteboard().is_some() || !self.editor.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let editor = self.editor.read(cx);
+        let selection = editor.selected_range();
+        if selection.is_empty() {
+            return;
+        }
+        let value = editor.value();
+        let selected = text_for_selection(&value, &self.blocks, &self.block_layouts, selection);
+        cx.write_to_clipboard(ClipboardItem::new_string(selected));
         cx.stop_propagation();
     }
 
@@ -677,6 +753,81 @@ fn block_boundary_destination(
     }
 }
 
+fn whiteboard_vertical_destination(
+    value: &str,
+    blocks: &[Block],
+    layouts: &[BlockLayout],
+    cursor: usize,
+    direction: WhiteboardMoveDirection,
+) -> Option<usize> {
+    let cursor = cursor.min(value.len());
+    let cursor_row = value[..cursor]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
+    let block_start = block_index_at(layouts, cursor)
+        .and_then(|index| layouts.get(index))
+        .map_or(0, |layout| layout.range.start);
+    let line_start = value[..cursor]
+        .rfind('\n')
+        .map_or(block_start, |newline| (newline + 1).max(block_start));
+    let cursor_column = cursor.saturating_sub(line_start);
+    let whiteboard_index =
+        blocks
+            .iter()
+            .zip(layouts)
+            .enumerate()
+            .find_map(|(index, (block, layout))| {
+                if block.kind != BlockKind::Whiteboard {
+                    return None;
+                }
+                let contains_cursor = cursor >= layout.range.start && cursor <= layout.range.end;
+                let touches_cursor_row = match direction {
+                    WhiteboardMoveDirection::Up => {
+                        layout.start_row + layout.row_count == cursor_row
+                    }
+                    WhiteboardMoveDirection::Down => layout.start_row == cursor_row + 1,
+                };
+                (contains_cursor || touches_cursor_row).then_some(index)
+            })?;
+
+    match direction {
+        WhiteboardMoveDirection::Up => {
+            let target = (0..whiteboard_index)
+                .rev()
+                .find(|&index| blocks[index].kind == BlockKind::Text)
+                .and_then(|index| layouts.get(index))
+                .map(|layout| offset_on_last_line(value, layout, cursor_column))
+                .unwrap_or(cursor);
+            Some(target)
+        }
+        WhiteboardMoveDirection::Down => {
+            let target = (whiteboard_index + 1..blocks.len())
+                .find(|&index| blocks[index].kind == BlockKind::Text)
+                .and_then(|index| layouts.get(index))
+                .map(|layout| offset_on_first_line(value, layout, cursor_column))
+                .unwrap_or(cursor);
+            Some(target)
+        }
+    }
+}
+
+fn offset_on_first_line(value: &str, layout: &BlockLayout, column: usize) -> usize {
+    let line_end = value[layout.range.clone()]
+        .find('\n')
+        .map_or(layout.range.end, |newline| layout.range.start + newline);
+    layout.range.start + column.min(line_end.saturating_sub(layout.range.start))
+}
+
+fn offset_on_last_line(value: &str, layout: &BlockLayout, column: usize) -> usize {
+    let line_start = value[layout.range.clone()]
+        .rfind('\n')
+        .map_or(layout.range.start, |newline| {
+            layout.range.start + newline + 1
+        });
+    line_start + column.min(layout.range.end.saturating_sub(line_start))
+}
+
 fn largest_line_number(block_layouts: &[BlockLayout]) -> usize {
     block_layouts
         .iter()
@@ -706,6 +857,24 @@ fn gutter_layout(label_width: Pixels, folding_enabled: bool) -> (Pixels, Pixels)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_block(body: &str) -> Block {
+        Block {
+            id: None,
+            kind: BlockKind::Text,
+            body: body.to_owned(),
+            syntax: "text".to_owned(),
+            syntax_manually_selected: false,
+        }
+    }
+
+    fn whiteboard_block() -> Block {
+        Block {
+            kind: BlockKind::Whiteboard,
+            body: "{}".to_owned(),
+            ..text_block("")
+        }
+    }
 
     #[test]
     fn block_insertion_index_should_place_blocks_relative_to_the_active_block() {
@@ -812,5 +981,64 @@ mod tests {
         );
 
         assert_eq!(result, Some((48, None)));
+    }
+
+    #[test]
+    fn move_down_should_skip_whiteboard_spacer_rows() {
+        let blocks = vec![
+            text_block("before"),
+            whiteboard_block(),
+            text_block("after"),
+        ];
+        let value = encode_for_editor(&blocks, 40);
+        let block_layouts = crate::model::layouts(&value);
+
+        let target = whiteboard_vertical_destination(
+            &value,
+            &blocks,
+            &block_layouts,
+            "before".len(),
+            WhiteboardMoveDirection::Down,
+        );
+
+        assert_eq!(target, Some(block_layouts[2].range.end));
+    }
+
+    #[test]
+    fn move_up_should_skip_whiteboard_spacer_rows() {
+        let blocks = vec![
+            text_block("before"),
+            whiteboard_block(),
+            text_block("after"),
+        ];
+        let value = encode_for_editor(&blocks, 40);
+        let block_layouts = crate::model::layouts(&value);
+
+        let target = whiteboard_vertical_destination(
+            &value,
+            &blocks,
+            &block_layouts,
+            block_layouts[2].range.start,
+            WhiteboardMoveDirection::Up,
+        );
+
+        assert_eq!(target, Some(block_layouts[0].range.start));
+    }
+
+    #[test]
+    fn move_down_should_not_enter_a_trailing_whiteboard() {
+        let blocks = vec![text_block("before"), whiteboard_block()];
+        let value = encode_for_editor(&blocks, 40);
+        let block_layouts = crate::model::layouts(&value);
+
+        let target = whiteboard_vertical_destination(
+            &value,
+            &blocks,
+            &block_layouts,
+            "before".len(),
+            WhiteboardMoveDirection::Down,
+        );
+
+        assert_eq!(target, Some("before".len()));
     }
 }
