@@ -141,7 +141,7 @@ pub(crate) fn paint_board(
 /// plus pre-laid-out text outlines for Text elements (the layout needs the font,
 /// which the paint closure can't reach, so `render` builds it up front).
 pub(crate) struct ElemPaint {
-    pub(crate) kind: ElementKind,
+    pub(crate) kind: Arc<ElementKind>,
     pub(crate) stroke: Hsla,
     pub(crate) fill: Option<Hsla>,
     pub(crate) text: Option<TextOutline>,
@@ -169,7 +169,7 @@ pub(crate) fn band_canvas(elems: Vec<ElemPaint>, cam: Camera) -> impl IntoElemen
                 // `paint_element`. Any text outline — a Text element's content or
                 // a shape's label — then paints on top.
                 paint_element(
-                    &ep.kind,
+                    ep.kind.as_ref(),
                     ep.mindmap_connector_style,
                     cam,
                     bounds.origin,
@@ -200,15 +200,9 @@ pub(crate) fn build_thumbnail_layers(
     viewport: Option<WorldViewport>,
     mut text_layout_cache: Option<&mut HashMap<u64, CachedTextLayout>>,
     mut label_layout_cache: Option<&mut HashMap<u64, CachedLabelLayout>>,
+    mut paint_kind_cache: Option<&mut HashMap<u64, Arc<ElementKind>>>,
 ) -> Vec<Layer> {
-    let mindmap_connector_styles: HashMap<u64, MindMapConnectorStyle> = scene
-        .elements
-        .iter()
-        .filter_map(|element| {
-            thumbnail_mindmap_connector_style_for_element(scene, &element.kind)
-                .map(|style| (element.id, style))
-        })
-        .collect();
+    let mindmap_connector_styles = mindmap_connector_styles(scene, None);
     let mut layers: Vec<Layer> = Vec::new();
     let mut band: Vec<ElemPaint> = Vec::new();
     for e in &scene.elements {
@@ -224,8 +218,8 @@ pub(crate) fn build_thumbnail_layers(
             .transient_text_styles
             .get(&id)
             .map_or(&[][..], Vec::as_slice);
-        let combined_styles = merge_style_layers(&e.styles, transient);
-        let styles = combined_styles.as_slice();
+        let combined_styles = resolved_text_styles(&e.styles, transient);
+        let styles = combined_styles.as_ref();
         match &e.kind {
             ElementKind::Embed(em) => {
                 if !band.is_empty() {
@@ -322,7 +316,7 @@ pub(crate) fn build_thumbnail_layers(
                     label_layout_cache.as_deref_mut(),
                 );
                 band.push(ElemPaint {
-                    kind: kind.clone(),
+                    kind: cached_paint_kind(paint_kind_cache.as_deref_mut(), id, kind),
                     stroke,
                     fill,
                     text: text_outline,
@@ -335,6 +329,128 @@ pub(crate) fn build_thumbnail_layers(
         layers.push(Layer::Band(band));
     }
     layers
+}
+
+pub(crate) fn resolved_text_styles<'a>(
+    persisted: &'a [StyleSpan],
+    transient: &'a [StyleSpan],
+) -> std::borrow::Cow<'a, [StyleSpan]> {
+    if transient.is_empty() {
+        std::borrow::Cow::Borrowed(persisted)
+    } else if persisted.is_empty() {
+        std::borrow::Cow::Borrowed(transient)
+    } else {
+        std::borrow::Cow::Owned(merge_style_layers(persisted, transient))
+    }
+}
+
+pub(crate) fn cached_paint_kind(
+    cache: Option<&mut HashMap<u64, Arc<ElementKind>>>,
+    id: u64,
+    kind: &ElementKind,
+) -> Arc<ElementKind> {
+    let Some(cache) = cache else {
+        return Arc::new(kind.clone());
+    };
+    if let Some(cached) = cache.get(&id)
+        && cached.as_ref() == kind
+    {
+        return cached.clone();
+    }
+    let prepared = Arc::new(kind.clone());
+    cache.insert(id, prepared.clone());
+    prepared
+}
+
+#[cfg(test)]
+mod prepared_paint_tests {
+    use super::*;
+
+    fn element(id: u64, kind: ElementKind) -> Element {
+        Element {
+            id,
+            kind,
+            stroke: None,
+            fill: None,
+            label: None,
+            label_color: None,
+            styles: Vec::new(),
+            mindmap: None,
+        }
+    }
+
+    #[test]
+    fn prepared_kind_is_shared_until_geometry_changes() {
+        let mut cache = HashMap::new();
+        let first_kind = ElementKind::Draw(Stroke {
+            points: vec![[0.0, 0.0], [1.0, 1.0]],
+            width: 2.0,
+        });
+        let changed_kind = ElementKind::Draw(Stroke {
+            points: vec![[0.0, 0.0], [2.0, 2.0]],
+            width: 2.0,
+        });
+
+        let first = cached_paint_kind(Some(&mut cache), 7, &first_kind);
+        let reused = cached_paint_kind(Some(&mut cache), 7, &first_kind);
+        let changed = cached_paint_kind(Some(&mut cache), 7, &changed_kind);
+
+        assert!(Arc::ptr_eq(&first, &reused));
+        assert!(!Arc::ptr_eq(&first, &changed));
+    }
+
+    #[test]
+    fn cyclic_mindmap_metadata_does_not_produce_connector_styles() {
+        let mut first = element(
+            1,
+            ElementKind::Rect(BoxGeom {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                width: 1.0,
+                rotation: 0.0,
+            }),
+        );
+        first.mindmap = Some(MindMapNodeMeta {
+            parent: Some(2),
+            side: MindMapSide::Right,
+            order: 0,
+            root_direction: MindMapRootDirection::Both,
+            connector_style: MindMapConnectorStyle::Bezier,
+        });
+        let mut second = first.clone();
+        second.id = 2;
+        second.mindmap = first.mindmap.map(|mut meta| {
+            meta.parent = Some(1);
+            meta
+        });
+        let connector = element(
+            3,
+            ElementKind::Arrow(SegGeom {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 10.0,
+                width: 1.0,
+                style: SegmentStyle::Solid,
+                start_anchor: Some(SegmentAnchor {
+                    element_id: 1,
+                    connector: 1,
+                }),
+                end_anchor: Some(SegmentAnchor {
+                    element_id: 2,
+                    connector: 3,
+                }),
+            }),
+        );
+        let scene = Scene {
+            elements: vec![first, second, connector],
+            ..Scene::default()
+        };
+
+        assert!(mindmap_connector_styles(&scene, None).is_empty());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -419,52 +535,75 @@ pub(crate) fn thumbnail_text_outline(
     None
 }
 
-pub(crate) fn thumbnail_mindmap_meta(scene: &Scene, id: u64) -> Option<MindMapNodeMeta> {
+pub(crate) fn mindmap_connector_styles(
+    scene: &Scene,
+    visible: Option<&HashSet<u64>>,
+) -> HashMap<u64, MindMapConnectorStyle> {
+    let metadata = scene
+        .elements
+        .iter()
+        .filter_map(|element| element.mindmap.map(|meta| (element.id, meta)))
+        .collect::<HashMap<_, _>>();
+    if metadata.is_empty() {
+        return HashMap::new();
+    }
+
+    // Resolve every node's root once. The per-walk set also makes malformed
+    // cyclic metadata harmless instead of allowing a render-time infinite loop.
+    let mut roots = HashMap::<u64, u64>::with_capacity(metadata.len());
+    for &id in metadata.keys() {
+        if roots.contains_key(&id) {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = id;
+        let root = loop {
+            if let Some(&known) = roots.get(&current) {
+                break Some(known);
+            }
+            if !seen.insert(current) {
+                break None;
+            }
+            path.push(current);
+            let Some(meta) = metadata.get(&current) else {
+                break None;
+            };
+            match meta.parent {
+                Some(parent) => current = parent,
+                None => break Some(current),
+            }
+        };
+        if let Some(root) = root {
+            for node in path {
+                roots.insert(node, root);
+            }
+        }
+    }
+
     scene
         .elements
         .iter()
-        .find(|e| e.id == id)
-        .and_then(|e| e.mindmap)
-}
-
-pub(crate) fn thumbnail_mindmap_root_of(scene: &Scene, id: u64) -> Option<u64> {
-    let mut current = id;
-    loop {
-        let meta = thumbnail_mindmap_meta(scene, current)?;
-        match meta.parent {
-            Some(parent) => current = parent,
-            None => return Some(current),
-        }
-    }
-}
-
-pub(crate) fn thumbnail_mindmap_connector_style_for_root(
-    scene: &Scene,
-    root_id: u64,
-) -> MindMapConnectorStyle {
-    thumbnail_mindmap_meta(scene, root_id)
-        .map(|meta| meta.connector_style)
-        .unwrap_or_default()
-}
-
-pub(crate) fn thumbnail_mindmap_connector_style_for_element(
-    scene: &Scene,
-    kind: &ElementKind,
-) -> Option<MindMapConnectorStyle> {
-    let seg = match kind {
-        ElementKind::Line(seg) | ElementKind::Arrow(seg) => seg,
-        _ => return None,
-    };
-    let start_root = seg
-        .start_anchor
-        .and_then(|anchor| thumbnail_mindmap_root_of(scene, anchor.element_id));
-    let end_root = seg
-        .end_anchor
-        .and_then(|anchor| thumbnail_mindmap_root_of(scene, anchor.element_id));
-    match (start_root, end_root) {
-        (Some(a), Some(b)) if a == b => Some(thumbnail_mindmap_connector_style_for_root(scene, a)),
-        _ => None,
-    }
+        .filter(|element| visible.is_none_or(|visible| visible.contains(&element.id)))
+        .filter_map(|element| {
+            let segment = match &element.kind {
+                ElementKind::Line(segment) | ElementKind::Arrow(segment) => segment,
+                _ => return None,
+            };
+            let start_root = segment
+                .start_anchor
+                .and_then(|anchor| roots.get(&anchor.element_id).copied());
+            let end_root = segment
+                .end_anchor
+                .and_then(|anchor| roots.get(&anchor.element_id).copied());
+            let root = start_root.filter(|root| Some(*root) == end_root)?;
+            let style = metadata
+                .get(&root)
+                .map(|meta| meta.connector_style)
+                .unwrap_or_default();
+            Some((element.id, style))
+        })
+        .collect()
 }
 
 /// A text element's glyph outlines (text-local space) plus placement, captured

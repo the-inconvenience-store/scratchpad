@@ -771,6 +771,10 @@ pub struct WhiteboardView {
     /// signature. Panning and zooming can reuse these directly.
     text_layout_cache: HashMap<u64, CachedTextLayout>,
     label_layout_cache: HashMap<u64, CachedLabelLayout>,
+    /// Immutable geometry shared by paint closures across frames. This avoids
+    /// repeatedly cloning strings and freehand point buffers when only camera
+    /// or UI state changed.
+    paint_kind_cache: HashMap<u64, Arc<ElementKind>>,
     tool: Tool,
     temporary_pan: TemporaryPan,
     temporary_pan_keystroke: Keystroke,
@@ -895,6 +899,7 @@ pub struct BoardThumbnailView {
     style: WhiteboardStyleFn,
     font: Font,
     on_image: Option<ImageFn>,
+    paint_kind_cache: HashMap<u64, Arc<ElementKind>>,
 }
 
 enum ThumbnailSource {
@@ -942,6 +947,7 @@ impl WhiteboardView {
             font: Font::default(),
             text_layout_cache: HashMap::new(),
             label_layout_cache: HashMap::new(),
+            paint_kind_cache: HashMap::new(),
             tool: Tool::Pan,
             temporary_pan: TemporaryPan::default(),
             temporary_pan_keystroke: Keystroke {
@@ -2490,26 +2496,6 @@ impl WhiteboardView {
         self.dirty = true;
         cx.notify();
         true
-    }
-
-    fn mindmap_connector_style_for_element(
-        &self,
-        kind: &ElementKind,
-    ) -> Option<MindMapConnectorStyle> {
-        let seg = match kind {
-            ElementKind::Line(seg) | ElementKind::Arrow(seg) => seg,
-            _ => return None,
-        };
-        let start_root = seg
-            .start_anchor
-            .and_then(|anchor| self.mindmap_root_of(anchor.element_id));
-        let end_root = seg
-            .end_anchor
-            .and_then(|anchor| self.mindmap_root_of(anchor.element_id));
-        match (start_root, end_root) {
-            (Some(a), Some(b)) if a == b => Some(self.mindmap_connector_style_for_root(a)),
-            _ => None,
-        }
     }
 
     /// The world point at the center of the current viewport — where paste drops
@@ -5621,6 +5607,7 @@ impl BoardThumbnailView {
             style,
             font: Font::default(),
             on_image: None,
+            paint_kind_cache: HashMap::new(),
         }
     }
 
@@ -5636,6 +5623,7 @@ impl BoardThumbnailView {
             style,
             font: Font::default(),
             on_image: None,
+            paint_kind_cache: HashMap::new(),
         }
     }
 
@@ -5698,6 +5686,7 @@ impl Render for BoardThumbnailView {
                     None,
                     None,
                     None,
+                    Some(&mut self.paint_kind_cache),
                 );
                 (cam, layers)
             }
@@ -5720,6 +5709,7 @@ impl Render for BoardThumbnailView {
                         None,
                         None,
                         None,
+                        Some(&mut board.paint_kind_cache),
                     )
                 });
                 (cam, layers)
@@ -5986,6 +5976,7 @@ impl WhiteboardView {
             render_viewport,
             Some(&mut self.text_layout_cache),
             Some(&mut self.label_layout_cache),
+            Some(&mut self.paint_kind_cache),
         );
         let board_layer = canvas(
             move |bounds, _, _| bounds_cell.set(bounds),
@@ -6105,16 +6096,8 @@ impl Render for WhiteboardView {
         };
         // A translucent accent fills the selected glyphs (kept readable).
         let sel_fill = gpui::hsla(selection.h, selection.s, selection.l, 0.30);
-        let mindmap_connector_styles: HashMap<u64, MindMapConnectorStyle> = self
-            .scene
-            .elements
-            .iter()
-            .filter(|element| visible_element_ids.contains(&element.id))
-            .filter_map(|element| {
-                self.mindmap_connector_style_for_element(&element.kind)
-                    .map(|style| (element.id, style))
-            })
-            .collect();
+        let mindmap_connector_styles =
+            mindmap_connector_styles(&self.scene, Some(&visible_element_ids));
         let text_layout_cache = &mut self.text_layout_cache;
         let label_layout_cache = &mut self.label_layout_cache;
         let mut layers: Vec<Layer> = Vec::new();
@@ -6134,8 +6117,8 @@ impl Render for WhiteboardView {
             let transient = transient_text_styles
                 .get(&id)
                 .map_or(&[][..], Vec::as_slice);
-            let combined_styles = merge_style_layers(&e.styles, transient);
-            let styles = combined_styles.as_slice();
+            let combined_styles = resolved_text_styles(&e.styles, transient);
+            let styles = combined_styles.as_ref();
             match &mut e.kind {
                 // Page-card: a titled box (top-aligned header + hint) that links
                 // to a host page. Subtle border — the accent is the selection.
@@ -6355,7 +6338,7 @@ impl Render for WhiteboardView {
                         None
                     };
                     band.push(ElemPaint {
-                        kind: kind.clone(),
+                        kind: cached_paint_kind(Some(&mut self.paint_kind_cache), id, kind),
                         stroke,
                         fill,
                         text,

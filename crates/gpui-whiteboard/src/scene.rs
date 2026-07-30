@@ -392,7 +392,7 @@ pub(crate) fn splice_styles(
 }
 
 /// The kinds of thing a board can hold.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ElementKind {
     Draw(Stroke),
@@ -413,7 +413,7 @@ pub enum ElementKind {
 /// A page-card: a titled box anchored at `(x, y)` that links to a host page
 /// (`page_id`). The crate is page-agnostic — the host supplies the id + title
 /// and handles opening it; this just stores and draws the card.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EmbedGeom {
     pub page_id: i64,
     pub title: String,
@@ -427,7 +427,7 @@ pub struct EmbedGeom {
 /// e.g. `images/<name>`). The crate is storage-agnostic — the host imports the
 /// file and supplies the decoded bitmap (see [`ImageFn`]); this stores the
 /// reference + geometry and draws it as an overlay.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageGeom {
     pub src: String,
     pub x: f32,
@@ -441,7 +441,7 @@ pub struct ImageGeom {
 }
 
 /// A text label: a top-left anchor, its content, and a world-space font size.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextGeom {
     pub x: f32,
     pub y: f32,
@@ -460,7 +460,7 @@ pub struct TextGeom {
 }
 
 /// A freehand pen stroke: world-space points and a world-space width.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
     pub points: Vec<[f32; 2]>,
     pub width: f32,
@@ -468,7 +468,7 @@ pub struct Stroke {
 
 /// A box (rectangle / ellipse), world-space. `x,y,w,h` describe the *unrotated*
 /// box; `rotation` (radians, clockwise) spins it about its center at paint time.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoxGeom {
     pub x: f32,
     pub y: f32,
@@ -489,7 +489,7 @@ pub struct SegmentAnchor {
     pub connector: usize,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SegGeom {
     pub x1: f32,
     pub y1: f32,
