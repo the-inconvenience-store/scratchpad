@@ -700,23 +700,21 @@ fn run_whiteboard(
         mutate_whiteboard_scene(scene, counters.edits);
         counters.record_latency("edit", edit_started.elapsed());
 
-        let serialization_started = Instant::now();
-        let scene_json = scene.to_json();
-        counters.record_latency("serialize", serialization_started.elapsed());
-
-        let preview_started = Instant::now();
-        let thumbnail = LocalThumbnailSnapshot::for_scene_all_content(scene.clone(), 960.0, 540.0);
-        black_box(&thumbnail.spec);
-        counters.record_latency("preview_frame", preview_started.elapsed());
-
         let (document_id, blocks) = &mut documents[document_index];
         let Some(block) = blocks.first_mut() else {
             bail!("whiteboard benchmark document lost its Block");
         };
-        block.body = scene_json;
         counters.edits += 1;
 
         if counters.edits.is_multiple_of(scenario.save_every_edits) {
+            let serialization_started = Instant::now();
+            block.body = scene.to_json();
+            counters.record_latency("serialize", serialization_started.elapsed());
+            let preview_started = Instant::now();
+            let thumbnail =
+                LocalThumbnailSnapshot::for_scene_all_content(scene.clone(), 960.0, 540.0);
+            black_box(&thumbnail.spec);
+            counters.record_latency("preview_frame", preview_started.elapsed());
             counters.logical_bytes_written += block.body.len() as u64;
             let save_started = Instant::now();
             *blocks = store
@@ -747,7 +745,13 @@ fn run_whiteboard(
         let Some(block) = blocks.first_mut() else {
             bail!("whiteboard benchmark document lost its Block before final flush");
         };
+        let serialization_started = Instant::now();
         block.body = scene.to_json();
+        counters.record_latency("serialize", serialization_started.elapsed());
+        let preview_started = Instant::now();
+        let thumbnail = LocalThumbnailSnapshot::for_scene_all_content(scene.clone(), 960.0, 540.0);
+        black_box(&thumbnail.spec);
+        counters.record_latency("preview_frame", preview_started.elapsed());
         counters.logical_bytes_written += block.body.len() as u64;
         let save_started = Instant::now();
         *blocks = store
