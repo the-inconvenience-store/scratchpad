@@ -591,16 +591,32 @@ fn sync_whiteboard_elements(
         return Ok(());
     };
 
-    let mut existing_ids = {
-        let mut statement = transaction
-            .prepare("SELECT element_id FROM whiteboard_elements WHERE block_id = ?1")?;
+    let mut existing_elements = {
+        let mut statement = transaction.prepare(
+            "SELECT element_id, position, element_json
+                 FROM whiteboard_elements
+                 WHERE block_id = ?1",
+        )?;
         statement
-            .query_map([block_id], |row| row.get::<_, String>(0))?
-            .collect::<Result<BTreeSet<_>, _>>()?
+            .query_map([block_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, i64>(1)?, row.get::<_, String>(2)?),
+                ))
+            })?
+            .collect::<Result<BTreeMap<_, _>, _>>()?
     };
     for (position, element) in scene.elements.iter().enumerate() {
         let element_id = element.id.to_string();
         let element_json = serde_json::to_string(element)?;
+        let position = position as i64;
+        if matches!(
+            existing_elements.remove(&element_id),
+            Some((existing_position, existing_json))
+                if existing_position == position && existing_json == element_json
+        ) {
+            continue;
+        }
         transaction.execute(
             "INSERT INTO whiteboard_elements
                 (block_id, element_id, position, element_json, updated_at)
@@ -611,11 +627,10 @@ fn sync_whiteboard_elements(
                 updated_at = unixepoch()
              WHERE whiteboard_elements.position != excluded.position
                 OR whiteboard_elements.element_json != excluded.element_json",
-            params![block_id, element_id, position as i64, element_json],
+            params![block_id, element_id, position, element_json],
         )?;
-        existing_ids.remove(&element_id);
     }
-    for element_id in existing_ids {
+    for element_id in existing_elements.into_keys() {
         transaction.execute(
             "DELETE FROM whiteboard_elements
              WHERE block_id = ?1 AND element_id = ?2",
