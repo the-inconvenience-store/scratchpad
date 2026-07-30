@@ -5,18 +5,18 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Styled as _, Window,
     div,
 };
+use gpui_component::input::{Copy, Cut, Paste, Redo, Undo};
 use gpui_component::{ActiveTheme as _, RopeExt as _, Theme};
 use gpui_whiteboard::{
-    BoardThumbnailView, LocalThumbnailSnapshot, Scene, WhiteboardStyle, WhiteboardStyleFn,
-    WhiteboardView,
+    BoardThumbnailView, LocalThumbnailSnapshot, Scene, Tool, WhiteboardCommand, WhiteboardStyle,
+    WhiteboardStyleFn, WhiteboardView,
 };
 
 use crate::{
     app::{SCRATCHPAD_TITLE_BAR_HEIGHT, Scratchpad},
+    keybinds::{WhiteboardAction, WhiteboardBinding},
     model::BlockKind,
 };
-
-pub(crate) const WHITEBOARD_CONTEXT: &str = "Whiteboard";
 
 pub(crate) fn style_from_theme(theme: &Theme) -> WhiteboardStyle {
     WhiteboardStyle {
@@ -58,6 +58,7 @@ impl Scratchpad {
             let board = cx.new(|cx| WhiteboardView::new(scene.clone(), board_style, cx));
             let board_id = board.entity_id();
             board.update(cx, |board, _| {
+                board.set_native_shortcuts_enabled(false);
                 let parent = parent.clone();
                 board.set_on_change(Rc::new(move |scene_json, _, cx| {
                     let _ = parent.update(cx, |scratchpad, cx| {
@@ -252,4 +253,117 @@ impl Scratchpad {
             .find(|board| board.entity_id() == editing)
             .cloned()
     }
+
+    pub(crate) fn run_whiteboard_action(
+        &mut self,
+        action: &WhiteboardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(board) = self.active_whiteboard() else {
+            return;
+        };
+        board.update(cx, |board, cx| {
+            if let Some(tool) = whiteboard_tool(action.0) {
+                board.set_tool(tool, cx);
+            } else if let Some(command) = whiteboard_command(action.0) {
+                board.execute_command(command, window, cx);
+            }
+        });
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn whiteboard_undo(
+        &mut self,
+        _: &Undo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_standard_whiteboard_command(WhiteboardCommand::Undo, window, cx);
+    }
+
+    pub(crate) fn whiteboard_redo(
+        &mut self,
+        _: &Redo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_standard_whiteboard_command(WhiteboardCommand::Redo, window, cx);
+    }
+
+    pub(crate) fn whiteboard_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_standard_whiteboard_command(WhiteboardCommand::Cut, window, cx);
+    }
+
+    pub(crate) fn whiteboard_copy(
+        &mut self,
+        _: &Copy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_standard_whiteboard_command(WhiteboardCommand::Copy, window, cx);
+    }
+
+    pub(crate) fn whiteboard_paste(
+        &mut self,
+        _: &Paste,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_standard_whiteboard_command(WhiteboardCommand::Paste, window, cx);
+    }
+
+    pub(crate) fn run_standard_whiteboard_command(
+        &mut self,
+        command: WhiteboardCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(board) = self.active_whiteboard() else {
+            return;
+        };
+        board.update(cx, |board, cx| {
+            board.execute_command(command, window, cx);
+        });
+        cx.stop_propagation();
+    }
+}
+
+fn whiteboard_tool(binding: WhiteboardBinding) -> Option<Tool> {
+    Some(match binding {
+        WhiteboardBinding::Pan => Tool::Pan,
+        WhiteboardBinding::Select => Tool::Select,
+        WhiteboardBinding::Pen => Tool::Pen,
+        WhiteboardBinding::Rectangle => Tool::Rect,
+        WhiteboardBinding::Ellipse => Tool::Ellipse,
+        WhiteboardBinding::Diamond => Tool::Diamond,
+        WhiteboardBinding::Triangle => Tool::Triangle,
+        WhiteboardBinding::RoundedRectangle => Tool::RoundRect,
+        WhiteboardBinding::Star => Tool::Star,
+        WhiteboardBinding::Hexagon => Tool::Hexagon,
+        WhiteboardBinding::Line => Tool::Line,
+        WhiteboardBinding::Arrow => Tool::Arrow,
+        WhiteboardBinding::DashedArrow => Tool::DashedArrow,
+        WhiteboardBinding::Text => Tool::Text,
+        WhiteboardBinding::MindMap => Tool::MindMap,
+        WhiteboardBinding::Flowchart => Tool::Flowchart,
+        WhiteboardBinding::Image => Tool::Image,
+        _ => return None,
+    })
+}
+
+fn whiteboard_command(binding: WhiteboardBinding) -> Option<WhiteboardCommand> {
+    Some(match binding {
+        WhiteboardBinding::DeleteSelection => WhiteboardCommand::DeleteSelection,
+        WhiteboardBinding::BringForward => WhiteboardCommand::BringForward,
+        WhiteboardBinding::BringToFront => WhiteboardCommand::BringToFront,
+        WhiteboardBinding::SendBackward => WhiteboardCommand::SendBackward,
+        WhiteboardBinding::SendToBack => WhiteboardCommand::SendToBack,
+        WhiteboardBinding::Bold => WhiteboardCommand::Bold,
+        WhiteboardBinding::Italic => WhiteboardCommand::Italic,
+        WhiteboardBinding::Underline => WhiteboardCommand::Underline,
+        WhiteboardBinding::Strikethrough => WhiteboardCommand::Strikethrough,
+        WhiteboardBinding::Highlight => WhiteboardCommand::Highlight,
+        _ => return None,
+    })
 }

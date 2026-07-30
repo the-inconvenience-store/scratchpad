@@ -292,9 +292,17 @@ impl Scratchpad {
     pub(crate) fn select_block_or_all(
         &mut self,
         _: &SelectAll,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_whiteboard().is_some() {
+            self.run_standard_whiteboard_command(
+                gpui_whiteboard::WhiteboardCommand::SelectAll,
+                window,
+                cx,
+            );
+            return;
+        }
         self.pending_block_boundary_move = None;
         let (cursor, selected, document_len) = {
             let editor = self.editor.read(cx);

@@ -6,12 +6,14 @@ use gpui::{
 use gpui_component::input::{
     Copy, Cut, MoveToEnd, MoveToStart, Paste, Redo, Search, SelectAll, Undo,
 };
+use serde::Deserialize;
 use thiserror::Error;
 
 use crate::store::{Store, StoreError};
 
 pub const SCRATCHPAD_CONTEXT: &str = "Scratchpad";
 const INPUT_CONTEXT: &str = "Input";
+pub const WHITEBOARD_CONTEXT: &str = "Whiteboard";
 
 actions!(
     scratchpad,
@@ -34,6 +36,41 @@ actions!(
         QuitScratchpad
     ]
 );
+
+#[derive(Action, Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[action(namespace = scratchpad, no_json)]
+pub struct WhiteboardAction(pub WhiteboardBinding);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum WhiteboardBinding {
+    Pan,
+    Select,
+    Pen,
+    Rectangle,
+    Ellipse,
+    Diamond,
+    Triangle,
+    RoundedRectangle,
+    Star,
+    Hexagon,
+    Line,
+    Arrow,
+    DashedArrow,
+    Text,
+    MindMap,
+    Flowchart,
+    Image,
+    DeleteSelection,
+    BringForward,
+    BringToFront,
+    SendBackward,
+    SendToBack,
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    Highlight,
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum BindingId {
@@ -60,6 +97,7 @@ pub enum BindingId {
     Cut,
     Copy,
     Paste,
+    Whiteboard(WhiteboardBinding),
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +121,19 @@ enum NativeMenuSection {
     EditSelection,
     EditNavigation,
     EditSearch,
+    Whiteboard,
+}
+
+macro_rules! whiteboard_definition {
+    ($binding:ident, $title:literal, $description:literal) => {
+        BindingDefinition {
+            id: BindingId::Whiteboard(WhiteboardBinding::$binding),
+            category: "Whiteboard",
+            title: $title,
+            description: $description,
+            native_menu_section: NativeMenuSection::Whiteboard,
+        }
+    };
 }
 
 pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
@@ -247,6 +298,85 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
         description: "Paste clipboard contents.",
         native_menu_section: NativeMenuSection::EditClipboard,
     },
+    whiteboard_definition!(
+        Pan,
+        "Whiteboard: Pan Tool",
+        "Pan around the active Whiteboard Block."
+    ),
+    whiteboard_definition!(
+        Select,
+        "Whiteboard: Select Tool",
+        "Select Whiteboard elements."
+    ),
+    whiteboard_definition!(Pen, "Whiteboard: Pen Tool", "Draw freehand strokes."),
+    whiteboard_definition!(Rectangle, "Whiteboard: Rectangle Tool", "Draw rectangles."),
+    whiteboard_definition!(Ellipse, "Whiteboard: Ellipse Tool", "Draw ellipses."),
+    whiteboard_definition!(Diamond, "Whiteboard: Diamond Tool", "Draw diamonds."),
+    whiteboard_definition!(Triangle, "Whiteboard: Triangle Tool", "Draw triangles."),
+    whiteboard_definition!(
+        RoundedRectangle,
+        "Whiteboard: Rounded Rectangle Tool",
+        "Draw rounded rectangles."
+    ),
+    whiteboard_definition!(Star, "Whiteboard: Star Tool", "Draw stars."),
+    whiteboard_definition!(Hexagon, "Whiteboard: Hexagon Tool", "Draw hexagons."),
+    whiteboard_definition!(Line, "Whiteboard: Line Tool", "Draw straight lines."),
+    whiteboard_definition!(Arrow, "Whiteboard: Arrow Tool", "Draw arrows."),
+    whiteboard_definition!(
+        DashedArrow,
+        "Whiteboard: Dashed Arrow Tool",
+        "Draw dashed arrows."
+    ),
+    whiteboard_definition!(Text, "Whiteboard: Text Tool", "Add rich text."),
+    whiteboard_definition!(MindMap, "Whiteboard: Mind Map Tool", "Add a mind map."),
+    whiteboard_definition!(Flowchart, "Whiteboard: Flowchart Tool", "Add a flowchart."),
+    whiteboard_definition!(Image, "Whiteboard: Image Tool", "Place an image."),
+    whiteboard_definition!(
+        DeleteSelection,
+        "Whiteboard: Delete Selection",
+        "Delete selected Whiteboard elements."
+    ),
+    whiteboard_definition!(
+        BringForward,
+        "Whiteboard: Bring Forward",
+        "Move selected elements forward one layer."
+    ),
+    whiteboard_definition!(
+        BringToFront,
+        "Whiteboard: Bring to Front",
+        "Move selected elements to the front."
+    ),
+    whiteboard_definition!(
+        SendBackward,
+        "Whiteboard: Send Backward",
+        "Move selected elements backward one layer."
+    ),
+    whiteboard_definition!(
+        SendToBack,
+        "Whiteboard: Send to Back",
+        "Move selected elements to the back."
+    ),
+    whiteboard_definition!(Bold, "Whiteboard: Bold", "Toggle bold text formatting."),
+    whiteboard_definition!(
+        Italic,
+        "Whiteboard: Italic",
+        "Toggle italic text formatting."
+    ),
+    whiteboard_definition!(
+        Underline,
+        "Whiteboard: Underline",
+        "Toggle underline text formatting."
+    ),
+    whiteboard_definition!(
+        Strikethrough,
+        "Whiteboard: Strikethrough",
+        "Toggle strikethrough text formatting."
+    ),
+    whiteboard_definition!(
+        Highlight,
+        "Whiteboard: Highlight",
+        "Toggle text highlighting."
+    ),
 ];
 
 #[derive(Clone)]
@@ -332,11 +462,78 @@ impl BindingId {
             Self::Cut => "cut",
             Self::Copy => "copy",
             Self::Paste => "paste",
+            Self::Whiteboard(binding) => binding.storage_key(),
         }
     }
 
     pub fn title(self) -> &'static str {
         definition(self).title
+    }
+}
+
+impl WhiteboardBinding {
+    fn storage_key(self) -> &'static str {
+        match self {
+            Self::Pan => "whiteboard_pan",
+            Self::Select => "whiteboard_select",
+            Self::Pen => "whiteboard_pen",
+            Self::Rectangle => "whiteboard_rectangle",
+            Self::Ellipse => "whiteboard_ellipse",
+            Self::Diamond => "whiteboard_diamond",
+            Self::Triangle => "whiteboard_triangle",
+            Self::RoundedRectangle => "whiteboard_rounded_rectangle",
+            Self::Star => "whiteboard_star",
+            Self::Hexagon => "whiteboard_hexagon",
+            Self::Line => "whiteboard_line",
+            Self::Arrow => "whiteboard_arrow",
+            Self::DashedArrow => "whiteboard_dashed_arrow",
+            Self::Text => "whiteboard_text",
+            Self::MindMap => "whiteboard_mind_map",
+            Self::Flowchart => "whiteboard_flowchart",
+            Self::Image => "whiteboard_image",
+            Self::DeleteSelection => "whiteboard_delete_selection",
+            Self::BringForward => "whiteboard_bring_forward",
+            Self::BringToFront => "whiteboard_bring_to_front",
+            Self::SendBackward => "whiteboard_send_backward",
+            Self::SendToBack => "whiteboard_send_to_back",
+            Self::Bold => "whiteboard_bold",
+            Self::Italic => "whiteboard_italic",
+            Self::Underline => "whiteboard_underline",
+            Self::Strikethrough => "whiteboard_strikethrough",
+            Self::Highlight => "whiteboard_highlight",
+        }
+    }
+
+    fn default_binding(self) -> &'static str {
+        match self {
+            Self::Pan => "h",
+            Self::Select => "v",
+            Self::Pen => "p",
+            Self::Rectangle => "r",
+            Self::Ellipse => "o",
+            Self::Diamond => "d",
+            Self::Triangle => "g",
+            Self::RoundedRectangle => "u",
+            Self::Star => "s",
+            Self::Hexagon => "x",
+            Self::Line => "l",
+            Self::Arrow => "a",
+            Self::DashedArrow => "k",
+            Self::Text => "t",
+            Self::MindMap => "m",
+            Self::Flowchart => "f",
+            Self::Image => "i",
+            Self::DeleteSelection => "backspace",
+            Self::BringForward => "secondary-]",
+            Self::BringToFront => "secondary-shift-]",
+            Self::SendBackward => "secondary-[",
+            Self::SendToBack => "secondary-shift-[",
+            Self::Bold => "secondary-b",
+            Self::Italic => "secondary-i",
+            Self::Underline => "secondary-u",
+            Self::Strikethrough => "secondary-shift-x",
+            Self::Highlight => "secondary-shift-h",
+        }
     }
 }
 
@@ -356,6 +553,11 @@ pub fn install(config: &KeybindingConfig, cx: &mut App) {
     ]);
     for definition in BINDING_DEFINITIONS {
         cx.bind_keys([key_binding(definition.id, config.binding(definition.id))]);
+        if let Some(binding) =
+            whiteboard_standard_key_binding(definition.id, config.binding(definition.id))
+        {
+            cx.bind_keys([binding]);
+        }
     }
     install_native_menus(cx);
 }
@@ -449,6 +651,7 @@ fn default_binding(id: BindingId) -> &'static str {
         BindingId::Cut => "secondary-x",
         BindingId::Copy => "secondary-c",
         BindingId::Paste => "secondary-v",
+        BindingId::Whiteboard(binding) => binding.default_binding(),
     }
 }
 
@@ -481,6 +684,7 @@ fn boxed_action(id: BindingId) -> Box<dyn Action> {
         BindingId::Cut => Box::new(Cut),
         BindingId::Copy => Box::new(Copy),
         BindingId::Paste => Box::new(Paste),
+        BindingId::Whiteboard(binding) => Box::new(WhiteboardAction(binding)),
     }
 }
 
@@ -509,6 +713,7 @@ fn context(id: BindingId) -> Option<&'static str> {
         | BindingId::Cut
         | BindingId::Copy
         | BindingId::Paste => Some(INPUT_CONTEXT),
+        BindingId::Whiteboard(_) => Some(WHITEBOARD_CONTEXT),
     }
 }
 
@@ -519,6 +724,41 @@ fn bind_replacement(cx: &mut App, id: BindingId, previous: &str, replacement: &s
 
     let unbind = KeyBinding::new(previous, Unbind(action_name(id).into()), context(id));
     cx.bind_keys([unbind, key_binding(id, replacement)]);
+    if is_whiteboard_standard_action(id) {
+        cx.bind_keys([KeyBinding::new(
+            previous,
+            Unbind(action_name(id).into()),
+            Some(WHITEBOARD_CONTEXT),
+        )]);
+        if let Some(binding) = whiteboard_standard_key_binding(id, replacement) {
+            cx.bind_keys([binding]);
+        }
+    }
+}
+
+fn is_whiteboard_standard_action(id: BindingId) -> bool {
+    matches!(
+        id,
+        BindingId::SelectAll
+            | BindingId::Undo
+            | BindingId::Redo
+            | BindingId::Cut
+            | BindingId::Copy
+            | BindingId::Paste
+    )
+}
+
+fn whiteboard_standard_key_binding(id: BindingId, binding: &str) -> Option<KeyBinding> {
+    let context = Some(WHITEBOARD_CONTEXT);
+    Some(match id {
+        BindingId::SelectAll => KeyBinding::new(binding, SelectAll, context),
+        BindingId::Undo => KeyBinding::new(binding, Undo, context),
+        BindingId::Redo => KeyBinding::new(binding, Redo, context),
+        BindingId::Cut => KeyBinding::new(binding, Cut, context),
+        BindingId::Copy => KeyBinding::new(binding, Copy, context),
+        BindingId::Paste => KeyBinding::new(binding, Paste, context),
+        _ => return None,
+    })
 }
 
 fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
@@ -548,6 +788,9 @@ fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
         BindingId::Cut => KeyBinding::new(binding, Cut, context(id)),
         BindingId::Copy => KeyBinding::new(binding, Copy, context(id)),
         BindingId::Paste => KeyBinding::new(binding, Paste, context(id)),
+        BindingId::Whiteboard(action) => {
+            KeyBinding::new(binding, WhiteboardAction(action), context(id))
+        }
     }
 }
 
@@ -699,6 +942,13 @@ fn native_menus() -> Vec<Menu> {
         NativeMenuSection::EditSearch,
     ] {
         append_menu_section(&mut edit_items, section);
+    }
+    let whiteboard_items = menu_section_items(NativeMenuSection::Whiteboard);
+    if !whiteboard_items.is_empty() {
+        edit_items.push(MenuItem::separator());
+        edit_items.push(MenuItem::submenu(
+            Menu::new("Whiteboard").items(whiteboard_items),
+        ));
     }
 
     vec![

@@ -27,14 +27,14 @@ use crate::{
     documents::Document,
     editor::PendingBlockBoundaryMove,
     editor_preferences::EditorPreferences,
-    keybinds::{ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT},
+    keybinds::{ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT, WHITEBOARD_CONTEXT},
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
     model::{Block, BlockLayout, block_index_at, encode_for_editor, layouts},
     settings::{SettingsView, register_settings_launcher},
     spellcheck::SpellcheckPreference,
     store::Store,
     theme_preferences::ThemePreference,
-    whiteboard::{WHITEBOARD_CONTEXT, style_from_theme},
+    whiteboard::style_from_theme,
 };
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
@@ -613,6 +613,12 @@ impl Render for Scratchpad {
             .capture_action(cx.listener(Self::move_to_block_start))
             .capture_action(cx.listener(Self::move_to_block_end))
             .capture_action(cx.listener(Self::select_block_or_all))
+            .capture_action(cx.listener(Self::run_whiteboard_action))
+            .capture_action(cx.listener(Self::whiteboard_undo))
+            .capture_action(cx.listener(Self::whiteboard_redo))
+            .capture_action(cx.listener(Self::whiteboard_cut))
+            .capture_action(cx.listener(Self::whiteboard_copy))
+            .capture_action(cx.listener(Self::whiteboard_paste))
             .child(
                 TitleBar::new().h(SCRATCHPAD_TITLE_BAR_HEIGHT).child(
                     div()

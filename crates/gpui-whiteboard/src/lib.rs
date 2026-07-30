@@ -162,6 +162,29 @@ pub enum Tool {
     Image,
 }
 
+/// Host-dispatchable commands for applications that provide configurable
+/// keybindings instead of using the board's built-in shortcut map.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WhiteboardCommand {
+    DeleteSelection,
+    SelectAll,
+    Deselect,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    BringForward,
+    BringToFront,
+    SendBackward,
+    SendToBack,
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    Highlight,
+}
+
 impl Tool {
     /// A glyph for the toolbar button (dependency-free; the host has no icon set
     /// in this crate).
@@ -677,6 +700,7 @@ pub struct WhiteboardView {
     scene: Scene,
     style: WhiteboardStyleFn,
     read_only: bool,
+    native_shortcuts_enabled: bool,
     on_change: Option<ChangeFn>,
     on_place_embed: Option<PlaceEmbedFn>,
     on_open: Option<OpenPageFn>,
@@ -846,6 +870,7 @@ impl WhiteboardView {
             scene,
             style,
             read_only: false,
+            native_shortcuts_enabled: true,
             on_change: None,
             on_place_embed: None,
             on_open: None,
@@ -1028,6 +1053,112 @@ impl WhiteboardView {
     /// Focus the board so it receives keyboard and text input.
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+    }
+
+    /// Enable or disable the crate's built-in shortcut map. Text navigation and
+    /// text insertion remain native when disabled; host-dispatchable commands
+    /// are allowed to propagate to the containing application.
+    pub fn set_native_shortcuts_enabled(&mut self, enabled: bool) {
+        self.native_shortcuts_enabled = enabled;
+    }
+
+    /// Execute a host-dispatched whiteboard command.
+    pub fn execute_command(
+        &mut self,
+        command: WhiteboardCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            WhiteboardCommand::DeleteSelection => self.delete_selected(window, cx),
+            WhiteboardCommand::SelectAll => {
+                if self.editing.is_some() {
+                    if let Some(text) = self.editing_content() {
+                        self.sel_anchor = 0;
+                        self.caret = text.len();
+                        cx.notify();
+                    } else {
+                        self.editing = None;
+                    }
+                } else {
+                    self.selected = self
+                        .scene
+                        .elements
+                        .iter()
+                        .map(|element| element.id)
+                        .collect();
+                    cx.notify();
+                }
+            }
+            WhiteboardCommand::Deselect => {
+                if self.editing.is_some() {
+                    self.commit_text(window, cx);
+                }
+                self.selected.clear();
+                cx.notify();
+            }
+            WhiteboardCommand::Undo => self.undo(window, cx),
+            WhiteboardCommand::Redo => self.redo(window, cx),
+            WhiteboardCommand::Copy => {
+                if self.editing.is_some() {
+                    self.copy_text_selection(false, cx);
+                } else {
+                    self.copy_selection(window, cx);
+                }
+            }
+            WhiteboardCommand::Cut => {
+                if self.editing.is_some() {
+                    self.copy_text_selection(true, cx);
+                } else if self.copy_selection(window, cx) {
+                    self.delete_selected(window, cx);
+                }
+            }
+            WhiteboardCommand::Paste => {
+                if let Some(id) = self.editing {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.replace_selection(id, &text, cx);
+                    }
+                } else {
+                    self.try_paste(window, cx);
+                }
+            }
+            WhiteboardCommand::BringForward => {
+                self.reorder_selection(ZOrder::Forward, window, cx);
+            }
+            WhiteboardCommand::BringToFront => {
+                self.reorder_selection(ZOrder::ToFront, window, cx);
+            }
+            WhiteboardCommand::SendBackward => {
+                self.reorder_selection(ZOrder::Backward, window, cx);
+            }
+            WhiteboardCommand::SendToBack => {
+                self.reorder_selection(ZOrder::ToBack, window, cx);
+            }
+            WhiteboardCommand::Bold => self.apply_format(Format::Bold, cx),
+            WhiteboardCommand::Italic => self.apply_format(Format::Italic, cx),
+            WhiteboardCommand::Underline => self.apply_format(Format::Underline, cx),
+            WhiteboardCommand::Strikethrough => self.apply_format(Format::Strike, cx),
+            WhiteboardCommand::Highlight => self.apply_highlight(HIGHLIGHT_DEFAULT, cx),
+        }
+    }
+
+    fn copy_text_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.editing else {
+            return;
+        };
+        let Some(content) = self.editing_content() else {
+            return;
+        };
+        let (start, end) = self.sel_range();
+        if start >= end {
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            content[start..end].to_owned(),
+        ));
+        if cut {
+            self.replace_range(id, start, end, "", cx);
+        }
     }
 
     /// Set the toolbar's board-relative top-left (`None` = default top-center). The
@@ -4882,6 +5013,10 @@ impl WhiteboardView {
             return;
         }
         if cmd {
+            if !self.native_shortcuts_enabled {
+                cx.propagate();
+                return;
+            }
             match ks.key.as_str() {
                 "a" => {
                     self.sel_anchor = 0;
@@ -5082,6 +5217,9 @@ impl WhiteboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.native_shortcuts_enabled {
+            return false;
+        }
         let ks = &ev.keystroke;
         let cmd = ks.modifiers.platform || ks.modifiers.control;
         if cmd && ks.key == "z" {
