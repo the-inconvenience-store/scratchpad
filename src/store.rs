@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
@@ -6,6 +7,7 @@ use std::{
 };
 
 use directories::ProjectDirs;
+use gpui_whiteboard::Scene;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use thiserror::Error;
 
@@ -30,6 +32,8 @@ pub enum StoreError {
     MigrateLegacyDatabase(#[source] std::io::Error),
     #[error("SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("Whiteboard scene serialization failed: {0}")]
+    WhiteboardScene(#[from] serde_json::Error),
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +100,17 @@ impl Store {
                 elements_json TEXT NOT NULL,
                 created_at    INTEGER NOT NULL DEFAULT (unixepoch())
             );
+            CREATE TABLE IF NOT EXISTS whiteboard_elements (
+                block_id     INTEGER NOT NULL,
+                element_id   TEXT NOT NULL,
+                position     INTEGER NOT NULL,
+                element_json TEXT NOT NULL,
+                updated_at   INTEGER NOT NULL DEFAULT (unixepoch()),
+                PRIMARY KEY (block_id, element_id),
+                FOREIGN KEY (block_id) REFERENCES blocks(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS whiteboard_elements_position
+                ON whiteboard_elements(block_id, position);
             ",
         )?;
         migrate_block_language_columns(&connection)?;
@@ -179,7 +194,15 @@ impl Store {
                 syntax_manually_selected: row.get(4)?,
             })
         })?;
-        let blocks = rows.collect::<Result<Vec<_>, _>>()?;
+        let mut blocks = rows.collect::<Result<Vec<_>, _>>()?;
+        for block in &mut blocks {
+            if block.kind == BlockKind::Whiteboard {
+                let Some(block_id) = block.id else {
+                    continue;
+                };
+                block.body = load_whiteboard_scene(&connection, block_id, &block.body)?;
+            }
+        }
 
         if blocks.is_empty() {
             Ok(vec![Block {
@@ -424,6 +447,7 @@ impl Store {
     fn connect(&self) -> Result<Connection, StoreError> {
         let connection = Connection::open(&self.path)?;
         connection.busy_timeout(Duration::from_secs(2))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "wal_autocheckpoint", 100)?;
@@ -542,12 +566,100 @@ fn migrate_legacy_keybinding_ids(connection: &Connection) -> Result<(), rusqlite
     Ok(())
 }
 
+fn persisted_block_body(block: &Block) -> Result<(Cow<'_, str>, Option<Scene>), StoreError> {
+    if block.kind != BlockKind::Whiteboard {
+        return Ok((Cow::Borrowed(&block.body), None));
+    }
+
+    let mut scene: Scene = serde_json::from_str(&block.body)?;
+    let elements = std::mem::take(&mut scene.elements);
+    let metadata = serde_json::to_string(&scene)?;
+    scene.elements = elements;
+    Ok((Cow::Owned(metadata), Some(scene)))
+}
+
+fn sync_whiteboard_elements(
+    transaction: &Transaction<'_>,
+    block_id: i64,
+    scene: Option<&Scene>,
+) -> Result<(), StoreError> {
+    let Some(scene) = scene else {
+        transaction.execute(
+            "DELETE FROM whiteboard_elements WHERE block_id = ?1",
+            [block_id],
+        )?;
+        return Ok(());
+    };
+
+    let mut existing_ids = {
+        let mut statement = transaction
+            .prepare("SELECT element_id FROM whiteboard_elements WHERE block_id = ?1")?;
+        statement
+            .query_map([block_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?
+    };
+    for (position, element) in scene.elements.iter().enumerate() {
+        let element_id = element.id.to_string();
+        let element_json = serde_json::to_string(element)?;
+        transaction.execute(
+            "INSERT INTO whiteboard_elements
+                (block_id, element_id, position, element_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, unixepoch())
+             ON CONFLICT(block_id, element_id) DO UPDATE SET
+                position = excluded.position,
+                element_json = excluded.element_json,
+                updated_at = unixepoch()
+             WHERE whiteboard_elements.position != excluded.position
+                OR whiteboard_elements.element_json != excluded.element_json",
+            params![block_id, element_id, position as i64, element_json],
+        )?;
+        existing_ids.remove(&element_id);
+    }
+    for element_id in existing_ids {
+        transaction.execute(
+            "DELETE FROM whiteboard_elements
+             WHERE block_id = ?1 AND element_id = ?2",
+            params![block_id, element_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn load_whiteboard_scene(
+    connection: &Connection,
+    block_id: i64,
+    metadata: &str,
+) -> Result<String, StoreError> {
+    let element_json = {
+        let mut statement = connection.prepare(
+            "SELECT element_json
+             FROM whiteboard_elements
+             WHERE block_id = ?1
+             ORDER BY position",
+        )?;
+        statement
+            .query_map([block_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if element_json.is_empty() {
+        return Ok(metadata.to_owned());
+    }
+
+    let mut scene: Scene = serde_json::from_str(metadata)?;
+    scene.elements = element_json
+        .iter()
+        .map(|element| serde_json::from_str(element))
+        .collect::<Result<_, _>>()?;
+    Ok(serde_json::to_string(&scene)?)
+}
+
 fn insert_block(
     transaction: &Transaction<'_>,
     document_id: i64,
     position: usize,
     block: &Block,
-) -> Result<i64, rusqlite::Error> {
+) -> Result<i64, StoreError> {
+    let (body, whiteboard_scene) = persisted_block_body(block)?;
     transaction.execute(
         "INSERT INTO blocks
             (id, document_id, position, kind, body, syntax, syntax_manually_selected, updated_at)
@@ -557,13 +669,15 @@ fn insert_block(
             document_id,
             position as i64,
             block.kind.storage_key(),
-            block.body,
+            body.as_ref(),
             block.syntax,
             block.syntax_manually_selected
         ],
     )?;
 
-    Ok(block.id.unwrap_or_else(|| transaction.last_insert_rowid()))
+    let block_id = block.id.unwrap_or_else(|| transaction.last_insert_rowid());
+    sync_whiteboard_elements(transaction, block_id, whiteboard_scene.as_ref())?;
+    Ok(block_id)
 }
 
 fn replace_blocks(
@@ -571,7 +685,7 @@ fn replace_blocks(
     document_id: i64,
     blocks: &mut [Block],
     existing_positions: &BTreeMap<i64, i64>,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), StoreError> {
     let mut retained_ids = BTreeSet::new();
     for block in blocks.iter_mut() {
         if !block
@@ -590,6 +704,12 @@ fn replace_blocks(
 }
 
 fn should_bulk_save(blocks: &[Block], changed_block_count: usize, positions_changed: bool) -> bool {
+    if blocks
+        .iter()
+        .any(|block| block.kind == BlockKind::Whiteboard)
+    {
+        return false;
+    }
     let effective_changes = if positions_changed {
         blocks.len()
     } else {
@@ -614,7 +734,8 @@ fn update_block(
     document_id: i64,
     position: usize,
     block: &Block,
-) -> Result<(), rusqlite::Error> {
+) -> Result<(), StoreError> {
+    let (body, whiteboard_scene) = persisted_block_body(block)?;
     transaction.execute(
         "UPDATE blocks
          SET position = ?3,
@@ -637,11 +758,15 @@ fn update_block(
             document_id,
             position as i64,
             block.kind.storage_key(),
-            block.body,
+            body.as_ref(),
             block.syntax,
             block.syntax_manually_selected
         ],
     )?;
+    let Some(block_id) = block.id else {
+        return Ok(());
+    };
+    sync_whiteboard_elements(transaction, block_id, whiteboard_scene.as_ref())?;
     Ok(())
 }
 
@@ -951,6 +1076,114 @@ mod tests {
             .unwrap_or_else(|error| panic!("whiteboard should load: {error}"));
 
         assert_eq!(loaded, saved);
+        let _ = fs::remove_file(store.path());
+    }
+
+    fn whiteboard_with_two_elements(first_x: f32) -> String {
+        format!(
+            r#"{{"elements":[
+                {{"id":1,"kind":{{"rect":{{"x":{first_x},"y":0.0,"w":10.0,"h":10.0,"width":1.0}}}}}},
+                {{"id":2,"kind":{{"rect":{{"x":20.0,"y":0.0,"w":10.0,"h":10.0,"width":1.0}}}}}}
+            ]}}"#
+        )
+    }
+
+    #[test]
+    fn whiteboard_save_should_update_only_changed_elements() {
+        let store = temporary_store();
+        let document_id = store
+            .active_document_id()
+            .unwrap_or_else(|error| panic!("active Document should load: {error}"));
+        let saved = store
+            .save(vec![Block {
+                id: None,
+                kind: BlockKind::Whiteboard,
+                body: whiteboard_with_two_elements(0.0),
+                syntax: "text".to_owned(),
+                syntax_manually_selected: false,
+            }])
+            .unwrap_or_else(|error| panic!("initial Whiteboard should save: {error}"));
+        let connection = store
+            .connect()
+            .unwrap_or_else(|error| panic!("audit connection should open: {error}"));
+        connection
+            .execute_batch(
+                "
+                CREATE TABLE whiteboard_update_audit (count INTEGER NOT NULL);
+                INSERT INTO whiteboard_update_audit VALUES (0);
+                CREATE TRIGGER whiteboard_element_updated
+                AFTER UPDATE ON whiteboard_elements
+                BEGIN
+                    UPDATE whiteboard_update_audit SET count = count + 1;
+                END;
+                ",
+            )
+            .unwrap_or_else(|error| panic!("audit trigger should install: {error}"));
+        drop(connection);
+
+        let mut updated = saved;
+        updated[0].body = whiteboard_with_two_elements(1.0);
+        store
+            .save_document(document_id, updated, 1)
+            .unwrap_or_else(|error| panic!("updated Whiteboard should save: {error}"));
+
+        let connection = store
+            .connect()
+            .unwrap_or_else(|error| panic!("verification connection should open: {error}"));
+        let first_x = connection
+            .query_row(
+                "SELECT json_extract(element_json, '$.kind.rect.x')
+                 FROM whiteboard_elements
+                 WHERE element_id = '1'",
+                [],
+                |row| row.get::<_, f32>(0),
+            )
+            .unwrap_or_else(|error| panic!("updated element should load: {error}"));
+        let update_count = connection
+            .query_row("SELECT count FROM whiteboard_update_audit", [], |row| {
+                row.get::<_, usize>(0)
+            })
+            .unwrap_or_else(|error| panic!("element update count should load: {error}"));
+        assert_eq!((first_x, update_count), (1.0, 1));
+        let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn legacy_whiteboard_json_should_migrate_without_losing_elements() {
+        let store = temporary_store();
+        let body = whiteboard_with_two_elements(0.0);
+        let connection = store
+            .connect()
+            .unwrap_or_else(|error| panic!("legacy connection should open: {error}"));
+        connection
+            .execute(
+                "INSERT INTO blocks
+                    (document_id, position, kind, body, syntax, syntax_manually_selected)
+                 VALUES (1, 0, 'whiteboard', ?1, 'text', 0)",
+                [&body],
+            )
+            .unwrap_or_else(|error| panic!("legacy Whiteboard should insert: {error}"));
+        drop(connection);
+
+        let loaded = store
+            .load()
+            .unwrap_or_else(|error| panic!("legacy Whiteboard should load: {error}"));
+        let migrated = store
+            .save(loaded)
+            .unwrap_or_else(|error| panic!("legacy Whiteboard should migrate: {error}"));
+        let reloaded = store
+            .load()
+            .unwrap_or_else(|error| panic!("migrated Whiteboard should load: {error}"));
+
+        let migrated_scene: Scene = serde_json::from_str(&migrated[0].body)
+            .unwrap_or_else(|error| panic!("migrated scene should parse: {error}"));
+        let reloaded_scene: Scene = serde_json::from_str(&reloaded[0].body)
+            .unwrap_or_else(|error| panic!("reloaded scene should parse: {error}"));
+        let migrated_json = serde_json::to_value(migrated_scene)
+            .unwrap_or_else(|error| panic!("migrated scene should normalize: {error}"));
+        let reloaded_json = serde_json::to_value(reloaded_scene)
+            .unwrap_or_else(|error| panic!("reloaded scene should normalize: {error}"));
+        assert_eq!(reloaded_json, migrated_json);
         let _ = fs::remove_file(store.path());
     }
 
