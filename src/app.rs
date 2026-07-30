@@ -60,6 +60,7 @@ pub struct Scratchpad {
     pub(crate) store: Store,
     pub(crate) dirty_since: Option<Instant>,
     pub(crate) dirty_block_ids: BTreeSet<i64>,
+    pub(crate) save_generation: u64,
     pub(crate) save_task: Option<Task<()>>,
     pub(crate) spellcheck_enabled: bool,
     pub(crate) spellcheck_task: Option<Task<()>>,
@@ -255,6 +256,7 @@ impl Scratchpad {
             store,
             dirty_since: None,
             dirty_block_ids: BTreeSet::new(),
+            save_generation: 0,
             save_task: None,
             spellcheck_enabled,
             spellcheck_task: None,
@@ -309,6 +311,7 @@ impl Scratchpad {
 
     pub(crate) fn mark_dirty_and_schedule_save(&mut self, cx: &mut Context<Self>) {
         self.dirty_since.get_or_insert_with(Instant::now);
+        self.save_generation = self.save_generation.wrapping_add(1);
         self.schedule_save(cx);
     }
 
@@ -330,13 +333,14 @@ impl Scratchpad {
         };
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let Ok((store, document_id, blocks, changed_block_count)) =
+            let Ok((store, document_id, blocks, changed_block_count, generation)) =
                 this.update(cx, |this, _| {
                     (
                         this.store.clone(),
                         this.active_document_id,
                         this.blocks.clone(),
                         this.changed_block_count(),
+                        this.save_generation,
                     )
                 })
             else {
@@ -350,7 +354,9 @@ impl Scratchpad {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(saved) => {
-                        if this.active_document_id == document_id {
+                        if this.active_document_id == document_id
+                            && this.save_generation == generation
+                        {
                             this.blocks = saved;
                             this.dirty_since = None;
                             this.dirty_block_ids.clear();
@@ -372,6 +378,7 @@ impl Scratchpad {
         let blocks = self.blocks.clone();
         let changed_block_count = self.changed_block_count();
         let document_id = self.active_document_id;
+        let generation = self.save_generation;
         self.save_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -380,7 +387,9 @@ impl Scratchpad {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(saved) => {
-                        if this.active_document_id == document_id {
+                        if this.active_document_id == document_id
+                            && this.save_generation == generation
+                        {
                             this.blocks = saved;
                             this.dirty_since = None;
                             this.dirty_block_ids.clear();

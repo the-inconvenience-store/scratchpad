@@ -28,7 +28,7 @@ pub enum StoreError {
     CreateWhiteboardImageDirectory(#[source] std::io::Error),
     #[error("could not migrate the legacy Scratchpad database")]
     MigrateLegacyDatabase(#[source] std::io::Error),
-    #[error("SQLite operation failed")]
+    #[error("SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
 
@@ -174,11 +174,16 @@ impl Store {
                     .is_some_and(|saved_position| *saved_position != position as i64)
             })
         });
+        let has_unpersisted_blocks = blocks.iter().any(|block| block.id.is_none());
 
         if should_bulk_save(&blocks, changed_block_count, positions_changed) {
             replace_blocks(&transaction, document_id, &mut blocks, &existing_positions)?;
         } else {
-            if positions_changed {
+            // A canceled autosave can commit its transaction without returning the
+            // assigned row ids to the UI. Stage existing positions whenever an
+            // unpersisted block is present so the next save can safely replace
+            // those orphaned rows instead of violating (document_id, position).
+            if positions_changed || has_unpersisted_blocks {
                 transaction.execute(
                     "UPDATE blocks SET position = -position - 1 WHERE document_id = ?1",
                     [document_id],
@@ -846,6 +851,33 @@ mod tests {
                 .load()
                 .unwrap_or_else(|error| panic!("load failed: {error}")),
             updated
+        );
+        let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn save_should_recover_when_committed_ids_were_not_applied() {
+        let store = temporary_store();
+        let blocks = vec![Block {
+            id: None,
+            kind: BlockKind::Text,
+            body: "edited while saving".to_owned(),
+            syntax: "text".to_owned(),
+            syntax_manually_selected: false,
+        }];
+        let _discarded = store
+            .save(blocks.clone())
+            .unwrap_or_else(|error| panic!("interrupted save setup failed: {error}"));
+
+        let recovered = store
+            .save(blocks)
+            .unwrap_or_else(|error| panic!("recovery save failed: {error}"));
+
+        assert_eq!(
+            store
+                .load()
+                .unwrap_or_else(|error| panic!("load failed: {error}")),
+            recovered
         );
         let _ = fs::remove_file(store.path());
     }
