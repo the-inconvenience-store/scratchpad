@@ -326,8 +326,11 @@ impl Scratchpad {
                 board.set_native_shortcuts_enabled(false);
                 let parent = parent.clone();
                 board.set_on_change(Rc::new(move |scene_json, _, cx| {
-                    let _ = parent.update(cx, |scratchpad, cx| {
-                        scratchpad.whiteboard_changed(board_id, scene_json, cx);
+                    let parent = parent.clone();
+                    cx.defer(move |cx| {
+                        let _ = parent.update(cx, |scratchpad, cx| {
+                            scratchpad.whiteboard_changed(board_id, scene_json, cx);
+                        });
                     });
                 }));
                 board.set_on_copy(Rc::new(|elements_json, _, cx| {
@@ -350,15 +353,19 @@ impl Scratchpad {
                     let dropped_board = board_for_callbacks.clone();
                     let dropped_dir = images_dir.clone();
                     board.set_on_drop_files(Rc::new(move |paths, x, y, window, cx| {
-                        place_imported_images(
-                            &dropped_board,
-                            paths.iter(),
-                            &dropped_dir,
-                            x,
-                            y,
-                            window,
-                            cx,
-                        );
+                        let dropped_board = dropped_board.clone();
+                        let dropped_dir = dropped_dir.clone();
+                        window.defer(cx, move |window, cx| {
+                            place_imported_images(
+                                &dropped_board,
+                                paths.iter(),
+                                &dropped_dir,
+                                x,
+                                y,
+                                window,
+                                cx,
+                            );
+                        });
                     }));
 
                     let picked_board = board_for_callbacks.clone();

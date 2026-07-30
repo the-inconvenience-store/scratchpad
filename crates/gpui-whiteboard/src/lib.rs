@@ -1110,7 +1110,21 @@ impl WhiteboardView {
         cx: &mut Context<Self>,
     ) {
         match command {
-            WhiteboardCommand::DeleteSelection => self.delete_selected(window, cx),
+            WhiteboardCommand::DeleteSelection => {
+                if let Some(id) = self.editing {
+                    if let Some(content) = self.editing_content() {
+                        if let Some((start, end)) =
+                            backward_delete_range(&content, self.caret, self.sel_anchor)
+                        {
+                            self.replace_range(id, start, end, "", cx);
+                        }
+                    } else {
+                        self.editing = None;
+                    }
+                } else {
+                    self.delete_selected(window, cx);
+                }
+            }
             WhiteboardCommand::SelectAll => {
                 if self.editing.is_some() {
                     if let Some(text) = self.editing_content() {
@@ -5156,11 +5170,10 @@ impl WhiteboardView {
             "home" => self.move_caret(line_start(&content, self.caret), shift, cx),
             "end" => self.move_caret(line_end(&content, self.caret), shift, cx),
             "backspace" => {
-                let (s, e) = self.sel_range();
-                if s < e {
-                    self.replace_range(id, s, e, "", cx);
-                } else if self.caret > 0 {
-                    self.replace_range(id, caret_left(&content, self.caret), self.caret, "", cx);
+                if let Some((start, end)) =
+                    backward_delete_range(&content, self.caret, self.sel_anchor)
+                {
+                    self.replace_range(id, start, end, "", cx);
                 }
             }
             "delete" => {
@@ -5551,6 +5564,23 @@ fn caret_right(content: &str, at: usize) -> usize {
         .chars()
         .next()
         .map_or(content.len(), |c| at + c.len_utf8())
+}
+
+/// The byte range removed by Backspace for the current caret and selection.
+fn backward_delete_range(
+    content: &str,
+    caret: usize,
+    selection_anchor: usize,
+) -> Option<(usize, usize)> {
+    let start = caret.min(selection_anchor);
+    let end = caret.max(selection_anchor);
+    if start < end {
+        Some((start, end))
+    } else if caret > 0 {
+        Some((caret_left(content, caret), caret))
+    } else {
+        None
+    }
 }
 
 /// Start of the line holding `at` (just past the previous '\n', else 0).
@@ -8386,6 +8416,14 @@ mod tests {
         // floor_boundary never splits a char.
         assert_eq!(floor_boundary(s, 2), 1); // mid-'é' → its start
         assert_eq!(floor_boundary(s, 99), s.len());
+    }
+
+    #[test]
+    fn backward_delete_prefers_selection_and_respects_utf8_boundaries() {
+        let text = "aébc";
+        assert_eq!(backward_delete_range(text, 3, 3), Some((1, 3)));
+        assert_eq!(backward_delete_range(text, 4, 1), Some((1, 4)));
+        assert_eq!(backward_delete_range(text, 0, 0), None);
     }
 
     #[test]
