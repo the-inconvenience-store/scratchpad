@@ -1,13 +1,14 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use directories::ProjectDirs;
-use gpui_whiteboard::Scene;
+use gpui_whiteboard::{Camera, Element, Scene};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use thiserror::Error;
 
@@ -39,6 +40,31 @@ pub enum StoreError {
 #[derive(Clone, Debug)]
 pub struct Store {
     path: PathBuf,
+    whiteboard_elements: Arc<Mutex<WhiteboardElementCache>>,
+}
+
+#[derive(Debug, Default)]
+struct WhiteboardElementCache {
+    document_id: Option<i64>,
+    blocks: WhiteboardBlockCache,
+}
+
+type WhiteboardBlockCache = HashMap<i64, Vec<Arc<Element>>>;
+type PendingWhiteboardElementCache = HashMap<i64, Option<Vec<Arc<Element>>>>;
+
+#[derive(serde::Serialize)]
+struct PersistedSceneRef<'a> {
+    camera: &'a Camera,
+    elements: Vec<&'a Element>,
+}
+
+impl WhiteboardElementCache {
+    fn select_document(&mut self, document_id: i64) {
+        if self.document_id != Some(document_id) {
+            self.blocks.clear();
+            self.document_id = Some(document_id);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,7 +84,10 @@ impl Store {
     }
 
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
-        let store = Self { path: path.into() };
+        let store = Self {
+            path: path.into(),
+            whiteboard_elements: Arc::new(Mutex::new(WhiteboardElementCache::default())),
+        };
         let connection = store.connect()?;
         migrate_legacy_block_table(&connection)?;
         connection.execute_batch(
@@ -178,6 +207,11 @@ impl Store {
     }
 
     pub fn load_document(&self, document_id: i64) -> Result<Vec<Block>, StoreError> {
+        let mut whiteboard_elements = self
+            .whiteboard_elements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        whiteboard_elements.select_document(document_id);
         let connection = self.connect()?;
         let mut statement = connection.prepare(
             "SELECT id, kind, body, syntax, syntax_manually_selected
@@ -200,7 +234,14 @@ impl Store {
                 let Some(block_id) = block.id else {
                     continue;
                 };
-                block.body = load_whiteboard_scene(&connection, block_id, &block.body)?;
+                let (body, elements) = load_whiteboard_scene(
+                    &connection,
+                    block_id,
+                    &block.body,
+                    whiteboard_elements.blocks.get(&block_id).map(Vec::as_slice),
+                )?;
+                block.body = body;
+                whiteboard_elements.blocks.insert(block_id, elements);
             }
         }
 
@@ -230,6 +271,15 @@ impl Store {
         mut blocks: Vec<Block>,
         changed_block_count: usize,
     ) -> Result<Vec<Block>, StoreError> {
+        // SQLite serializes writers already. Keeping this cache guard for the
+        // transaction makes cloned Store handles observe the same exact scene
+        // snapshot and avoids both SQLITE_BUSY races and stale cache commits.
+        let mut whiteboard_elements = self
+            .whiteboard_elements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        whiteboard_elements.select_document(document_id);
+        let mut pending_whiteboard_elements = PendingWhiteboardElementCache::new();
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
         let mut existing_positions = {
@@ -250,7 +300,14 @@ impl Store {
         let has_unpersisted_blocks = blocks.iter().any(|block| block.id.is_none());
 
         if should_bulk_save(&blocks, changed_block_count, positions_changed) {
-            replace_blocks(&transaction, document_id, &mut blocks, &existing_positions)?;
+            replace_blocks(
+                &transaction,
+                document_id,
+                &mut blocks,
+                &existing_positions,
+                &whiteboard_elements.blocks,
+                &mut pending_whiteboard_elements,
+            )?;
         } else {
             // A canceled autosave can commit its transaction without returning the
             // assigned row ids to the UI. Stage existing positions whenever an
@@ -268,10 +325,24 @@ impl Store {
                     .id
                     .is_some_and(|id| existing_positions.remove(&id).is_some())
                 {
-                    update_block(&transaction, document_id, position, block)?;
+                    update_block(
+                        &transaction,
+                        document_id,
+                        position,
+                        block,
+                        &whiteboard_elements.blocks,
+                        &mut pending_whiteboard_elements,
+                    )?;
                 } else {
                     block.id = None;
-                    block.id = Some(insert_block(&transaction, document_id, position, block)?);
+                    block.id = Some(insert_block(
+                        &transaction,
+                        document_id,
+                        position,
+                        block,
+                        &whiteboard_elements.blocks,
+                        &mut pending_whiteboard_elements,
+                    )?);
                 }
             }
 
@@ -280,6 +351,7 @@ impl Store {
                     "DELETE FROM blocks WHERE id = ?1 AND document_id = ?2",
                     params![block_id, document_id],
                 )?;
+                pending_whiteboard_elements.insert(*block_id, None);
             }
         }
         transaction.execute(
@@ -288,6 +360,13 @@ impl Store {
         )?;
 
         transaction.commit()?;
+        for (block_id, elements) in pending_whiteboard_elements {
+            if let Some(elements) = elements {
+                whiteboard_elements.blocks.insert(block_id, elements);
+            } else {
+                whiteboard_elements.blocks.remove(&block_id);
+            }
+        }
         Ok(blocks)
     }
 
@@ -582,16 +661,28 @@ fn sync_whiteboard_elements(
     transaction: &Transaction<'_>,
     block_id: i64,
     scene: Option<&Scene>,
-) -> Result<(), StoreError> {
+    cached_elements: Option<&[Arc<Element>]>,
+) -> Result<Option<Vec<Arc<Element>>>, StoreError> {
     let Some(scene) = scene else {
         transaction.execute(
             "DELETE FROM whiteboard_elements WHERE block_id = ?1",
             [block_id],
         )?;
-        return Ok(());
+        return Ok(None);
     };
 
-    let mut existing_elements = {
+    let mut existing_elements = if let Some(cached_elements) = cached_elements {
+        cached_elements
+            .iter()
+            .enumerate()
+            .map(|(position, element)| {
+                (
+                    element.id.to_string(),
+                    (position as i64, None, Some(element.clone())),
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    } else {
         let mut statement = transaction.prepare(
             "SELECT element_id, position, element_json
                  FROM whiteboard_elements
@@ -601,20 +692,29 @@ fn sync_whiteboard_elements(
             .query_map([block_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    (row.get::<_, i64>(1)?, row.get::<_, String>(2)?),
+                    (row.get::<_, i64>(1)?, Some(row.get::<_, String>(2)?), None),
                 ))
             })?
-            .collect::<Result<BTreeMap<_, _>, _>>()?
+            .collect::<Result<HashMap<_, _>, _>>()?
     };
+    let mut next_elements = Vec::with_capacity(scene.elements.len());
     for (position, element) in scene.elements.iter().enumerate() {
         let element_id = element.id.to_string();
-        let element_json = serde_json::to_string(element)?;
         let position = position as i64;
-        if matches!(
-            existing_elements.remove(&element_id),
-            Some((existing_position, existing_json))
-                if existing_position == position && existing_json == element_json
-        ) {
+        let existing = existing_elements.remove(&element_id);
+        if let Some((existing_position, _, Some(existing_element))) = existing.as_ref()
+            && *existing_position == position
+            && existing_element.as_ref() == element
+        {
+            next_elements.push(existing_element.clone());
+            continue;
+        }
+        let element_json = serde_json::to_string(element)?;
+        if let Some((existing_position, Some(existing_json), _)) = existing.as_ref()
+            && *existing_position == position
+            && existing_json == &element_json
+        {
+            next_elements.push(Arc::new(element.clone()));
             continue;
         }
         transaction.execute(
@@ -629,6 +729,7 @@ fn sync_whiteboard_elements(
                 OR whiteboard_elements.element_json != excluded.element_json",
             params![block_id, element_id, position, element_json],
         )?;
+        next_elements.push(Arc::new(element.clone()));
     }
     for element_id in existing_elements.into_keys() {
         transaction.execute(
@@ -637,15 +738,24 @@ fn sync_whiteboard_elements(
             params![block_id, element_id],
         )?;
     }
-    Ok(())
+    Ok(Some(next_elements))
 }
 
 fn load_whiteboard_scene(
     connection: &Connection,
     block_id: i64,
     metadata: &str,
-) -> Result<String, StoreError> {
-    let element_json = {
+    cached_elements: Option<&[Arc<Element>]>,
+) -> Result<(String, Vec<Arc<Element>>), StoreError> {
+    let scene: Scene = serde_json::from_str(metadata)?;
+    if let Some(cached_elements) = cached_elements {
+        return Ok((
+            serialize_scene_with_elements(&scene.camera, cached_elements)?,
+            cached_elements.to_vec(),
+        ));
+    }
+
+    let elements = {
         let mut statement = connection.prepare(
             "SELECT element_json
              FROM whiteboard_elements
@@ -654,18 +764,31 @@ fn load_whiteboard_scene(
         )?;
         statement
             .query_map([block_id], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
+            .map(|element_json| {
+                element_json
+                    .map_err(StoreError::from)
+                    .and_then(|element_json| Ok(Arc::new(serde_json::from_str(&element_json)?)))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?
     };
-    if element_json.is_empty() {
-        return Ok(metadata.to_owned());
+    if elements.is_empty() {
+        return Ok((metadata.to_owned(), elements));
     }
 
-    let mut scene: Scene = serde_json::from_str(metadata)?;
-    scene.elements = element_json
-        .iter()
-        .map(|element| serde_json::from_str(element))
-        .collect::<Result<_, _>>()?;
-    Ok(serde_json::to_string(&scene)?)
+    Ok((
+        serialize_scene_with_elements(&scene.camera, &elements)?,
+        elements,
+    ))
+}
+
+fn serialize_scene_with_elements(
+    camera: &Camera,
+    elements: &[Arc<Element>],
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&PersistedSceneRef {
+        camera,
+        elements: elements.iter().map(Arc::as_ref).collect(),
+    })
 }
 
 fn insert_block(
@@ -673,6 +796,8 @@ fn insert_block(
     document_id: i64,
     position: usize,
     block: &Block,
+    whiteboard_elements: &WhiteboardBlockCache,
+    pending_whiteboard_elements: &mut PendingWhiteboardElementCache,
 ) -> Result<i64, StoreError> {
     let (body, whiteboard_scene) = persisted_block_body(block)?;
     transaction.execute(
@@ -691,7 +816,13 @@ fn insert_block(
     )?;
 
     let block_id = block.id.unwrap_or_else(|| transaction.last_insert_rowid());
-    sync_whiteboard_elements(transaction, block_id, whiteboard_scene.as_ref())?;
+    let elements = sync_whiteboard_elements(
+        transaction,
+        block_id,
+        whiteboard_scene.as_ref(),
+        whiteboard_elements.get(&block_id).map(Vec::as_slice),
+    )?;
+    pending_whiteboard_elements.insert(block_id, elements);
     Ok(block_id)
 }
 
@@ -700,6 +831,8 @@ fn replace_blocks(
     document_id: i64,
     blocks: &mut [Block],
     existing_positions: &BTreeMap<i64, i64>,
+    whiteboard_elements: &WhiteboardBlockCache,
+    pending_whiteboard_elements: &mut PendingWhiteboardElementCache,
 ) -> Result<(), StoreError> {
     let mut retained_ids = BTreeSet::new();
     for block in blocks.iter_mut() {
@@ -712,8 +845,18 @@ fn replace_blocks(
     }
 
     transaction.execute("DELETE FROM blocks WHERE document_id = ?1", [document_id])?;
+    for block_id in existing_positions.keys() {
+        pending_whiteboard_elements.insert(*block_id, None);
+    }
     for (position, block) in blocks.iter_mut().enumerate() {
-        block.id = Some(insert_block(transaction, document_id, position, block)?);
+        block.id = Some(insert_block(
+            transaction,
+            document_id,
+            position,
+            block,
+            whiteboard_elements,
+            pending_whiteboard_elements,
+        )?);
     }
     Ok(())
 }
@@ -749,6 +892,8 @@ fn update_block(
     document_id: i64,
     position: usize,
     block: &Block,
+    whiteboard_elements: &WhiteboardBlockCache,
+    pending_whiteboard_elements: &mut PendingWhiteboardElementCache,
 ) -> Result<(), StoreError> {
     let (body, whiteboard_scene) = persisted_block_body(block)?;
     transaction.execute(
@@ -781,7 +926,13 @@ fn update_block(
     let Some(block_id) = block.id else {
         return Ok(());
     };
-    sync_whiteboard_elements(transaction, block_id, whiteboard_scene.as_ref())?;
+    let elements = sync_whiteboard_elements(
+        transaction,
+        block_id,
+        whiteboard_scene.as_ref(),
+        whiteboard_elements.get(&block_id).map(Vec::as_slice),
+    )?;
+    pending_whiteboard_elements.insert(block_id, elements);
     Ok(())
 }
 

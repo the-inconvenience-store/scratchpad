@@ -49,7 +49,7 @@ impl Scene {
 }
 
 /// One board element: a stable id plus its geometry/kind.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Element {
     pub id: u64,
     pub kind: ElementKind,
@@ -183,7 +183,7 @@ impl Format {
 
 /// A [`RunStyle`] over the byte range `[start, end)` of an element's text. Runs
 /// are kept sorted, non-overlapping, and non-plain. See [`Element::styles`].
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StyleSpan {
     pub start: usize,
     pub end: usize,
