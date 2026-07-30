@@ -4450,6 +4450,12 @@ impl WhiteboardView {
             let dx = f32::from(ev.position.x - self.last.x);
             let dy = f32::from(ev.position.y - self.last.y);
             self.last = ev.position;
+            // GPUI emits a synthetic drag event every 16 ms on macOS while a
+            // button remains pressed, even when the pointer has not moved.
+            // Avoid rebuilding and submitting an identical board frame for it.
+            if dx == 0.0 && dy == 0.0 {
+                return;
+            }
             self.pan_by(dx, dy, cx);
             return;
         }

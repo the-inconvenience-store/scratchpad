@@ -40,10 +40,11 @@ native-menu-icons = { path = "crates/native-menu-icons" }
 debug = "limited"
 split-debuginfo = "unpacked"
 
-[profile.dev.package]
-gpui.opt-level = 3
-gpui_platform.opt-level = 3
-gpui-component.opt-level = 3
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.gpui-whiteboard]
+opt-level = 3
 
 [package.metadata.packager]
 product-name = "Scratchpad"
