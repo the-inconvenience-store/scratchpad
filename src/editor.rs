@@ -210,6 +210,14 @@ impl Scratchpad {
         let insertion_index = block_insertion_index(insertion, active, self.blocks.len());
         let inserted = insert_block_at(&mut self.blocks, insertion_index);
         self.syntax_styles.insert(inserted, Vec::new());
+        if !insert_block_indexed_whiteboard_slots(
+            self.blocks.len(),
+            inserted,
+            &mut self.whiteboards,
+            &mut self.whiteboard_thumbnails,
+        ) {
+            self.rebuild_whiteboards(cx);
+        }
         self.apply_block_structure_change(inserted, 0, window, cx);
     }
 
@@ -239,6 +247,14 @@ impl Scratchpad {
             inserted,
             Self::build_block_syntax_styles(&self.blocks[inserted], cx),
         );
+        if !insert_block_indexed_whiteboard_slots(
+            self.blocks.len(),
+            inserted,
+            &mut self.whiteboards,
+            &mut self.whiteboard_thumbnails,
+        ) {
+            self.rebuild_whiteboards(cx);
+        }
         self.apply_block_structure_change(inserted, 0, window, cx);
     }
 
@@ -717,6 +733,25 @@ fn block_insertion_index(
     }
 }
 
+fn insert_block_indexed_whiteboard_slots<T, U>(
+    block_count: usize,
+    inserted: usize,
+    whiteboards: &mut Vec<Option<T>>,
+    thumbnails: &mut Vec<Option<U>>,
+) -> bool {
+    let previous_block_count = block_count.saturating_sub(1);
+    if inserted > previous_block_count
+        || whiteboards.len() != previous_block_count
+        || thumbnails.len() != previous_block_count
+    {
+        return false;
+    }
+
+    whiteboards.insert(inserted, None);
+    thumbnails.insert(inserted, None);
+    true
+}
+
 fn block_boundary_destination(
     cursor: usize,
     layouts: &[BlockLayout],
@@ -886,6 +921,24 @@ mod tests {
                 block_insertion_index(BlockInsertion::End, 2, 5),
             ],
             [2, 3, 0, 5]
+        );
+    }
+
+    #[test]
+    fn text_block_insertion_should_shift_whiteboard_views_to_their_new_block_index() {
+        let mut whiteboards = vec![None, Some("whiteboard")];
+        let mut thumbnails = vec![None, Some("thumbnail")];
+
+        let inserted =
+            insert_block_indexed_whiteboard_slots(3, 1, &mut whiteboards, &mut thumbnails);
+
+        assert_eq!(
+            (inserted, whiteboards, thumbnails),
+            (
+                true,
+                vec![None, None, Some("whiteboard")],
+                vec![None, None, Some("thumbnail")],
+            )
         );
     }
 
