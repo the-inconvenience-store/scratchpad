@@ -77,6 +77,11 @@ impl Scratchpad {
             self.adjust_calculation_ranges_after_edit(&previous_document, &value);
         }
 
+        let previous_structure = self
+            .blocks
+            .iter()
+            .map(|block| (block.id, block.kind))
+            .collect::<Vec<_>>();
         let synced = sync_blocks(&value, std::mem::take(&mut self.blocks));
         let mut blocks = synced.blocks;
         for (block, changed) in blocks.iter_mut().zip(&synced.changed) {
@@ -90,15 +95,30 @@ impl Scratchpad {
                 .zip(&synced.changed)
                 .filter_map(|(block, changed)| changed.then_some(block.id).flatten()),
         );
+        let structure_changed = previous_structure.len() != blocks.len()
+            || previous_structure
+                .iter()
+                .zip(&blocks)
+                .any(|(&(id, kind), block)| id != block.id || kind != block.kind);
         self.blocks = blocks;
         self.editor_document = value.clone();
         self.block_layouts = synced.layouts;
-        self.syntax_styles.resize_with(self.blocks.len(), Vec::new);
-        self.syntax_styles.truncate(self.blocks.len());
-        for (index, changed) in synced.changed.into_iter().enumerate() {
-            if changed {
-                self.syntax_styles[index] =
-                    Self::build_block_syntax_styles(&self.blocks[index], cx);
+        if structure_changed {
+            self.syntax_styles = self
+                .blocks
+                .iter()
+                .map(|block| Self::build_block_syntax_styles(block, cx))
+                .collect();
+            self.editing_whiteboard = None;
+            self.rebuild_whiteboards(cx);
+        } else {
+            self.syntax_styles.resize_with(self.blocks.len(), Vec::new);
+            self.syntax_styles.truncate(self.blocks.len());
+            for (index, changed) in synced.changed.into_iter().enumerate() {
+                if changed {
+                    self.syntax_styles[index] =
+                        Self::build_block_syntax_styles(&self.blocks[index], cx);
+                }
             }
         }
         self.refresh_syntax_decorations(cx);

@@ -96,14 +96,18 @@ pub fn decode(value: &str, previous: &[Block]) -> Vec<Block> {
 
 pub fn sync_blocks(value: &str, previous: Vec<Block>) -> SyncedBlocks {
     let ranges = block_ranges(value);
+    let bodies = ranges
+        .iter()
+        .map(|range| &value[range.clone()])
+        .collect::<Vec<_>>();
+    let alignment = align_blocks(&previous, &bodies);
     let mut blocks = Vec::with_capacity(ranges.len());
     let mut layouts = Vec::with_capacity(ranges.len());
     let mut changed = Vec::with_capacity(ranges.len());
-    let mut previous = previous.into_iter();
+    let mut previous = previous.into_iter().map(Some).collect::<Vec<_>>();
     let mut start_row = 0;
 
-    for range in ranges {
-        let body = &value[range.clone()];
+    for ((range, body), previous_index) in ranges.into_iter().zip(bodies).zip(alignment) {
         let row_count = body.bytes().filter(|byte| *byte == b'\n').count() + 1;
         layouts.push(BlockLayout {
             range: range.clone(),
@@ -113,7 +117,7 @@ pub fn sync_blocks(value: &str, previous: Vec<Block>) -> SyncedBlocks {
         start_row += row_count.saturating_sub(1)
             + usize::from(value.as_bytes().get(range.end) == Some(&b'\n'));
 
-        if let Some(mut block) = previous.next() {
+        if let Some(mut block) = previous_index.and_then(|index| previous[index].take()) {
             let body_changed = block.kind == BlockKind::Text && block.body != body;
             if body_changed {
                 block.body.clear();
@@ -137,6 +141,67 @@ pub fn sync_blocks(value: &str, previous: Vec<Block>) -> SyncedBlocks {
         blocks,
         layouts,
         changed,
+    }
+}
+
+const ALIGNMENT_GAP_COST: usize = 2;
+const ALIGNMENT_UNAVAILABLE: usize = usize::MAX / 4;
+
+fn align_blocks(previous: &[Block], bodies: &[&str]) -> Vec<Option<usize>> {
+    let rows = previous.len() + 1;
+    let columns = bodies.len() + 1;
+    let mut costs = vec![vec![0; columns]; rows];
+    for (index, row) in costs.iter_mut().enumerate().skip(1) {
+        row[0] = index * ALIGNMENT_GAP_COST;
+    }
+    for (index, cost) in costs[0].iter_mut().enumerate().skip(1) {
+        *cost = index * ALIGNMENT_GAP_COST;
+    }
+
+    for previous_count in 1..rows {
+        for body_count in 1..columns {
+            let deletion = costs[previous_count - 1][body_count] + ALIGNMENT_GAP_COST;
+            let insertion = costs[previous_count][body_count - 1] + ALIGNMENT_GAP_COST;
+            let substitution =
+                block_match_cost(&previous[previous_count - 1], bodies[body_count - 1])
+                    .map_or(ALIGNMENT_UNAVAILABLE, |cost| {
+                        costs[previous_count - 1][body_count - 1] + cost
+                    });
+            costs[previous_count][body_count] = deletion.min(insertion).min(substitution);
+        }
+    }
+
+    let mut alignment = vec![None; bodies.len()];
+    let (mut previous_count, mut body_count) = (previous.len(), bodies.len());
+    while previous_count > 0 || body_count > 0 {
+        if previous_count > 0
+            && body_count > 0
+            && block_match_cost(&previous[previous_count - 1], bodies[body_count - 1]).is_some_and(
+                |cost| {
+                    costs[previous_count][body_count]
+                        == costs[previous_count - 1][body_count - 1] + cost
+                },
+            )
+        {
+            alignment[body_count - 1] = Some(previous_count - 1);
+            previous_count -= 1;
+            body_count -= 1;
+        } else if previous_count > 0
+            && costs[previous_count][body_count]
+                == costs[previous_count - 1][body_count] + ALIGNMENT_GAP_COST
+        {
+            previous_count -= 1;
+        } else {
+            body_count -= 1;
+        }
+    }
+    alignment
+}
+
+fn block_match_cost(block: &Block, body: &str) -> Option<usize> {
+    match block.kind {
+        BlockKind::Text => Some(usize::from(block.body != body)),
+        BlockKind::Whiteboard => body.bytes().all(|byte| byte == b'\n').then_some(0),
     }
 }
 
@@ -245,6 +310,23 @@ mod tests {
             id: None,
             kind: BlockKind::Text,
             body: body.to_owned(),
+            syntax: "text".to_owned(),
+            syntax_manually_selected: false,
+        }
+    }
+
+    fn persisted_block(id: i64, body: &str) -> Block {
+        Block {
+            id: Some(id),
+            ..block(body)
+        }
+    }
+
+    fn persisted_whiteboard(id: i64) -> Block {
+        Block {
+            id: Some(id),
+            kind: BlockKind::Whiteboard,
+            body: format!(r#"{{"id":{id}}}"#),
             syntax: "text".to_owned(),
             syntax_manually_selected: false,
         }
@@ -458,6 +540,47 @@ mod tests {
 
         assert_eq!(synced.blocks[1], whiteboard);
         assert!(!synced.changed[1]);
+    }
+
+    #[test]
+    fn sync_blocks_should_preserve_whiteboard_when_preceding_block_is_deleted() {
+        let whiteboard = persisted_whiteboard(2);
+        let after = persisted_block(3, "after");
+        let previous = vec![
+            persisted_block(1, "before"),
+            whiteboard.clone(),
+            after.clone(),
+        ];
+        let value = encode_for_editor(&[whiteboard.clone(), after.clone()], 72);
+
+        let synced = sync_blocks(&value, previous);
+
+        assert_eq!(synced.blocks, vec![whiteboard, after]);
+    }
+
+    #[test]
+    fn sync_blocks_should_preserve_following_text_when_whiteboard_is_deleted() {
+        let before = persisted_block(1, "before");
+        let after = persisted_block(3, "after");
+        let previous = vec![before.clone(), persisted_whiteboard(2), after.clone()];
+        let value = encode(&[before.clone(), after.clone()]);
+
+        let synced = sync_blocks(&value, previous);
+
+        assert_eq!(synced.blocks, vec![before, after]);
+    }
+
+    #[test]
+    fn sync_blocks_should_preserve_whiteboard_when_block_is_inserted_before_it() {
+        let before = persisted_block(1, "before");
+        let inserted = block("inserted");
+        let whiteboard = persisted_whiteboard(2);
+        let previous = vec![before.clone(), whiteboard.clone()];
+        let value = encode_for_editor(&[before.clone(), inserted.clone(), whiteboard.clone()], 72);
+
+        let synced = sync_blocks(&value, previous);
+
+        assert_eq!(synced.blocks, vec![before, inserted, whiteboard],);
     }
 
     #[test]
