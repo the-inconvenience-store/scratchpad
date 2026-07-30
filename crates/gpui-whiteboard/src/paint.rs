@@ -484,6 +484,34 @@ mod prepared_paint_tests {
         assert!(should_paint_text_detail(18.0, 0.1, true));
         assert!(should_paint_text_detail(18.0, 1.0, false));
     }
+
+    #[test]
+    fn cached_path_translation_should_move_bounds_and_vertices() {
+        let mut builder = PathBuilder::fill();
+        builder.move_to(point(px(2.0), px(3.0)));
+        builder.line_to(point(px(7.0), px(3.0)));
+        builder.line_to(point(px(2.0), px(9.0)));
+        builder.close();
+        let mut path = builder
+            .build()
+            .unwrap_or_else(|error| panic!("test path should build: {error}"));
+        let before = path.vertices.clone();
+
+        translate_path(&mut path, point(px(11.0), px(-4.0)));
+
+        assert!(
+            path.vertices
+                .iter()
+                .zip(before)
+                .all(|(translated, before)| {
+                    translated.xy_position
+                        == point(
+                            before.xy_position.x + px(11.0),
+                            before.xy_position.y - px(4.0),
+                        )
+                })
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -835,9 +863,42 @@ pub(crate) struct TextOutline {
 #[derive(Clone)]
 pub(crate) struct CachedScreenTextPaths {
     signature: u64,
+    camera: Camera,
+    origin: Point<Pixels>,
     fill: Option<Path<Pixels>>,
     colored: Vec<Option<Path<Pixels>>>,
     bold: Option<Path<Pixels>>,
+}
+
+impl CachedScreenTextPaths {
+    fn translated(mut self, camera: Camera, origin: Point<Pixels>) -> Self {
+        let zoom = camera.zoom.max(MIN_ZOOM);
+        let delta = point(
+            origin.x - self.origin.x + px((self.camera.x - camera.x) * zoom),
+            origin.y - self.origin.y + px((self.camera.y - camera.y) * zoom),
+        );
+        if delta.x != px(0.0) || delta.y != px(0.0) {
+            if let Some(path) = &mut self.fill {
+                translate_path(path, delta);
+            }
+            for path in self.colored.iter_mut().flatten() {
+                translate_path(path, delta);
+            }
+            if let Some(path) = &mut self.bold {
+                translate_path(path, delta);
+            }
+        }
+        self
+    }
+}
+
+fn translate_path(path: &mut Path<Pixels>, delta: Point<Pixels>) {
+    path.bounds.origin.x += delta.x;
+    path.bounds.origin.y += delta.y;
+    for vertex in &mut path.vertices {
+        vertex.xy_position.x += delta.x;
+        vertex.xy_position.y += delta.y;
+    }
 }
 
 /// Paint a text element's vector outlines (and, when editing, its caret). Local
@@ -941,14 +1002,16 @@ pub(crate) fn paint_text(t: &TextOutline, cam: Camera, origin: Point<Pixels>, wi
             path.build().ok()
         };
         CachedScreenTextPaths {
-            signature: screen_text_path_signature(t, cam, origin),
+            signature: screen_text_path_signature(t, cam),
+            camera: cam,
+            origin,
             fill,
             colored,
             bold,
         }
     };
     let paths = if let Some(cache) = &t.path_cache {
-        let signature = screen_text_path_signature(t, cam, origin);
+        let signature = screen_text_path_signature(t, cam);
         let mut cache = cache.borrow_mut();
         if cache
             .get(&t.element_id)
@@ -956,7 +1019,10 @@ pub(crate) fn paint_text(t: &TextOutline, cam: Camera, origin: Point<Pixels>, wi
         {
             cache.insert(t.element_id, build_glyph_paths());
         }
-        cache.get(&t.element_id).cloned()
+        cache
+            .get(&t.element_id)
+            .cloned()
+            .map(|paths| paths.translated(cam, origin))
     } else {
         Some(build_glyph_paths())
     };
@@ -995,7 +1061,7 @@ fn should_paint_text_detail(font_size: f32, zoom: f32, editing: bool) -> bool {
     editing || font_size * zoom.max(MIN_ZOOM) >= MIN_TEXT_DETAIL_PX
 }
 
-fn screen_text_path_signature(t: &TextOutline, cam: Camera, origin: Point<Pixels>) -> u64 {
+fn screen_text_path_signature(t: &TextOutline, cam: Camera) -> u64 {
     let mut hasher = DefaultHasher::new();
     t.layout_signature.hash(&mut hasher);
     for value in [
@@ -1004,11 +1070,7 @@ fn screen_text_path_signature(t: &TextOutline, cam: Camera, origin: Point<Pixels
         t.rotation,
         t.pivot[0],
         t.pivot[1],
-        cam.x,
-        cam.y,
-        cam.zoom,
-        f32::from(origin.x),
-        f32::from(origin.y),
+        cam.zoom.max(MIN_ZOOM),
     ] {
         value.to_bits().hash(&mut hasher);
     }

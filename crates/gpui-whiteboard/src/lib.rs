@@ -754,6 +754,7 @@ pub struct WhiteboardView {
     on_copy: Option<CopyFn>,
     on_paste: Option<PasteFn>,
     on_text_features: Option<TextFeaturesFn>,
+    text_features_dirty: bool,
     on_inline_text_completion: Option<InlineTextCompletionFn>,
     on_save_colors: Option<SavedColorsFn>,
     on_pick_font: Option<PickFontFn>,
@@ -947,6 +948,7 @@ impl WhiteboardView {
             on_copy: None,
             on_paste: None,
             on_text_features: None,
+            text_features_dirty: true,
             on_inline_text_completion: None,
             on_save_colors: None,
             on_pick_font: None,
@@ -1085,6 +1087,15 @@ impl WhiteboardView {
     /// Install transient syntax, spellcheck, and calculation styling.
     pub fn set_on_text_features(&mut self, f: TextFeaturesFn) {
         self.on_text_features = Some(f);
+        self.text_features_dirty = true;
+    }
+
+    /// Recompute host-provided syntax, spellcheck, and calculation styling on
+    /// the next render. Hosts should call this when theme or feature settings
+    /// change; camera-only updates reuse the current styling.
+    pub fn invalidate_text_features(&mut self, cx: &mut Context<Self>) {
+        self.text_features_dirty = true;
+        cx.notify();
     }
 
     /// Install a Tab-accepted inline completion provider for text elements.
@@ -1093,6 +1104,10 @@ impl WhiteboardView {
     }
 
     fn refresh_text_features(&mut self, cx: &mut App) {
+        if !self.text_features_dirty {
+            return;
+        }
+        self.text_features_dirty = false;
         self.scene.transient_text_styles.clear();
         let Some(provider) = self.on_text_features.clone() else {
             return;
@@ -2659,6 +2674,7 @@ impl WhiteboardView {
 
     fn geometry_changed(&mut self) {
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        self.text_features_dirty = true;
     }
 
     fn visible_element_indices(&mut self, viewport: Option<WorldViewport>) -> Vec<usize> {
@@ -4428,6 +4444,15 @@ impl WhiteboardView {
             self.drag_toolbar(ev.position, cx);
             return;
         }
+        // Camera translation is the hottest pointer path. Handle it before the
+        // element-drag and hover dispatcher so a pan move does only camera math.
+        if self.panning {
+            let dx = f32::from(ev.position.x - self.last.x);
+            let dy = f32::from(ev.position.y - self.last.y);
+            self.last = ev.position;
+            self.pan_by(dx, dy, cx);
+            return;
+        }
         // Extending a text selection by dragging — the caret tracks the cursor
         // while the anchor stays put.
         if self.text_selecting
@@ -4802,15 +4827,6 @@ impl WhiteboardView {
             return;
         }
         self.update_hover_connector(ev.position, cx);
-        // Panning.
-        if self.panning {
-            let dx = f32::from(ev.position.x - self.last.x);
-            let dy = f32::from(ev.position.y - self.last.y);
-            self.last = ev.position;
-            self.scene.camera.pan_by(dx, dy);
-            self.dirty = true;
-            cx.notify();
-        }
     }
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -4823,7 +4839,8 @@ impl WhiteboardView {
             let factor = (1.0 + dy * 0.0025).clamp(0.5, 2.0);
             self.scene.camera.zoom_about(rx, ry, factor);
         } else {
-            self.scene.camera.pan_by(dx, dy);
+            self.pan_by(dx, dy, cx);
+            return;
         }
         self.dirty = true;
         cx.notify();

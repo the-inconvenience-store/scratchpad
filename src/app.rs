@@ -185,10 +185,12 @@ impl Scratchpad {
             }),
             cx.observe_global::<SpellcheckPreference>(|this, cx| {
                 this.spellcheck_enabled = cx.global::<SpellcheckPreference>().enabled;
+                this.invalidate_whiteboard_text_features(cx);
                 this.schedule_spellcheck(cx);
             }),
             cx.observe_global_in::<CalculationState>(window, |this, window, cx| {
                 this.calculations_enabled = calculation_snapshot(cx).0;
+                this.invalidate_whiteboard_text_features(cx);
                 this.sync_calculation_completion_provider(cx);
                 if this.calculations_enabled {
                     this.schedule_calculations(window, cx);
@@ -198,6 +200,7 @@ impl Scratchpad {
             }),
             cx.observe_global::<Theme>(move |this, cx| {
                 *whiteboard_style_for_theme.borrow_mut() = style_from_theme(cx.theme());
+                this.invalidate_whiteboard_text_features(cx);
                 this.refresh_whiteboard_thumbnails(cx);
                 this.syntax_styles = this
                     .blocks

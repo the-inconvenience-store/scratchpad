@@ -653,6 +653,12 @@ impl Scratchpad {
         }
     }
 
+    pub(crate) fn invalidate_whiteboard_text_features(&self, cx: &mut Context<Self>) {
+        for board in self.whiteboards.iter().flatten() {
+            board.update(cx, |board, cx| board.invalidate_text_features(cx));
+        }
+    }
+
     fn whiteboard_changed(&mut self, board_id: EntityId, cx: &mut Context<Self>) {
         let Some(index) = self.whiteboards.iter().position(|candidate| {
             candidate
