@@ -513,12 +513,12 @@ pub type TextFeaturesFn = Rc<dyn Fn(&str, &mut App) -> Vec<StyleSpan>>;
 pub type InlineTextCompletionFn = Rc<dyn Fn(&str, usize, &mut App) -> Option<String>>;
 
 /// Which face the Font flyout offers — upload one from disk or revert to the
-/// bundled default.
+/// system default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FontPick {
     /// Pick a `.ttf`/`.otf` from disk (the host shows the file dialog).
     Upload,
-    /// Revert to the bundled default face.
+    /// Revert to the system default face.
     Default,
 }
 
@@ -759,8 +759,8 @@ pub struct WhiteboardView {
     ctx_text_sub: bool,
     /// Whether the toolbar's text-formatting fly-out is open.
     format_flyout: bool,
-    /// The face used to render text as vector outlines. Defaults to the bundled
-    /// JetBrains Mono; the host can swap in a custom/user-uploaded font.
+    /// The face used to render text as vector outlines. Defaults to the system
+    /// UI font; the host can swap in a custom/user-uploaded font.
     font: Font,
     /// Camera-independent glyph outlines keyed by element id and text/style
     /// signature. Panning and zooming can reuse these directly.
@@ -7064,7 +7064,7 @@ impl Render for WhiteboardView {
             popover_anchor().child(panel)
         });
 
-        // Font flyout: upload a `.ttf`/`.otf`, or revert to the bundled default.
+        // Font flyout: upload a `.ttf`/`.otf`, or revert to the system default.
         // Occluded (a press outside dismisses it via `on_left_down`); each row fires
         // the host hook, which loads the face and calls `set_font` for this board.
         let font_flyout = (self.font_open && self.on_pick_font.is_some()).then(|| {

@@ -20,6 +20,6 @@ log = "0.4"
 # Glyph outlines for on-canvas text: text is rendered as vector paths (not gpui
 # overlay glyphs) so it rotates + scales with the camera and shapes, and so the
 # host can supply a custom/user-uploaded face. Pinned to gpui's version so the
-# lockfile unifies to a single copy. The default face (JetBrains Mono, OFL) is
-# bundled under `assets/`.
+# lockfile unifies to a single copy. The default face is loaded from the
+# operating system at runtime.
 ttf-parser = "0.25"

@@ -6,13 +6,37 @@
 //! contours, which we lay out into board-local space and (in `lib.rs`) feed to a
 //! `PathBuilder` fill — so text rotates, scales, and z-orders exactly like the
 //! shapes. A face is just bytes, so a host can swap in a user-uploaded font; the
-//! default (JetBrains Mono, OFL — see `assets/JetBrainsMono-OFL.txt`) is bundled
-//! so the crate works standalone.
+//! default is loaded from the operating system at runtime.
 
 use std::sync::{Arc, OnceLock};
 
-/// The bundled default face.
-const DEFAULT_FONT: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
+#[cfg(target_os = "macos")]
+const SYSTEM_FONT_CANDIDATES: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/SFCompact.ttf", 0),
+    ("/System/Library/Fonts/SFNSMono.ttf", 0),
+    ("/System/Library/Fonts/Helvetica.ttc", 0),
+    ("/System/Library/Fonts/PingFang.ttc", 0),
+];
+
+#[cfg(target_os = "windows")]
+const SYSTEM_FONT_CANDIDATES: &[(&str, u32)] = &[
+    ("C:/Windows/Fonts/segoeui.ttf", 0),
+    ("C:/Windows/Fonts/arial.ttf", 0),
+    ("C:/Windows/Fonts/msyh.ttc", 0),
+];
+
+#[cfg(target_os = "linux")]
+const SYSTEM_FONT_CANDIDATES: &[(&str, u32)] = &[
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+    (
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        0,
+    ),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+];
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+const SYSTEM_FONT_CANDIDATES: &[(&str, u32)] = &[];
 
 /// Floor for shape-label auto-shrink (world units): a label never shrinks below
 /// this, even if it then slightly overflows a very small box. See [`Font::fit_size`].
@@ -58,19 +82,19 @@ pub struct Font {
 
 impl Default for Font {
     fn default() -> Self {
-        Self::system_cjk_fallback().unwrap_or_else(|| Self {
-            bytes: Arc::new(DEFAULT_FONT.to_vec()),
+        Self::system_default().unwrap_or_else(|| Self {
+            bytes: Arc::default(),
             index: 0,
         })
     }
 }
 
 impl Font {
-    fn system_cjk_fallback() -> Option<Self> {
-        static SYSTEM_CJK: OnceLock<Option<(Arc<Vec<u8>>, u32)>> = OnceLock::new();
+    fn system_default() -> Option<Self> {
+        static SYSTEM_DEFAULT: OnceLock<Option<(Arc<Vec<u8>>, u32)>> = OnceLock::new();
 
-        SYSTEM_CJK
-            .get_or_init(Self::load_system_cjk_fallback)
+        SYSTEM_DEFAULT
+            .get_or_init(Self::load_system_default)
             .as_ref()
             .map(|(bytes, index)| Self {
                 bytes: bytes.clone(),
@@ -78,36 +102,23 @@ impl Font {
             })
     }
 
-    fn load_system_cjk_fallback() -> Option<(Arc<Vec<u8>>, u32)> {
-        // The editor uses GPUI's text stack, which gets system font fallback for
-        // free. Whiteboard text is converted to vector outlines, so we need a
-        // single face that actually contains CJK glyphs. Prefer broad Unicode / CJK
-        // system fonts, then fall back to the bundled Latin-only JetBrains Mono.
-        // This lookup is cached by `system_cjk_fallback`: CJK collections are often
-        // tens of megabytes and must not be re-read for every whiteboard entity.
-        let candidates: &[(&str, u32)] = &[
-            // macOS
-            ("/Library/Fonts/Arial Unicode.ttf", 0),
-            ("/System/Library/Fonts/PingFang.ttc", 0),
-            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
-            ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
-            ("/System/Library/Fonts/STHeiti Light.ttc", 0),
-            // Windows
-            ("C:/Windows/Fonts/msyh.ttc", 0),
-            ("C:/Windows/Fonts/simhei.ttf", 0),
-            ("C:/Windows/Fonts/simsun.ttc", 0),
-            // Linux common CJK packages
-            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
-            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
-            (
-                "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
-                0,
-            ),
-        ];
-
-        candidates.iter().find_map(|(path, index)| {
+    fn load_system_default() -> Option<(Arc<Vec<u8>>, u32)> {
+        // Whiteboard text becomes vector outlines, so GPUI's normal font fallback
+        // cannot be used here. Read the platform's UI face once and share its bytes
+        // between every board.
+        SYSTEM_FONT_CANDIDATES.iter().find_map(|(path, index)| {
             let bytes = std::fs::read(path).ok()?;
-            ttf_parser::Face::parse(&bytes, *index).ok()?;
+            let face = ttf_parser::Face::parse(&bytes, *index).ok()?;
+            let glyph = face.glyph_index('A')?;
+            let mut segs = Vec::new();
+            let mut outliner = Outliner {
+                segs: &mut segs,
+                pen: 0.0,
+                baseline: 0.0,
+                scale: 1.0,
+                shear: 0.0,
+            };
+            face.outline_glyph(glyph, &mut outliner)?;
             Some((Arc::new(bytes), *index))
         })
     }
@@ -758,10 +769,6 @@ mod tests {
             l.segs.iter().any(|s| matches!(s, Seg::Move(_))),
             "expected contours"
         );
-        // JetBrains Mono is monospace: "MM" is twice the advance of "M".
-        let one = f.measure("M", 20.0).0;
-        let two = f.measure("MM", 20.0).0;
-        assert!(one > 0.0 && (two - 2.0 * one).abs() < 0.5, "{one} {two}");
     }
 
     #[test]

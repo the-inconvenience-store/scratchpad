@@ -30,8 +30,8 @@ GPUI app on macOS, Linux, or Windows. It comes in two layers:
   offset + zoom); drag to pan, scroll/pinch to zoom, snap-to-grid while holding ⌥.
 - **Vector text.** Text is rendered as glyph **outlines** (via `ttf-parser`), not
   gpui overlay glyphs — so it rotates, scales, and z-orders exactly like shapes, and
-  you can swap in a [custom/user-uploaded face](#custom-fonts). JetBrains Mono ships
-  bundled, so the crate works standalone.
+  you can swap in a [custom/user-uploaded face](#custom-fonts). The native system UI
+  font is loaded at runtime, so no font data is bundled.
 - **Auto-fitting shape labels.** Double-click any closed shape (rect / ellipse /
   diamond / triangle / rounded-rect / star / hexagon) to type a centered label. The
   text word-wraps and auto-shrinks to fit the shape's *inscribed* area — staying
@@ -418,14 +418,15 @@ impl Template {
 ### Custom fonts
 
 Text is drawn from glyph outlines, so any TrueType/OpenType face works. The default is
-bundled (JetBrains Mono, OFL); swap one in directly with `set_font`:
+the native system UI font (San Francisco on macOS); swap one in directly with
+`set_font`:
 
 ```rust
 use gpui_whiteboard::Font;
 if let Some(face) = Font::from_bytes(ttf_bytes, /* face index */ 0) {
     board.update(cx, |v, cx| v.set_font(face, cx));
 }
-// Font::default() is the bundled face.
+// Font::default() loads the native system UI face.
 ```
 
 For a user-facing picker, install `set_on_pick_font`: the toolbar then shows an **Aa**
@@ -479,5 +480,4 @@ large.
 
 ## License
 
-GPL-3.0-or-later. The bundled default font (JetBrains Mono) is under the SIL Open Font
-License — see `assets/JetBrainsMono-OFL.txt`.
+GPL-3.0-or-later.

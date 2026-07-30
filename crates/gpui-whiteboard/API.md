@@ -94,7 +94,7 @@ world-space `f32` (see [`Camera`](#camera)).
 | `impl Render for WhiteboardView` | trait impl | — | Renders the board + its whole editing UI |
 | [`Font`](#font) | struct | `Clone` (cheap) | A TTF/OTF face backing whiteboard text |
 | [`Font::from_bytes`](#fontfrom_bytes) | assoc fn | `fn from_bytes(bytes: Vec<u8>, index: u32) -> Option<Self>` | Build from raw face bytes |
-| `impl Default for Font` | trait impl | `fn default() -> Self` | The bundled JetBrains Mono face |
+| `impl Default for Font` | trait impl | `fn default() -> Self` | The native system UI face |
 | [`Font::measure`](#fontmeasure--fontmeasure_wrapped) | method | `fn measure(&self, content, font_size) -> (f32, f32)` | Text block extent, unwrapped |
 | [`Font::measure_wrapped`](#fontmeasure--fontmeasure_wrapped) | method | `fn measure_wrapped(&self, content, font_size, max_width) -> (f32, f32)` | Text block extent with word-wrap |
 | [`Font::fit_size`](#fontfit_size) | method | `fn fit_size(&self, content, max_w, max_h, max_size) -> f32` | Largest font size that fits a box |
@@ -999,7 +999,7 @@ Which face the Font flyout offers — handed to the host's
 | Variant | Meaning |
 | --- | --- |
 | `Upload` | Pick a `.ttf` / `.otf` from disk (the host shows the file dialog). |
-| `Default` | Revert to the bundled default face (JetBrains Mono). |
+| `Default` | Revert to the native system UI face. |
 
 ---
 
@@ -1123,7 +1123,7 @@ moved, or deleted; a selected root offers Direction and Connector pickers.
   board), so new elements never collide with loaded ones.
 - Initial state: tool `Pan`, nothing selected, no hooks installed, empty
   saved-colors and templates, default toolbar layout (top-center, horizontal),
-  bundled font, empty undo history.
+  system font, empty undo history.
 
 **Example**
 
@@ -1486,7 +1486,7 @@ elements.
 ```rust
 pub struct Font { /* Arc<Vec<u8>> + face index */ }
 
-impl Default for Font { /* the bundled JetBrains Mono Regular (OFL) */ }
+impl Default for Font { /* the native system UI face */ }
 ```
 
 A font backing whiteboard text. Board text is rendered as **vector outlines**
