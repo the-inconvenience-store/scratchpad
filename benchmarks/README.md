@@ -66,13 +66,23 @@ the GPUI renderer benchmark separately:
 cargo bench -p gpui-whiteboard --bench whiteboard_render
 ```
 
-It renders dense 100, 1,000, and 5,000-element scenes through GPUI's headless
-Metal renderer in both edit and preview modes. Criterion's duration is the
-end-to-end frame update, draw, and GPU submission time. The additional GPUI
-reports show window dirty-to-draw and draw distributions, while the Whiteboard
-phase report separates layout, prepaint, and paint CPU time. Frame-budget
-overruns use a 120 Hz (8.33 ms) target. This measures GPU command submission,
-not monitor compositor or vsync latency.
+It renders through GPUI's headless Metal renderer and covers:
+
+- dense 100, 1,000, and 5,000-element edit scenes;
+- warm and explicitly invalidated (cold) previews;
+- mixed shapes, text, freehand strokes, and arrows;
+- a sparse 10,000-element scene for viewport-index performance;
+- zoomed-out detail for text/stroke level-of-detail behavior;
+- alternating camera zoom for dynamic path invalidation;
+- an explicit GPU-completion/readback workload.
+
+Criterion's regular render durations include frame update, draw, and real Metal
+submission. The completion workload additionally reads back the prior frame,
+forcing GPU completion and measuring a conservative completion-plus-transfer
+latency. The GPUI reports show window dirty-to-draw and draw distributions,
+while the Whiteboard phase report separates layout, prepaint, and paint CPU
+time. Frame-budget overruns use a 120 Hz (8.33 ms) target. None of these include
+the monitor compositor or vsync latency.
 
 In the model scenarios, `blocks_per_document` is the element count,
 `lines_per_block` is the point count for each freehand stroke, and
