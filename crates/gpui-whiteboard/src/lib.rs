@@ -44,14 +44,14 @@ use render_perf::WorldViewport;
 pub use scene::*;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Bounds, Context, CursorStyle, Div, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla,
+    AnyElement, AnyView, App, AppContext, BorderStyle, Bounds, Context, CursorStyle, Div,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement,
     PathBuilder, PinchEvent, Pixels, Point, Render, Rgba, ScrollDelta, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Style, Styled, StyledImage, TransformationMatrix,
     UTF16Selection, Window, canvas, div, fill, hsla, linear_color_stop, linear_gradient, point, px,
-    relative, rgba, size,
+    quad, relative, rgba, size,
 };
 use serde::{Deserialize, Serialize};
 

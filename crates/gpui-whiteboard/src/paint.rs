@@ -833,6 +833,10 @@ pub(crate) fn paint_rect(
     window: &mut Window,
 ) {
     let z = cam.zoom.max(MIN_ZOOM);
+    if b.rotation.abs() <= f32::EPSILON {
+        paint_box_quad(b, 0.0, cam, origin, ink, fill, window);
+        return;
+    }
     let c = box_padded_corners(b.x, b.y, b.w, b.h, b.rotation, 0.0);
     let trace = |pb: &mut PathBuilder| {
         pb.move_to(to_screen(c[0][0], c[0][1], cam, origin));
@@ -853,6 +857,39 @@ pub(crate) fn paint_rect(
     if let Ok(path) = pb.build() {
         window.paint_path(path, ink);
     }
+}
+
+/// Paint an axis-aligned box with GPUI's native quad primitive. This avoids
+/// running Lyon's fill and stroke tessellators for the overwhelmingly common
+/// unrotated rectangle case, while retaining the path painter for rotation.
+#[allow(clippy::too_many_arguments)]
+fn paint_box_quad(
+    b: &BoxGeom,
+    radius: f32,
+    cam: Camera,
+    origin: Point<Pixels>,
+    ink: Hsla,
+    fill_color: Option<Hsla>,
+    window: &mut Window,
+) {
+    let z = cam.zoom.max(MIN_ZOOM);
+    let start = to_screen(b.x, b.y, cam, origin);
+    let end = to_screen(b.x + b.w, b.y + b.h, cam, origin);
+    let x0 = f32::from(start.x).min(f32::from(end.x));
+    let y0 = f32::from(start.y).min(f32::from(end.y));
+    let x1 = f32::from(start.x).max(f32::from(end.x));
+    let y1 = f32::from(start.y).max(f32::from(end.y));
+    window.paint_quad(quad(
+        Bounds {
+            origin: point(px(x0), px(y0)),
+            size: size(px(x1 - x0), px(y1 - y0)),
+        },
+        px(radius * z),
+        fill_color.unwrap_or_else(|| hsla(0.0, 0.0, 0.0, 0.0)),
+        px((b.width * z).max(0.5)),
+        ink,
+        BorderStyle::Solid,
+    ));
 }
 
 pub(crate) fn paint_ellipse(
@@ -980,8 +1017,12 @@ pub(crate) fn paint_round_rect(
     window: &mut Window,
 ) {
     let z = cam.zoom.max(MIN_ZOOM);
-    let (cx, cy) = (b.x + b.w / 2.0, b.y + b.h / 2.0);
     let r = b.w.abs().min(b.h.abs()) * 0.2;
+    if b.rotation.abs() <= f32::EPSILON {
+        paint_box_quad(b, r, cam, origin, ink, fill, window);
+        return;
+    }
+    let (cx, cy) = (b.x + b.w / 2.0, b.y + b.h / 2.0);
     let k = r * 0.552_284_8; // cubic control offset for a quarter circle
     let s = |wx: f32, wy: f32| {
         let (px_, py_) = rotate_pt(wx, wy, cx, cy, b.rotation);
