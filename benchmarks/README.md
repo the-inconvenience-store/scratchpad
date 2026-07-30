@@ -40,6 +40,30 @@ workload. They cover approximately 100 KiB, 1 MiB, and 10 MiB Documents while
 changing one Block, 10% of Blocks, or every Block before each save. Their JSON
 results include per-save latency percentiles in `operation_latency_us`.
 
+Whiteboard scenarios exercise mixed scenes containing freehand strokes, shapes,
+arrows, rich text, and image metadata. Each operation mutates a real scene,
+serializes it, computes an all-content preview frame, and periodically persists
+and reloads the Whiteboard Block through SQLite. They report process CPU,
+resident memory, physical and logical disk throughput, overall operation
+latency, and separate edit, serialization, preview framing, save, and reload
+percentiles in `latencies_us`.
+
+Run the whiteboard suite:
+
+```sh
+python3 scripts/run-benchmarks.py \
+  --scenario whiteboard_normal \
+  --scenario whiteboard_cpu_stress \
+  --scenario whiteboard_memory_stress \
+  --scenario whiteboard_disk_stress
+```
+
+The whiteboard scenarios are headless: they measure the model, preview framing,
+JSON, and persistence paths without GPU/compositor frame time. In these
+scenarios, `blocks_per_document` is the element count, `lines_per_block` is the
+point count for each freehand stroke, and `characters_per_line` is the target
+text-element length.
+
 Run the complete persistence matrix:
 
 ```sh

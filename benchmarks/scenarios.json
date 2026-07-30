@@ -69,6 +69,54 @@
       "minimum_duration_ms": 8000
     },
     {
+      "name": "whiteboard_normal",
+      "workload": "whiteboard",
+      "document_count": 2,
+      "blocks_per_document": 2000,
+      "lines_per_block": 32,
+      "characters_per_line": 80,
+      "minimum_edit_operations": 300,
+      "save_every_edits": 25,
+      "reload_every_edits": 75,
+      "minimum_duration_ms": 3000
+    },
+    {
+      "name": "whiteboard_cpu_stress",
+      "workload": "whiteboard",
+      "document_count": 4,
+      "blocks_per_document": 8000,
+      "lines_per_block": 96,
+      "characters_per_line": 160,
+      "minimum_edit_operations": 300,
+      "save_every_edits": 100,
+      "reload_every_edits": 200,
+      "minimum_duration_ms": 6000
+    },
+    {
+      "name": "whiteboard_memory_stress",
+      "workload": "whiteboard",
+      "document_count": 8,
+      "blocks_per_document": 20000,
+      "lines_per_block": 128,
+      "characters_per_line": 256,
+      "minimum_edit_operations": 80,
+      "save_every_edits": 40,
+      "reload_every_edits": 80,
+      "minimum_duration_ms": 6000
+    },
+    {
+      "name": "whiteboard_disk_stress",
+      "workload": "whiteboard",
+      "document_count": 1,
+      "blocks_per_document": 15000,
+      "lines_per_block": 64,
+      "characters_per_line": 128,
+      "minimum_edit_operations": 60,
+      "save_every_edits": 1,
+      "reload_every_edits": 10,
+      "minimum_duration_ms": 6000
+    },
+    {
       "name": "persistence_100k_one_block",
       "workload": "persistence",
       "document_count": 1,

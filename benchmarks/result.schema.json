@@ -16,7 +16,11 @@
   "properties": {
     "schema_version": { "const": 1 },
     "benchmark": {
-      "enum": ["scratchpad_headless_usage", "scratchpad_persistence"]
+      "enum": [
+        "scratchpad_headless_usage",
+        "scratchpad_persistence",
+        "scratchpad_whiteboard"
+      ]
     },
     "recorded_at_unix_ms": { "type": "integer", "minimum": 0 },
     "git_revision": { "type": ["string", "null"] },
@@ -51,7 +55,7 @@
       "properties": {
         "name": { "type": "string" },
         "workload": {
-          "enum": ["usage", "persistence"]
+          "enum": ["usage", "persistence", "whiteboard"]
         },
         "document_count": { "type": "integer", "minimum": 1 },
         "blocks_per_document": { "type": "integer", "minimum": 1 },
@@ -138,6 +142,23 @@
         "mean": { "type": "number", "minimum": 0 }
       },
       "additionalProperties": false
+    },
+    "latencies_us": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["count", "minimum", "p50", "p95", "p99", "maximum", "mean"],
+        "properties": {
+          "count": { "type": "integer", "minimum": 1 },
+          "minimum": { "type": "integer", "minimum": 0 },
+          "p50": { "type": "integer", "minimum": 0 },
+          "p95": { "type": "integer", "minimum": 0 },
+          "p99": { "type": "integer", "minimum": 0 },
+          "maximum": { "type": "integer", "minimum": 0 },
+          "mean": { "type": "number", "minimum": 0 }
+        },
+        "additionalProperties": false
+      }
     }
   },
   "additionalProperties": false

@@ -1,5 +1,7 @@
 use std::{
+    collections::BTreeMap,
     env, fs,
+    hint::black_box,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -11,12 +13,16 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
+use gpui_whiteboard::{
+    BoxGeom, Element, ElementKind, ImageGeom, LocalThumbnailSnapshot, RunStyle, Scene, SegGeom,
+    SegmentStyle, Stroke, StyleSpan, TextGeom,
+};
 use serde::{Deserialize, Serialize};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 use tempfile::TempDir;
 
 use crate::{
-    model::{Block, encode, encode_with_spare_capacity, sync_blocks},
+    model::{Block, BlockKind, encode, encode_with_spare_capacity, sync_blocks},
     store::Store,
 };
 
@@ -60,6 +66,7 @@ enum Workload {
     #[default]
     Usage,
     Persistence,
+    Whiteboard,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,6 +81,7 @@ struct BenchmarkResult {
     phases: Vec<Phase>,
     samples: Vec<Sample>,
     operation_latency_us: Option<LatencySummary>,
+    latencies_us: BTreeMap<&'static str, LatencySummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,6 +146,16 @@ struct WorkloadCounters {
     logical_bytes_read: u64,
     logical_bytes_written: u64,
     operation_latencies_us: Vec<u64>,
+    latencies_us: BTreeMap<&'static str, Vec<u64>>,
+}
+
+impl WorkloadCounters {
+    fn record_latency(&mut self, name: &'static str, duration: Duration) {
+        self.latencies_us
+            .entry(name)
+            .or_default()
+            .push(duration_micros(duration));
+    }
 }
 
 struct ProcessSampler {
@@ -218,7 +236,10 @@ pub fn run(command: BenchmarkCommand) -> Result<()> {
     let setup_started = Instant::now();
     let store = Store::open(temporary_directory.path().join("benchmark.sqlite3"))
         .context("could not open the benchmark database")?;
-    let mut documents = seed_documents(&store, &scenario)?;
+    let mut documents = match scenario.workload {
+        Workload::Usage | Workload::Persistence => seed_documents(&store, &scenario)?,
+        Workload::Whiteboard => seed_whiteboard_documents(&store, &scenario)?,
+    };
     let setup_phase = Phase {
         name: "setup",
         duration_ms: setup_started.elapsed().as_millis(),
@@ -229,11 +250,13 @@ pub fn run(command: BenchmarkCommand) -> Result<()> {
     let counters = match scenario.workload {
         Workload::Usage => run_usage(&store, &scenario, &mut documents)?,
         Workload::Persistence => run_persistence(&store, &scenario, &mut documents)?,
+        Workload::Whiteboard => run_whiteboard(&store, &scenario, &mut documents)?,
     };
     let usage_phase = Phase {
         name: match scenario.workload {
             Workload::Usage => "usage",
             Workload::Persistence => "persistence",
+            Workload::Whiteboard => "whiteboard",
         },
         duration_ms: usage_started.elapsed().as_millis(),
         operations: counters.edits + counters.saves + counters.reloads,
@@ -250,12 +273,18 @@ pub fn run(command: BenchmarkCommand) -> Result<()> {
     let benchmark_elapsed = started.elapsed();
     let samples = sampler.finish()?;
     let operation_latency_us = latency_summary(&counters.operation_latencies_us);
+    let latencies_us = counters
+        .latencies_us
+        .iter()
+        .filter_map(|(name, values)| latency_summary(values).map(|summary| (*name, summary)))
+        .collect();
     let summary = summarize(benchmark_elapsed, &samples, counters);
     let result = BenchmarkResult {
         schema_version: RESULT_SCHEMA_VERSION,
         benchmark: match scenario.workload {
             Workload::Usage => "scratchpad_headless_usage",
             Workload::Persistence => "scratchpad_persistence",
+            Workload::Whiteboard => "scratchpad_whiteboard",
         },
         recorded_at_unix_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -268,6 +297,7 @@ pub fn run(command: BenchmarkCommand) -> Result<()> {
         phases: vec![setup_phase, usage_phase, verification_phase],
         samples,
         operation_latency_us,
+        latencies_us,
     };
     write_result(&command.output_path, &result)?;
     println!("{}", command.output_path.display());
@@ -344,23 +374,7 @@ fn validate_scenario(scenario: &Scenario) -> Result<()> {
 }
 
 fn seed_documents(store: &Store, scenario: &Scenario) -> Result<Vec<(i64, Vec<Block>)>> {
-    let existing = store
-        .load_documents()
-        .context("could not load the initial benchmark document")?;
-    let first_document = existing
-        .first()
-        .context("benchmark database did not create an initial document")?;
-    let mut document_ids = vec![first_document.id];
-    for _ in 1..scenario.document_count {
-        document_ids.push(
-            store
-                .create_document()
-                .context("could not create a benchmark document")?
-                .id,
-        );
-    }
-
-    document_ids
+    benchmark_document_ids(store, scenario.document_count)?
         .into_iter()
         .enumerate()
         .map(|(document_index, document_id)| {
@@ -374,6 +388,46 @@ fn seed_documents(store: &Store, scenario: &Scenario) -> Result<Vec<(i64, Vec<Bl
             Ok((document_id, saved))
         })
         .collect()
+}
+
+fn seed_whiteboard_documents(store: &Store, scenario: &Scenario) -> Result<Vec<(i64, Vec<Block>)>> {
+    benchmark_document_ids(store, scenario.document_count)?
+        .into_iter()
+        .enumerate()
+        .map(|(document_index, document_id)| {
+            let scene = seed_whiteboard_scene(scenario, document_index);
+            let blocks = vec![Block {
+                id: None,
+                kind: BlockKind::Whiteboard,
+                body: scene.to_json(),
+                syntax: "text".to_owned(),
+                syntax_manually_selected: false,
+            }];
+            let saved = store
+                .save_document(document_id, blocks, 1)
+                .context("could not seed a whiteboard benchmark document")?;
+            Ok((document_id, saved))
+        })
+        .collect()
+}
+
+fn benchmark_document_ids(store: &Store, document_count: usize) -> Result<Vec<i64>> {
+    let existing = store
+        .load_documents()
+        .context("could not load the initial benchmark document")?;
+    let first_document = existing
+        .first()
+        .context("benchmark database did not create an initial document")?;
+    let mut document_ids = vec![first_document.id];
+    for _ in 1..document_count {
+        document_ids.push(
+            store
+                .create_document()
+                .context("could not create a benchmark document")?
+                .id,
+        );
+    }
+    Ok(document_ids)
 }
 
 fn seed_block(scenario: &Scenario, document_index: usize, block_index: usize) -> Block {
@@ -402,6 +456,133 @@ fn seed_block(scenario: &Scenario, document_index: usize, block_index: usize) ->
         },
         syntax_manually_selected: block_index.is_multiple_of(3),
     }
+}
+
+fn seed_whiteboard_scene(scenario: &Scenario, document_index: usize) -> Scene {
+    let elements = (0..scenario.blocks_per_document)
+        .map(|element_index| {
+            seed_whiteboard_element(
+                scenario,
+                document_index,
+                element_index,
+                u64::try_from(element_index).unwrap_or(u64::MAX),
+            )
+        })
+        .collect();
+    Scene {
+        elements,
+        ..Scene::default()
+    }
+}
+
+fn seed_whiteboard_element(
+    scenario: &Scenario,
+    document_index: usize,
+    element_index: usize,
+    id: u64,
+) -> Element {
+    let column = (element_index % 100) as f32;
+    let row = (element_index / 100) as f32;
+    let x = column * 180.0 + document_index as f32 * 12.0;
+    let y = row * 130.0 + document_index as f32 * 12.0;
+    let kind = match element_index % 10 {
+        0 => ElementKind::Draw(Stroke {
+            points: (0..scenario.lines_per_block)
+                .map(|point_index| {
+                    let offset = point_index as f32;
+                    [x + offset * 2.0, y + (offset * 0.35).sin() * 24.0]
+                })
+                .collect(),
+            width: 2.0,
+        }),
+        1 => ElementKind::Rect(benchmark_box(x, y)),
+        2 => ElementKind::Ellipse(benchmark_box(x, y)),
+        3 => ElementKind::Diamond(benchmark_box(x, y)),
+        4 => ElementKind::RoundRect(benchmark_box(x, y)),
+        5 => ElementKind::Arrow(SegGeom {
+            x1: x,
+            y1: y,
+            x2: x + 140.0,
+            y2: y + 90.0,
+            width: 2.0,
+            style: SegmentStyle::Solid,
+            start_anchor: None,
+            end_anchor: None,
+        }),
+        6 | 7 => ElementKind::Text(TextGeom {
+            x,
+            y,
+            content: benchmark_text(document_index, element_index, scenario.characters_per_line),
+            size: 16.0,
+            rotation: 0.0,
+            measured_w: 0.0,
+            measured_h: 0.0,
+        }),
+        8 => ElementKind::Image(ImageGeom {
+            src: format!("images/benchmark-{document_index}-{element_index}.png"),
+            x,
+            y,
+            w: 160.0,
+            h: 100.0,
+            rotation: 0.0,
+        }),
+        _ => ElementKind::Line(SegGeom {
+            x1: x,
+            y1: y,
+            x2: x + 140.0,
+            y2: y + 90.0,
+            width: 2.0,
+            style: SegmentStyle::Dashed,
+            start_anchor: None,
+            end_anchor: None,
+        }),
+    };
+    let styles = match &kind {
+        ElementKind::Text(text) if !text.content.is_empty() => vec![StyleSpan {
+            start: 0,
+            end: text.content.len().min(12),
+            style: RunStyle {
+                bold: true,
+                highlight: Some(0xffd54fff),
+                ..RunStyle::default()
+            },
+        }],
+        _ => Vec::new(),
+    };
+    Element {
+        id,
+        kind,
+        stroke: element_index.is_multiple_of(3).then_some(0x2f81f7ff),
+        fill: element_index.is_multiple_of(5).then_some(0x2f81f733),
+        label: element_index
+            .is_multiple_of(11)
+            .then(|| format!("Node {element_index}")),
+        label_color: None,
+        styles,
+        mindmap: None,
+    }
+}
+
+fn benchmark_box(x: f32, y: f32) -> BoxGeom {
+    BoxGeom {
+        x,
+        y,
+        w: 140.0,
+        h: 90.0,
+        width: 2.0,
+        rotation: 0.0,
+    }
+}
+
+fn benchmark_text(document_index: usize, element_index: usize, length: usize) -> String {
+    let prefix = format!("board {document_index} element {element_index} ");
+    let mut text = String::with_capacity(length.max(prefix.len()));
+    text.push_str(&prefix);
+    text.extend(std::iter::repeat_n(
+        'x',
+        length.saturating_sub(prefix.len()),
+    ));
+    text
 }
 
 fn run_usage(
@@ -481,13 +662,148 @@ fn run_persistence(
         *blocks = store
             .save_document(*document_id, std::mem::take(blocks), changed_blocks)
             .context("could not save a persistence benchmark operation")?;
+        let save_elapsed = save_started.elapsed();
         counters
             .operation_latencies_us
-            .push(duration_micros(save_started.elapsed()));
+            .push(duration_micros(save_elapsed));
+        counters.record_latency("save", save_elapsed);
         counters.saves += 1;
     }
 
     Ok(counters)
+}
+
+fn run_whiteboard(
+    store: &Store,
+    scenario: &Scenario,
+    documents: &mut [(i64, Vec<Block>)],
+) -> Result<WorkloadCounters> {
+    let mut scenes = documents
+        .iter()
+        .map(|(_, blocks)| {
+            blocks
+                .first()
+                .map(|block| Scene::from_json(&block.body))
+                .context("whiteboard benchmark document did not contain a Block")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let minimum_duration = Duration::from_millis(scenario.minimum_duration_ms);
+    let started = Instant::now();
+    let mut counters = WorkloadCounters::default();
+
+    while counters.edits < scenario.minimum_edit_operations || started.elapsed() < minimum_duration
+    {
+        let operation_started = Instant::now();
+        let document_index = counters.edits % documents.len();
+        let scene = &mut scenes[document_index];
+        let edit_started = Instant::now();
+        mutate_whiteboard_scene(scene, counters.edits);
+        counters.record_latency("edit", edit_started.elapsed());
+
+        let serialization_started = Instant::now();
+        let scene_json = scene.to_json();
+        counters.record_latency("serialize", serialization_started.elapsed());
+
+        let preview_started = Instant::now();
+        let thumbnail = LocalThumbnailSnapshot::for_scene_all_content(scene.clone(), 960.0, 540.0);
+        black_box(&thumbnail.spec);
+        counters.record_latency("preview_frame", preview_started.elapsed());
+
+        let (document_id, blocks) = &mut documents[document_index];
+        let Some(block) = blocks.first_mut() else {
+            bail!("whiteboard benchmark document lost its Block");
+        };
+        block.body = scene_json;
+        counters.edits += 1;
+
+        if counters.edits.is_multiple_of(scenario.save_every_edits) {
+            counters.logical_bytes_written += block.body.len() as u64;
+            let save_started = Instant::now();
+            *blocks = store
+                .save_document(*document_id, std::mem::take(blocks), 1)
+                .context("could not save a whiteboard benchmark edit")?;
+            counters.record_latency("save", save_started.elapsed());
+            counters.saves += 1;
+        }
+        if counters.edits.is_multiple_of(scenario.reload_every_edits) {
+            let reload_started = Instant::now();
+            *blocks = store
+                .load_document(*document_id)
+                .context("could not reload a whiteboard benchmark document")?;
+            let reloaded = blocks
+                .first()
+                .context("reloaded whiteboard benchmark document had no Block")?;
+            counters.logical_bytes_read += reloaded.body.len() as u64;
+            scenes[document_index] = Scene::from_json(&reloaded.body);
+            counters.record_latency("reload", reload_started.elapsed());
+            counters.reloads += 1;
+        }
+        counters
+            .operation_latencies_us
+            .push(duration_micros(operation_started.elapsed()));
+    }
+
+    for ((document_id, blocks), scene) in documents.iter_mut().zip(&scenes) {
+        let Some(block) = blocks.first_mut() else {
+            bail!("whiteboard benchmark document lost its Block before final flush");
+        };
+        block.body = scene.to_json();
+        counters.logical_bytes_written += block.body.len() as u64;
+        let save_started = Instant::now();
+        *blocks = store
+            .save_document(*document_id, std::mem::take(blocks), 1)
+            .context("could not perform the final whiteboard benchmark flush")?;
+        counters.record_latency("save", save_started.elapsed());
+        counters.saves += 1;
+    }
+
+    Ok(counters)
+}
+
+fn mutate_whiteboard_scene(scene: &mut Scene, operation: usize) {
+    let element_count = scene.elements.len();
+    let Some(element) = scene.elements.get_mut(operation % element_count.max(1)) else {
+        return;
+    };
+    let delta = if operation.is_multiple_of(2) {
+        0.75
+    } else {
+        -0.5
+    };
+    match &mut element.kind {
+        ElementKind::Draw(stroke) => {
+            let point_count = stroke.points.len();
+            if let Some(point) = stroke.points.get_mut(operation % point_count.max(1)) {
+                point[0] += delta;
+                point[1] -= delta;
+            }
+        }
+        ElementKind::Rect(geometry)
+        | ElementKind::Ellipse(geometry)
+        | ElementKind::Diamond(geometry)
+        | ElementKind::Triangle(geometry)
+        | ElementKind::RoundRect(geometry)
+        | ElementKind::Star(geometry)
+        | ElementKind::Hexagon(geometry) => {
+            geometry.x += delta;
+            geometry.rotation += delta * 0.001;
+        }
+        ElementKind::Line(geometry) | ElementKind::Arrow(geometry) => {
+            geometry.x2 += delta;
+            geometry.y2 -= delta;
+        }
+        ElementKind::Text(geometry) => {
+            geometry.x += delta;
+            geometry.rotation += delta * 0.001;
+        }
+        ElementKind::Embed(geometry) => {
+            geometry.x += delta;
+        }
+        ElementKind::Image(geometry) => {
+            geometry.x += delta;
+            geometry.rotation += delta * 0.001;
+        }
+    }
 }
 
 fn verify_documents(store: &Store, documents: &[(i64, Vec<Block>)]) -> Result<()> {
@@ -737,5 +1053,30 @@ mod tests {
         let values = [1, 2, 3, 4, 5];
 
         assert_eq!(percentile(&values, 95), 5);
+    }
+
+    #[test]
+    fn seed_whiteboard_scene_should_create_the_requested_mixed_element_count() {
+        let mut scenario = scenario();
+        scenario.workload = Workload::Whiteboard;
+        scenario.blocks_per_document = 20;
+        scenario.lines_per_block = 8;
+
+        let scene = seed_whiteboard_scene(&scenario, 0);
+
+        assert_eq!(scene.elements.len(), 20);
+    }
+
+    #[test]
+    fn mutate_whiteboard_scene_should_change_serialized_content() {
+        let mut scenario = scenario();
+        scenario.workload = Workload::Whiteboard;
+        scenario.blocks_per_document = 10;
+        let mut scene = seed_whiteboard_scene(&scenario, 0);
+        let before = scene.to_json();
+
+        mutate_whiteboard_scene(&mut scene, 0);
+
+        assert_ne!(scene.to_json(), before);
     }
 }
