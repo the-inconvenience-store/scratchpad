@@ -18,6 +18,10 @@ pub struct Scene {
     /// The board's content, painted in z-order.
     #[serde(default)]
     pub elements: Vec<Element>,
+    /// Host-provided syntax, spellcheck, and calculation styling. This is
+    /// recomputed from text and never persisted with the scene.
+    #[serde(skip)]
+    pub transient_text_styles: HashMap<u64, Vec<StyleSpan>>,
 }
 
 impl Scene {
@@ -126,6 +130,9 @@ fn is_false(b: &bool) -> bool {
 /// The formatting of a run of characters; `default()` is plain text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct RunStyle {
+    /// Optional glyph color, packed `0xRRGGBBAA`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bold: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -233,6 +240,37 @@ pub(crate) fn style_at(spans: &[StyleSpan], offset: usize) -> RunStyle {
         .iter()
         .find(|sp| sp.start <= offset && offset < sp.end)
         .map_or(RunStyle::default(), |sp| sp.style)
+}
+
+/// Merge non-overlapping rich-text runs with a transient host styling layer.
+pub fn merge_style_layers(persisted: &[StyleSpan], transient: &[StyleSpan]) -> Vec<StyleSpan> {
+    let mut boundaries = persisted
+        .iter()
+        .chain(transient)
+        .flat_map(|span| [span.start, span.end])
+        .collect::<Vec<_>>();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    normalize_styles(
+        boundaries
+            .windows(2)
+            .filter_map(|bounds| {
+                let start = bounds[0];
+                let end = bounds[1];
+                (start < end).then(|| {
+                    let mut style = style_at(persisted, start);
+                    let overlay = style_at(transient, start);
+                    style.bold |= overlay.bold;
+                    style.italic |= overlay.italic;
+                    style.underline |= overlay.underline;
+                    style.strike |= overlay.strike;
+                    style.color = overlay.color.or(style.color);
+                    style.highlight = overlay.highlight.or(style.highlight);
+                    (start, end, style)
+                })
+            })
+            .collect(),
+    )
 }
 
 /// The formatting common to *every* char in `[s, e)` — for menu checkmarks. A

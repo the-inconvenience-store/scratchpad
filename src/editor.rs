@@ -393,6 +393,13 @@ impl Scratchpad {
         let mut line_numbers = Vec::new();
 
         for (block_index, block) in self.block_layouts.iter().enumerate() {
+            if self
+                .blocks
+                .get(block_index)
+                .is_some_and(|block| block.kind == BlockKind::Whiteboard)
+            {
+                continue;
+            }
             let block_rows = block.start_row..block.start_row + block.row_count;
             let start_row = block_rows.start.max(visible_rows.start);
             let end_row = block_rows.end.min(visible_rows.end);

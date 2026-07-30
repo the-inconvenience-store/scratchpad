@@ -219,7 +219,12 @@ pub(crate) fn build_thumbnail_layers(
         let fill = e.fill.map(u32_to_hsla);
         let label = e.label.as_deref();
         let label_color = e.label_color;
-        let styles = e.styles.as_slice();
+        let transient = scene
+            .transient_text_styles
+            .get(&id)
+            .map_or(&[][..], Vec::as_slice);
+        let combined_styles = merge_style_layers(&e.styles, transient);
+        let styles = combined_styles.as_slice();
         match &e.kind {
             ElementKind::Embed(em) => {
                 if !band.is_empty() {
@@ -345,6 +350,7 @@ pub(crate) fn thumbnail_text_outline(
         };
         return Some(TextOutline {
             segs: layout.segs.clone(),
+            colored_segs: layout.colored_segs.clone(),
             bold_segs: layout.bold_segs.clone(),
             bold_width: layout.bold_width,
             color: stroke,
@@ -387,6 +393,7 @@ pub(crate) fn thumbnail_text_outline(
         };
         return Some(TextOutline {
             segs: layout.segs.clone(),
+            colored_segs: layout.colored_segs.clone(),
             bold_segs: layout.bold_segs.clone(),
             bold_width: layout.bold_width,
             color: label_color.map_or(stroke, u32_to_hsla),
@@ -458,6 +465,7 @@ pub(crate) fn thumbnail_mindmap_connector_style_for_element(
 pub(crate) struct CachedTextLayout {
     pub(crate) signature: u64,
     pub(crate) segs: Arc<[font::Seg]>,
+    pub(crate) colored_segs: Arc<[(u32, Arc<[font::Seg]>)]>,
     pub(crate) bold_segs: Arc<[font::Seg]>,
     pub(crate) bold_width: f32,
     pub(crate) decorations: Arc<[font::Decoration]>,
@@ -481,6 +489,7 @@ pub(crate) fn hash_text_styles(styles: &[StyleSpan], hasher: &mut impl Hasher) {
         span.start.hash(hasher);
         span.end.hash(hasher);
         span.style.bold.hash(hasher);
+        span.style.color.hash(hasher);
         span.style.italic.hash(hasher);
         span.style.underline.hash(hasher);
         span.style.strike.hash(hasher);
@@ -585,6 +594,11 @@ pub(crate) fn prepare_text_layout(
     CachedTextLayout {
         signature,
         segs: layout.segs.into(),
+        colored_segs: layout
+            .colored_segs
+            .into_iter()
+            .map(|(color, segments)| (color, segments.into()))
+            .collect(),
         bold_segs: layout.bold_segs.into(),
         bold_width: layout.bold_width,
         decorations: layout.decorations.into(),
@@ -596,6 +610,7 @@ pub(crate) fn prepare_text_layout(
 
 pub(crate) struct TextOutline {
     pub(crate) segs: Arc<[font::Seg]>,
+    pub(crate) colored_segs: Arc<[(u32, Arc<[font::Seg]>)]>,
     /// Bold glyphs' outlines, stroked over the fill (synthetic bold), + the
     /// local stroke width.
     pub(crate) bold_segs: Arc<[font::Seg]>,
@@ -694,6 +709,13 @@ pub(crate) fn paint_text(t: &TextOutline, cam: Camera, origin: Point<Pixels>, wi
         emit(&mut pb, &t.segs);
         if let Ok(path) = pb.build() {
             window.paint_path(path, color);
+        }
+    }
+    for (color, segments) in t.colored_segs.iter() {
+        let mut pb = PathBuilder::fill();
+        emit(&mut pb, segments);
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, u32_to_hsla(*color));
         }
     }
     // Synthetic bold: stroke the bold glyphs' outlines over the solid fill (a

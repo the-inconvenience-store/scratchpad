@@ -238,6 +238,30 @@ pub(crate) fn calculation_snapshot(cx: &App) -> (bool, Arc<HashMap<String, f64>>
     (state.enabled, state.rates.clone())
 }
 
+pub(crate) fn whiteboard_calculation_completion(
+    body: &str,
+    offset: usize,
+    rates: Arc<HashMap<String, f64>>,
+) -> Option<String> {
+    let syntax = crate::language::detect_syntax(body).id;
+    let blocks = [Block {
+        id: None,
+        kind: BlockKind::Text,
+        body: body.to_owned(),
+        syntax: syntax.to_owned(),
+        syntax_manually_selected: false,
+    }];
+    calculation_suggestion(body, offset, &blocks, rates)
+}
+
+pub(crate) fn whiteboard_calculation_ranges(
+    body: &str,
+    rates: Arc<HashMap<String, f64>>,
+) -> (Vec<ProtectedResult>, Vec<Range<usize>>) {
+    let calculation = calculate_block(body, rates, &[]);
+    (calculation.results, calculation.variables)
+}
+
 struct ApplyCalculation {
     editor: Entity<InputState>,
     document: String,

@@ -831,7 +831,7 @@ const NATIVE_MENU_ICONS: &[native_menu_icons::MenuIcon] = &[
         symbol: "plus.square",
     },
     native_menu_icons::MenuIcon {
-        title: "New Whiteboard",
+        title: "Whiteboard",
         symbol: "scribble.variable",
     },
     native_menu_icons::MenuIcon {

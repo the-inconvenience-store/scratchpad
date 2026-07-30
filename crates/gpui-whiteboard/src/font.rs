@@ -213,6 +213,7 @@ impl Font {
         let Some(face) = self.face() else {
             return StyledLayout {
                 segs: Vec::new(),
+                colored_segs: Vec::new(),
                 bold_segs: Vec::new(),
                 bold_width: 0.0,
                 decorations: Vec::new(),
@@ -231,6 +232,7 @@ impl Font {
         let bar = (font_size * 0.07).max(1.0); // underline / strike thickness
 
         let mut segs = Vec::new();
+        let mut colored_segs: Vec<(u32, Vec<Seg>)> = Vec::new();
         // Bold glyphs' outlines, stroked over the solid fill (`bold_width`). A
         // doubled fill would cancel under even-odd winding → hollow glyphs.
         let mut bold_segs = Vec::new();
@@ -259,6 +261,17 @@ impl Font {
                         shear,
                     };
                     face.outline_glyph(gid, &mut b);
+                }
+                if let Some(color) = st.color {
+                    let glyph = &segs[start..];
+                    if let Some((_, colored)) = colored_segs
+                        .iter_mut()
+                        .find(|(candidate, _)| *candidate == color)
+                    {
+                        colored.extend_from_slice(glyph);
+                    } else {
+                        colored_segs.push((color, glyph.to_vec()));
+                    }
                 }
                 if st.bold {
                     bold_segs.extend_from_slice(&segs[start..]);
@@ -309,6 +322,7 @@ impl Font {
         });
         StyledLayout {
             segs,
+            colored_segs,
             bold_segs,
             bold_width: font_size * 0.06,
             decorations,
@@ -599,6 +613,7 @@ struct LineStops {
 /// The renderable style of one character — what [`Font::layout_styled`] needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GlyphStyle {
+    pub color: Option<u32>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -630,6 +645,7 @@ pub enum DecoKind {
 #[derive(Clone, Debug)]
 pub struct StyledLayout {
     pub segs: Vec<Seg>,
+    pub colored_segs: Vec<(u32, Vec<Seg>)>,
     /// The bold glyphs' outlines, stroked over the fill for synthetic bold.
     pub bold_segs: Vec<Seg>,
     /// Local stroke width for `bold_segs` (scale to screen px by the zoom).

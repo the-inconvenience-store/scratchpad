@@ -14,17 +14,106 @@ use gpui::{
 use gpui_component::input::{Copy, Cut, Paste, Redo, Undo};
 use gpui_component::{ActiveTheme as _, RopeExt as _, Theme};
 use gpui_whiteboard::{
-    BoardThumbnailView, LocalThumbnailSnapshot, Scene, Tool, WhiteboardCommand, WhiteboardStyle,
-    WhiteboardStyleFn, WhiteboardView,
+    BoardThumbnailView, LocalThumbnailSnapshot, RunStyle, Scene, StyleSpan, Tool,
+    WhiteboardCommand, WhiteboardStyle, WhiteboardStyleFn, WhiteboardView, merge_style_layers,
 };
+use os_spellcheck::SpellChecker;
 
 use crate::{
     app::{SCRATCHPAD_TITLE_BAR_HEIGHT, Scratchpad},
+    calculation::{
+        calculation_snapshot, whiteboard_calculation_completion, whiteboard_calculation_ranges,
+    },
     keybinds::{WhiteboardAction, WhiteboardBinding},
-    model::BlockKind,
+    language::{PLAIN_TEXT_ID, detect_syntax},
+    model::{Block, BlockKind},
 };
 
 static IMAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn whiteboard_text_features(content: &str, cx: &mut App) -> Vec<StyleSpan> {
+    let syntax = detect_syntax(content);
+    let block = Block {
+        id: None,
+        kind: BlockKind::Text,
+        body: content.to_owned(),
+        syntax: syntax.id.to_owned(),
+        syntax_manually_selected: false,
+    };
+    let mut styles = Scratchpad::build_block_syntax_styles(&block, cx)
+        .into_iter()
+        .filter_map(|decoration| {
+            let color = decoration.style.color?;
+            Some(StyleSpan {
+                start: decoration.range.start,
+                end: decoration.range.end,
+                style: RunStyle {
+                    color: Some(u32::from(color.to_rgb())),
+                    ..RunStyle::default()
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let (calculations_enabled, rates) = calculation_snapshot(cx);
+    let (results, variables) =
+        if calculations_enabled && matches!(syntax.id, PLAIN_TEXT_ID | "markdown") {
+            whiteboard_calculation_ranges(content, rates)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+    let calculation_ranges = variables
+        .iter()
+        .cloned()
+        .chain(results.iter().map(|result| result.output.clone()))
+        .collect::<Vec<_>>();
+    let mut calculation_styles = variables
+        .into_iter()
+        .map(|range| StyleSpan {
+            start: range.start,
+            end: range.end,
+            style: RunStyle {
+                highlight: Some(u32::from(cx.theme().primary.opacity(0.10).to_rgb())),
+                ..RunStyle::default()
+            },
+        })
+        .collect::<Vec<_>>();
+    calculation_styles.extend(results.into_iter().map(|result| StyleSpan {
+        start: result.output.start,
+        end: result.output.end,
+        style: RunStyle {
+            highlight: Some(u32::from(cx.theme().success.opacity(0.14).to_rgb())),
+            ..RunStyle::default()
+        },
+    }));
+    styles = merge_style_layers(&styles, &calculation_styles);
+
+    let spellcheck_enabled = cx
+        .global::<crate::spellcheck::SpellcheckPreference>()
+        .enabled;
+    if spellcheck_enabled && matches!(syntax.id, PLAIN_TEXT_ID | "markdown") {
+        let spell_styles = SpellChecker::new()
+            .check(content)
+            .into_iter()
+            .filter(|range| {
+                !calculation_ranges.iter().any(|calculation| {
+                    range.start < calculation.end && calculation.start < range.end
+                })
+            })
+            .map(|range| StyleSpan {
+                start: range.start,
+                end: range.end,
+                style: RunStyle {
+                    underline: true,
+                    highlight: Some(u32::from(cx.theme().danger.opacity(0.08).to_rgb())),
+                    ..RunStyle::default()
+                },
+            })
+            .collect::<Vec<_>>();
+        styles = merge_style_layers(&styles, &spell_styles);
+    }
+    styles
+}
 
 struct ImportedImage {
     src: String,
@@ -179,6 +268,13 @@ impl Scratchpad {
                 }));
                 board.set_on_paste(Rc::new(|_, cx| {
                     cx.read_from_clipboard().and_then(|item| item.text())
+                }));
+                board.set_on_text_features(Rc::new(whiteboard_text_features));
+                board.set_on_inline_text_completion(Rc::new(|content, offset, cx| {
+                    let (enabled, rates) = calculation_snapshot(cx);
+                    enabled
+                        .then(|| whiteboard_calculation_completion(content, offset, rates))
+                        .flatten()
                 }));
                 board.set_on_image(Rc::new(|src, _, _, _| {
                     let path = PathBuf::from(src);
@@ -397,7 +493,13 @@ impl Scratchpad {
         if self.editing_whiteboard.is_none() || event.keystroke.key != "escape" {
             return;
         }
+        if let Some(board) = self.active_whiteboard() {
+            board.update(cx, |board, cx| {
+                board.execute_command(WhiteboardCommand::Deselect, window, cx);
+            });
+        }
         self.editing_whiteboard = None;
+        self.refresh_whiteboard_thumbnails(cx);
         self.editor.focus_handle(cx).focus(window, cx);
         cx.stop_propagation();
         cx.notify();

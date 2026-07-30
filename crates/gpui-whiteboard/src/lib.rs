@@ -506,6 +506,12 @@ pub type PlaceImageFn = Rc<dyn Fn(f32, f32, &mut Window, &mut App)>;
 /// imports any images and places them via [`WhiteboardView::add_image_at`].
 pub type DropFilesFn = Rc<dyn Fn(Vec<std::path::PathBuf>, f32, f32, &mut Window, &mut App)>;
 
+/// Host-provided transient styling for a text element or shape label.
+pub type TextFeaturesFn = Rc<dyn Fn(&str, &mut App) -> Vec<StyleSpan>>;
+
+/// Host-provided inline completion, invoked when Tab is pressed while editing.
+pub type InlineTextCompletionFn = Rc<dyn Fn(&str, usize, &mut App) -> Option<String>>;
+
 /// Which face the Font flyout offers — upload one from disk or revert to the
 /// bundled default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -711,6 +717,8 @@ pub struct WhiteboardView {
     on_drop_files: Option<DropFilesFn>,
     on_copy: Option<CopyFn>,
     on_paste: Option<PasteFn>,
+    on_text_features: Option<TextFeaturesFn>,
+    on_inline_text_completion: Option<InlineTextCompletionFn>,
     on_save_colors: Option<SavedColorsFn>,
     on_pick_font: Option<PickFontFn>,
     on_move_toolbar: Option<MoveToolbarFn>,
@@ -881,6 +889,8 @@ impl WhiteboardView {
             on_drop_files: None,
             on_copy: None,
             on_paste: None,
+            on_text_features: None,
+            on_inline_text_completion: None,
             on_save_colors: None,
             on_pick_font: None,
             on_move_toolbar: None,
@@ -1002,6 +1012,36 @@ impl WhiteboardView {
     /// clipboard). Without it, the Paste menu item is hidden.
     pub fn set_on_paste(&mut self, f: PasteFn) {
         self.on_paste = Some(f);
+    }
+
+    /// Install transient syntax, spellcheck, and calculation styling.
+    pub fn set_on_text_features(&mut self, f: TextFeaturesFn) {
+        self.on_text_features = Some(f);
+    }
+
+    /// Install a Tab-accepted inline completion provider for text elements.
+    pub fn set_on_inline_text_completion(&mut self, f: InlineTextCompletionFn) {
+        self.on_inline_text_completion = Some(f);
+    }
+
+    fn refresh_text_features(&mut self, cx: &mut App) {
+        self.scene.transient_text_styles.clear();
+        let Some(provider) = self.on_text_features.clone() else {
+            return;
+        };
+        for element in &self.scene.elements {
+            let content = match &element.kind {
+                ElementKind::Text(text) => Some(text.content.as_str()),
+                _ => element.label.as_deref(),
+            };
+            let Some(content) = content.filter(|content| !content.is_empty()) else {
+                continue;
+            };
+            let styles = provider(content, cx);
+            if !styles.is_empty() {
+                self.scene.transient_text_styles.insert(element.id, styles);
+            }
+        }
     }
 
     /// Install the saved-colors hook (the palette changed → host persists it).
@@ -5071,6 +5111,15 @@ impl WhiteboardView {
             self.add_mindmap_relative(id, false, window, cx);
             return;
         }
+        if ks.key == "tab"
+            && let Some(completion) = self
+                .on_inline_text_completion
+                .clone()
+                .and_then(|provider| provider(&content, self.caret, cx))
+        {
+            self.replace_selection(id, &completion, cx);
+            return;
+        }
         if ks.key == "enter" && self.is_mindmap_node(id) {
             self.commit_text(window, cx);
             self.add_mindmap_relative(id, true, window, cx);
@@ -5573,6 +5622,7 @@ struct LabelBlock {
 /// Map a model [`RunStyle`] to the renderer's [`font::GlyphStyle`].
 fn glyph_style(s: RunStyle) -> font::GlyphStyle {
     font::GlyphStyle {
+        color: s.color,
         bold: s.bold,
         italic: s.italic,
         underline: s.underline,
@@ -5708,6 +5758,7 @@ impl WhiteboardView {
 
 impl Render for WhiteboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_text_features(cx);
         if self.read_only {
             return self.render_read_only(window, cx);
         }
@@ -5800,6 +5851,7 @@ impl Render for WhiteboardView {
         let label_layout_cache = &mut self.label_layout_cache;
         let mut layers: Vec<Layer> = Vec::new();
         let mut band: Vec<ElemPaint> = Vec::new();
+        let transient_text_styles = &self.scene.transient_text_styles;
         for e in self.scene.elements.iter_mut() {
             if !visible_element_ids.contains(&e.id) {
                 continue;
@@ -5811,7 +5863,11 @@ impl Render for WhiteboardView {
             // read the label, its color, and the styling without cloning.
             let label = e.label.as_deref();
             let label_color = e.label_color;
-            let styles = e.styles.as_slice();
+            let transient = transient_text_styles
+                .get(&id)
+                .map_or(&[][..], Vec::as_slice);
+            let combined_styles = merge_style_layers(&e.styles, transient);
+            let styles = combined_styles.as_slice();
             match &mut e.kind {
                 // Page-card: a titled box (top-aligned header + hint) that links
                 // to a host page. Subtle border — the accent is the selection.
@@ -5931,6 +5987,7 @@ impl Render for WhiteboardView {
                         };
                         Some(TextOutline {
                             segs: layout.segs.clone(),
+                            colored_segs: layout.colored_segs.clone(),
                             bold_segs: layout.bold_segs.clone(),
                             bold_width: layout.bold_width,
                             color: stroke,
@@ -5990,6 +6047,7 @@ impl Render for WhiteboardView {
                         };
                         Some(TextOutline {
                             segs: label_layout.text.segs.clone(),
+                            colored_segs: label_layout.text.colored_segs.clone(),
                             bold_segs: label_layout.text.bold_segs.clone(),
                             bold_width: label_layout.text.bold_width,
                             color: label_color.map_or(stroke, u32_to_hsla),
@@ -7763,6 +7821,7 @@ mod tests {
     fn every_element_kind_round_trips_through_json() {
         let scene = Scene {
             camera: Camera::default(),
+            transient_text_styles: HashMap::new(),
             elements: vec![
                 Element {
                     id: 1,
