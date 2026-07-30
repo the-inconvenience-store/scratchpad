@@ -3843,10 +3843,11 @@ impl WhiteboardView {
             return;
         }
 
-        if ev.click_count >= 2 {
+        if ev.click_count >= 2 && matches!(self.tool, Tool::Select | Tool::Text) {
             self.pending = None;
-            // Existing text and shape labels have one consistent edit gesture:
-            // double-click, regardless of which tool happened to be active.
+            // Existing text and shape labels are edited from tools whose purpose
+            // includes selecting text. Drawing tools retain the press so rapid
+            // strokes over an element cannot unexpectedly enter text editing.
             if let Some(id) = self.text_at(p, SELECT_PAD / zoom) {
                 self.selected = vec![id];
                 self.editing = Some(id);
@@ -3869,39 +3870,12 @@ impl WhiteboardView {
                     cx.notify();
                     return;
                 }
-            }
-            self.reset_view(cx);
-            return;
-        }
-
-        // A single click on any existing element always means selection, even if
-        // a drawing/text tool is currently active. This prevents accidentally
-        // drawing over a shape when the user only meant to select it. A second
-        // click (handled above) is the sole path into text/label editing.
-        if self.tool != Tool::Select {
-            let pad = SELECT_PAD / zoom;
-            let hit = self
-                .scene
-                .elements
-                .iter()
-                .rev()
-                .find(|element| hit_test(&element.kind, p[0], p[1], pad))
-                .map(|element| element.id);
-            if let Some(id) = hit {
-                self.tool = Tool::Select;
-                if ev.modifiers.shift {
-                    if let Some(index) = self.selected.iter().position(|&selected| selected == id) {
-                        self.selected.remove(index);
-                    } else {
-                        self.selected.push(id);
-                    }
-                } else {
-                    self.selected = vec![id];
-                }
-                self.drag_from = None;
-                cx.notify();
+                self.reset_view(cx);
                 return;
             }
+        } else if ev.click_count >= 2 && self.tool == Tool::Pan {
+            self.reset_view(cx);
+            return;
         }
 
         // Pan tool: a left-drag pans the canvas (the default navigation tool;
@@ -3975,6 +3949,8 @@ impl WhiteboardView {
             return;
         }
 
+        // Element hit-testing belongs exclusively to the selection tool. Other
+        // tools must be able to start their operation over existing elements.
         if self.tool == Tool::Select {
             // A connector point on a hovered shape starts drawing a line from that
             // exact side/midpoint without switching away from Select.
