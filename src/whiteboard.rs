@@ -546,6 +546,10 @@ impl Scratchpad {
         };
         self.editing_whiteboard = Some(board.entity_id());
         board.update(cx, |board, cx| board.focus(window, cx));
+        let board = board.clone();
+        cx.on_next_frame(window, move |_, window, cx| {
+            board.update(cx, |board, cx| board.focus(window, cx));
+        });
         cx.stop_propagation();
         cx.notify();
     }
