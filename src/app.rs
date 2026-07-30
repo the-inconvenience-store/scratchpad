@@ -1,12 +1,12 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    App, AppContext as _, Context, DismissEvent, Entity, FocusHandle, Focusable,
+    App, AppContext as _, Context, DismissEvent, Entity, EntityId, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Render,
     SharedString, Styled as _, Subscription, Task, Window, div, px,
 };
@@ -18,6 +18,7 @@ use gpui_component::{
     popover::Popover,
     v_flex,
 };
+use gpui_whiteboard::{BoardThumbnailView, WhiteboardStyle, WhiteboardView};
 
 use crate::{
     calculation::{
@@ -28,11 +29,12 @@ use crate::{
     editor_preferences::EditorPreferences,
     keybinds::{ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT},
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
-    model::{Block, BlockLayout, block_index_at, encode, layouts},
+    model::{Block, BlockLayout, block_index_at, encode_for_editor, layouts},
     settings::{SettingsView, register_settings_launcher},
     spellcheck::SpellcheckPreference,
     store::Store,
     theme_preferences::ThemePreference,
+    whiteboard::{WHITEBOARD_CONTEXT, style_from_theme},
 };
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
@@ -70,6 +72,12 @@ pub struct Scratchpad {
     pub(crate) pending_block_boundary_move: Option<PendingBlockBoundaryMove>,
     pub(crate) layout_refresh_pending: bool,
     pub(crate) last_viewport_width: Option<Pixels>,
+    pub(crate) whiteboard_rows: usize,
+    pub(crate) last_viewport_height: Option<Pixels>,
+    pub(crate) whiteboards: Vec<Option<Entity<WhiteboardView>>>,
+    pub(crate) whiteboard_thumbnails: Vec<Option<Entity<BoardThumbnailView>>>,
+    pub(crate) whiteboard_style: Rc<RefCell<WhiteboardStyle>>,
+    pub(crate) editing_whiteboard: Option<EntityId>,
     pub(crate) folding_enabled: Rc<Cell<bool>>,
     pub(crate) settings: Entity<SettingsView>,
     syntax_selector_open: bool,
@@ -102,7 +110,10 @@ impl Scratchpad {
             theme_preference,
         } = init;
         Self::detect_automatic_syntaxes(&mut blocks);
-        let document: SharedString = encode(&blocks).into();
+        let initial_line_height = cx.theme().mono_font_size * 1.4;
+        let whiteboard_rows =
+            Self::whiteboard_rows_for_viewport(window.viewport_size().height, initial_line_height);
+        let document: SharedString = encode_for_editor(&blocks, whiteboard_rows).into();
         let block_layouts = layouts(&document);
         let (calculations_enabled, calculation_rates) = calculation_snapshot(cx);
         let calculation_completion_provider = CalculationCompletionProvider::new(
@@ -159,6 +170,8 @@ impl Scratchpad {
 
         let quit_store = store.clone();
         let spellcheck_enabled = cx.global::<SpellcheckPreference>().enabled;
+        let whiteboard_style = Rc::new(RefCell::new(style_from_theme(cx.theme())));
+        let whiteboard_style_for_theme = whiteboard_style.clone();
         let _subscriptions = vec![
             cx.observe_global::<SpellcheckPreference>(|this, cx| {
                 this.spellcheck_enabled = cx.global::<SpellcheckPreference>().enabled;
@@ -173,7 +186,8 @@ impl Scratchpad {
                     this.clear_calculations(cx);
                 }
             }),
-            cx.observe_global::<Theme>(|this, cx| {
+            cx.observe_global::<Theme>(move |this, cx| {
+                *whiteboard_style_for_theme.borrow_mut() = style_from_theme(cx.theme());
                 this.syntax_styles = this
                     .blocks
                     .iter()
@@ -253,6 +267,12 @@ impl Scratchpad {
             pending_block_boundary_move: None,
             layout_refresh_pending: true,
             last_viewport_width: None,
+            whiteboard_rows,
+            last_viewport_height: None,
+            whiteboards: Vec::new(),
+            whiteboard_thumbnails: Vec::new(),
+            whiteboard_style,
+            editing_whiteboard: None,
             folding_enabled,
             settings,
             syntax_selector_open: false,
@@ -263,6 +283,7 @@ impl Scratchpad {
             _subscriptions,
         };
         scratchpad.start_footer_clock(cx);
+        scratchpad.rebuild_whiteboards(cx);
         scratchpad.schedule_spellcheck(cx);
         scratchpad.schedule_calculations(window, cx);
         scratchpad
@@ -508,9 +529,15 @@ impl Focusable for Scratchpad {
 impl Render for Scratchpad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_width = window.viewport_size().width;
+        let preview_size_changed = self.last_viewport_width != Some(viewport_width)
+            || self.last_viewport_height != Some(window.viewport_size().height);
         if self.last_viewport_width != Some(viewport_width) {
             self.last_viewport_width = Some(viewport_width);
             self.request_editor_layout_refresh();
+        }
+        self.refresh_whiteboard_placeholder_rows(window, cx);
+        if preview_size_changed {
+            self.refresh_whiteboard_thumbnails(cx);
         }
         if self.layout_refresh_pending {
             self.layout_refresh_pending = false;
@@ -520,11 +547,49 @@ impl Render for Scratchpad {
         let (line_number_gutter_width, editor_left_padding) =
             self.line_number_gutter_layout(window, cx);
         let (backgrounds, line_numbers) = self.visible_block_rows(line_number_gutter_width, cx);
+        let whiteboard_previews = self.render_whiteboard_previews(cx);
         let active_block_index = block_index_at(&self.block_layouts, self.editor.read(cx).cursor())
             .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
         let footer = self.render_footer(active_block_index, cx);
         let document_tabs = self.render_document_tabs(cx);
         let dialog_layer = Root::render_dialog_layer(window, cx);
+        let editor_body = if let Some(board) = self.active_whiteboard() {
+            div()
+                .id("editor-body")
+                .key_context(WHITEBOARD_CONTEXT)
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(board)
+                .into_any_element()
+        } else {
+            div()
+                .id("editor-body")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .on_mouse_move(cx.listener(Self::repaint_editor_after_hover_delay))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(Self::enter_whiteboard_from_double_click),
+                )
+                .children(backgrounds)
+                .children(whiteboard_previews)
+                .child(
+                    Input::new(&self.editor)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .pl(editor_left_padding)
+                        .py_0()
+                        .h_full(),
+                )
+                .children(line_numbers)
+                .child(footer)
+                .into_any_element()
+        };
 
         v_flex()
             .id("scratchpad")
@@ -532,10 +597,12 @@ impl Render for Scratchpad {
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().background)
+            .capture_key_down(cx.listener(Self::capture_whiteboard_escape))
             .capture_action(cx.listener(Self::create_block_after))
             .capture_action(cx.listener(Self::create_block_before))
             .capture_action(cx.listener(Self::create_block_at_end))
             .capture_action(cx.listener(Self::create_block_at_start))
+            .capture_action(cx.listener(Self::create_whiteboard_block))
             .capture_action(cx.listener(Self::split_block))
             .capture_action(cx.listener(Self::change_syntax))
             .capture_action(cx.listener(Self::create_document))
@@ -555,27 +622,7 @@ impl Render for Scratchpad {
                         .child(document_tabs),
                 ),
             )
-            .child(
-                div()
-                    .id("editor-body")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .on_mouse_move(cx.listener(Self::repaint_editor_after_hover_delay))
-                    .children(backgrounds)
-                    .child(
-                        Input::new(&self.editor)
-                            .appearance(false)
-                            .bordered(false)
-                            .focus_bordered(false)
-                            .pl(editor_left_padding)
-                            .py_0()
-                            .h_full(),
-                    )
-                    .children(line_numbers)
-                    .child(footer),
-            )
+            .child(editor_body)
             .children(dialog_layer)
     }
 }

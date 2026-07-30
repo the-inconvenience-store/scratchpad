@@ -19,7 +19,7 @@ use crate::{
     app::{SCRATCHPAD_TITLE_BAR_HOVER_GROUP, Scratchpad},
     keybinds::{CloseDocument, CreateDocument, DeleteDocument, OpenDocument, RenameDocument},
     language::detect_syntax,
-    model::{Block, encode, layouts},
+    model::{Block, BlockKind, encode_for_editor, layouts},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -442,12 +442,14 @@ impl Scratchpad {
             blocks.push(empty_block());
         }
         for block in &mut blocks {
-            if !block.syntax_manually_selected {
+            if block.kind == BlockKind::Text && !block.syntax_manually_selected {
                 block.syntax = detect_syntax(&block.body).id.to_owned();
             }
         }
-        let document: gpui::SharedString = encode(&blocks).into();
+        let document: gpui::SharedString = encode_for_editor(&blocks, self.whiteboard_rows).into();
         self.blocks = blocks;
+        self.editing_whiteboard = None;
+        self.rebuild_whiteboards(cx);
         self.block_layouts = layouts(&document);
         self.editor_document = document.clone();
         self.syntax_styles = self

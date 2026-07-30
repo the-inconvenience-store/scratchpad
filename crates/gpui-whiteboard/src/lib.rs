@@ -1025,6 +1025,11 @@ impl WhiteboardView {
         self.read_only
     }
 
+    /// Focus the board so it receives keyboard and text input.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+    }
+
     /// Set the toolbar's board-relative top-left (`None` = default top-center). The
     /// host pushes the persisted position on open and after a change.
     pub fn set_toolbar_pos(&mut self, pos: Option<(f32, f32)>, cx: &mut Context<Self>) {

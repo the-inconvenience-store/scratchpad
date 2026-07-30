@@ -25,6 +25,7 @@ actions!(
         CreateBlockBefore,
         CreateBlockAtEnd,
         CreateBlockAtStart,
+        CreateWhiteboardBlock,
         SplitBlock,
         ChangeSyntax,
         MoveToBlockStart,
@@ -45,6 +46,7 @@ pub enum BindingId {
     CreateBlockBefore,
     CreateBlockAtEnd,
     CreateBlockAtStart,
+    CreateWhiteboardBlock,
     SplitBlock,
     ChangeSyntax,
     OpenSettings,
@@ -145,6 +147,13 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
         category: "Blocks",
         title: "New Block at Start",
         description: "Prepend a block to the scratchpad and move the cursor to it.",
+        native_menu_section: NativeMenuSection::FileNewBlock,
+    },
+    BindingDefinition {
+        id: BindingId::CreateWhiteboardBlock,
+        category: "Blocks",
+        title: "New Whiteboard Block",
+        description: "Create a Whiteboard Block below the active Block.",
         native_menu_section: NativeMenuSection::FileNewBlock,
     },
     BindingDefinition {
@@ -309,6 +318,7 @@ impl BindingId {
             Self::CreateBlockBefore => "create_block_before",
             Self::CreateBlockAtEnd => "create_block_at_end",
             Self::CreateBlockAtStart => "create_block_at_start",
+            Self::CreateWhiteboardBlock => "create_whiteboard_block",
             Self::SplitBlock => "split_block",
             Self::ChangeSyntax => "change_syntax",
             Self::OpenSettings => "open_settings",
@@ -422,6 +432,7 @@ fn default_binding(id: BindingId) -> &'static str {
         BindingId::CreateBlockBefore => "alt-enter",
         BindingId::CreateBlockAtEnd => "secondary-shift-enter",
         BindingId::CreateBlockAtStart => "alt-shift-enter",
+        BindingId::CreateWhiteboardBlock => "secondary-shift-w",
         BindingId::SplitBlock => "secondary-alt-enter",
         BindingId::ChangeSyntax => "secondary-l",
         BindingId::OpenSettings => "secondary-,",
@@ -456,6 +467,7 @@ fn boxed_action(id: BindingId) -> Box<dyn Action> {
         BindingId::CreateBlockBefore => Box::new(CreateBlockBefore),
         BindingId::CreateBlockAtEnd => Box::new(CreateBlockAtEnd),
         BindingId::CreateBlockAtStart => Box::new(CreateBlockAtStart),
+        BindingId::CreateWhiteboardBlock => Box::new(CreateWhiteboardBlock),
         BindingId::SplitBlock => Box::new(SplitBlock),
         BindingId::ChangeSyntax => Box::new(ChangeSyntax),
         BindingId::OpenSettings => Box::new(OpenSettings),
@@ -483,6 +495,7 @@ fn context(id: BindingId) -> Option<&'static str> {
         | BindingId::CreateBlockBefore
         | BindingId::CreateBlockAtEnd
         | BindingId::CreateBlockAtStart
+        | BindingId::CreateWhiteboardBlock
         | BindingId::SplitBlock
         | BindingId::ChangeSyntax
         | BindingId::OpenSettings
@@ -519,6 +532,9 @@ fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
         BindingId::CreateBlockBefore => KeyBinding::new(binding, CreateBlockBefore, context(id)),
         BindingId::CreateBlockAtEnd => KeyBinding::new(binding, CreateBlockAtEnd, context(id)),
         BindingId::CreateBlockAtStart => KeyBinding::new(binding, CreateBlockAtStart, context(id)),
+        BindingId::CreateWhiteboardBlock => {
+            KeyBinding::new(binding, CreateWhiteboardBlock, context(id))
+        }
         BindingId::SplitBlock => KeyBinding::new(binding, SplitBlock, context(id)),
         BindingId::ChangeSyntax => KeyBinding::new(binding, ChangeSyntax, context(id)),
         BindingId::OpenSettings => KeyBinding::new(binding, OpenSettings, context(id)),
@@ -570,6 +586,10 @@ const NATIVE_MENU_ICONS: &[native_menu_icons::MenuIcon] = &[
     native_menu_icons::MenuIcon {
         title: "New Block",
         symbol: "plus.square",
+    },
+    native_menu_icons::MenuIcon {
+        title: "New Whiteboard",
+        symbol: "scribble.variable",
     },
     native_menu_icons::MenuIcon {
         title: "After Current",
@@ -733,6 +753,7 @@ fn new_block_menu_title(id: BindingId) -> &'static str {
         BindingId::CreateBlockBefore => "Before Current",
         BindingId::CreateBlockAtEnd => "At End",
         BindingId::CreateBlockAtStart => "At Start",
+        BindingId::CreateWhiteboardBlock => "Whiteboard",
         _ => definition(id).title,
     }
 }
@@ -927,7 +948,13 @@ mod tests {
 
         assert_eq!(
             titles,
-            ["After Current", "Before Current", "At End", "At Start"]
+            [
+                "After Current",
+                "Before Current",
+                "At End",
+                "At Start",
+                "Whiteboard"
+            ]
         );
     }
 

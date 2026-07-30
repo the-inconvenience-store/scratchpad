@@ -12,6 +12,7 @@ mod settings;
 mod spellcheck;
 mod store;
 mod theme_preferences;
+mod whiteboard;
 
 use std::process::ExitCode;
 

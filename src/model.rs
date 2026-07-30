@@ -49,13 +49,24 @@ pub struct SyncedBlocks {
 }
 
 pub fn encode(blocks: &[Block]) -> String {
-    encode_with_spare_capacity(blocks, 0)
+    encode_for_editor(blocks, 1)
+}
+
+pub fn encode_for_editor(blocks: &[Block], whiteboard_rows: usize) -> String {
+    encode_with_options(blocks, whiteboard_rows.max(1), 0)
 }
 
 pub fn encode_with_spare_capacity(blocks: &[Block], spare_capacity: usize) -> String {
+    encode_with_options(blocks, 1, spare_capacity)
+}
+
+fn encode_with_options(blocks: &[Block], whiteboard_rows: usize, spare_capacity: usize) -> String {
     let capacity = blocks
         .iter()
-        .map(|block| block.body.len())
+        .map(|block| match block.kind {
+            BlockKind::Text => block.body.len(),
+            BlockKind::Whiteboard => whiteboard_rows.saturating_sub(1),
+        })
         .sum::<usize>()
         .saturating_add(
             BLOCK_SEPARATOR
@@ -68,8 +79,11 @@ pub fn encode_with_spare_capacity(blocks: &[Block], spare_capacity: usize) -> St
         if index > 0 {
             encoded.push_str(BLOCK_SEPARATOR);
         }
-        if block.kind == BlockKind::Text {
-            encoded.push_str(&block.body);
+        match block.kind {
+            BlockKind::Text => encoded.push_str(&block.body),
+            BlockKind::Whiteboard => {
+                encoded.extend(std::iter::repeat_n('\n', whiteboard_rows.saturating_sub(1)));
+            }
         }
     }
     encoded
@@ -421,6 +435,17 @@ mod tests {
             encode(&[block("before"), whiteboard, block("after")]),
             "before\n\u{2063}\n\u{2063}after"
         );
+    }
+
+    #[test]
+    fn encode_for_editor_should_reserve_requested_whiteboard_rows() {
+        let mut whiteboard = block("{}");
+        whiteboard.kind = BlockKind::Whiteboard;
+
+        let document = encode_for_editor(&[block("before"), whiteboard, block("after")], 4);
+        let block_layouts = layouts(&document);
+
+        assert_eq!(block_layouts[1].row_count, 4);
     }
 
     #[test]

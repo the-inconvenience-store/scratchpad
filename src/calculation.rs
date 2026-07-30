@@ -18,7 +18,7 @@ use lsp_types::{
 use crate::{
     app::Scratchpad,
     language::PLAIN_TEXT_ID,
-    model::{Block, BlockKind, encode, layouts},
+    model::{Block, BlockKind, encode_for_editor, layouts},
 };
 
 const MARKDOWN_ID: &str = "markdown";
@@ -256,11 +256,14 @@ impl Scratchpad {
         let blocks = self.blocks.clone();
         let rates = calculation_snapshot(cx).1;
         let known_results = self.calculation_results.clone();
+        let whiteboard_rows = self.whiteboard_rows;
         self.calculation_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CALCULATION_DEBOUNCE).await;
             let calculated = cx
                 .background_executor()
-                .spawn(async move { calculate_blocks_with_results(&blocks, rates, &known_results) })
+                .spawn(async move {
+                    calculate_blocks_with_results(&blocks, rates, &known_results, whiteboard_rows)
+                })
                 .await;
 
             let Some(apply) = this
@@ -475,8 +478,9 @@ fn calculate_blocks_with_results(
     blocks: &[Block],
     rates: Arc<HashMap<String, f64>>,
     known_results: &[ProtectedResult],
+    whiteboard_rows: usize,
 ) -> CalculatedBlocks {
-    let original_document = encode(blocks);
+    let original_document = encode_for_editor(blocks, whiteboard_rows);
     let original_layouts = layouts(&original_document);
     let calculations = blocks
         .iter()
@@ -510,7 +514,7 @@ fn calculate_blocks_with_results(
             ..block.clone()
         })
         .collect::<Vec<_>>();
-    let document = encode(&blocks);
+    let document = encode_for_editor(&blocks, whiteboard_rows);
     let block_layouts = layouts(&document);
     let mut results = Vec::new();
     let mut variables = Vec::new();
@@ -547,7 +551,7 @@ fn calculation_suggestion(
         .iter()
         .position(|layout| layout.range.contains(&offset) || offset == layout.range.end)?;
     let block = blocks.get(block_index)?;
-    if !supports_calculations(&block.syntax) {
+    if block.kind != BlockKind::Text || !supports_calculations(&block.syntax) {
         return None;
     }
 
@@ -594,7 +598,7 @@ fn variable_value_at(
         word_range.start >= layout.range.start && word_range.end <= layout.range.end
     })?;
     let block = blocks.get(block_index)?;
-    if !supports_calculations(&block.syntax) {
+    if block.kind != BlockKind::Text || !supports_calculations(&block.syntax) {
         return None;
     }
 
@@ -1000,7 +1004,7 @@ mod tests {
     #[test]
     fn suggestion_should_not_use_variables_from_another_block() {
         let blocks = vec![block("Price = 10", "text"), block("Price * 2 =", "text")];
-        let document = encode(&blocks);
+        let document = encode_for_editor(&blocks, 1);
         let result =
             calculation_suggestion(&document, document.len(), &blocks, Arc::new(HashMap::new()));
 
@@ -1076,6 +1080,7 @@ mod tests {
             &[block("$300 / 2 = $150", "text")],
             Arc::new(HashMap::new()),
             &[],
+            1,
         );
 
         assert_eq!(result.results.len(), 1);
@@ -1087,6 +1092,7 @@ mod tests {
             &[block("$300 / 2 = my estimate", "text")],
             Arc::new(HashMap::new()),
             &[],
+            1,
         );
 
         assert!(result.results.is_empty());
@@ -1100,8 +1106,12 @@ mod tests {
             expression: 31..output_start,
             output: output_start..body.len(),
         }];
-        let result =
-            calculate_blocks_with_results(&[block(body, "text")], Arc::new(HashMap::new()), &known);
+        let result = calculate_blocks_with_results(
+            &[block(body, "text")],
+            Arc::new(HashMap::new()),
+            &known,
+            1,
+        );
 
         assert_eq!(
             result.blocks[0].body,

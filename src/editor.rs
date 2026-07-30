@@ -12,12 +12,12 @@ use ropey::Rope;
 use crate::{
     app::{SCRATCHPAD_TITLE_BAR_HEIGHT, Scratchpad},
     keybinds::{
-        CreateBlockAfter, CreateBlockAtEnd, CreateBlockAtStart, CreateBlockBefore, MoveToBlockEnd,
-        MoveToBlockStart, SplitBlock,
+        CreateBlockAfter, CreateBlockAtEnd, CreateBlockAtStart, CreateBlockBefore,
+        CreateWhiteboardBlock, MoveToBlockEnd, MoveToBlockStart, SplitBlock,
     },
     language::{PLAIN_TEXT_ID, detect_syntax, syntax_by_id},
     model::{
-        Block, BlockKind, BlockLayout, block_index_at, encode, insert_block_at, layouts,
+        Block, BlockKind, BlockLayout, block_index_at, encode_for_editor, insert_block_at, layouts,
         split_block_at, sync_blocks,
     },
 };
@@ -148,6 +148,28 @@ impl Scratchpad {
         self.create_block(BlockInsertion::Start, window, cx);
     }
 
+    pub(crate) fn create_whiteboard_block(
+        &mut self,
+        _: &CreateWhiteboardBlock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.pending_block_boundary_move = None;
+        let cursor = self.editor.read(cx).cursor();
+        let active = block_index_at(&self.block_layouts, cursor)
+            .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
+        let inserted = insert_block_at(&mut self.blocks, active.saturating_add(1));
+        let Some(block) = self.blocks.get_mut(inserted) else {
+            return;
+        };
+        block.kind = BlockKind::Whiteboard;
+        block.body = gpui_whiteboard::Scene::default().to_json();
+        self.syntax_styles.insert(inserted, Vec::new());
+        self.rebuild_whiteboards(cx);
+        self.apply_block_structure_change(inserted, 0, window, cx);
+    }
+
     fn create_block(
         &mut self,
         insertion: BlockInsertion,
@@ -194,7 +216,7 @@ impl Scratchpad {
         self.apply_block_structure_change(inserted, 0, window, cx);
     }
 
-    fn apply_block_structure_change(
+    pub(crate) fn apply_block_structure_change(
         &mut self,
         target_block: usize,
         local_offset: usize,
@@ -203,7 +225,8 @@ impl Scratchpad {
     ) {
         self.dirty_block_ids
             .extend(self.blocks.iter().filter_map(|block| block.id));
-        let document: gpui::SharedString = encode(&self.blocks).into();
+        let document: gpui::SharedString =
+            encode_for_editor(&self.blocks, self.whiteboard_rows).into();
         self.block_layouts = layouts(&document);
         let target = self
             .block_layouts
@@ -444,6 +467,59 @@ impl Scratchpad {
         gutter_layout(shaped.width, self.folding_enabled.get())
     }
 
+    pub(crate) fn whiteboard_rows_for_viewport(
+        viewport_height: Pixels,
+        line_height: Pixels,
+    ) -> usize {
+        let pane_height = (viewport_height - SCRATCHPAD_TITLE_BAR_HEIGHT).max(line_height);
+        (f32::from(pane_height) / f32::from(line_height))
+            .ceil()
+            .max(1.0) as usize
+    }
+
+    pub(crate) fn refresh_whiteboard_placeholder_rows(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport_height = window.viewport_size().height;
+        if self.last_viewport_height == Some(viewport_height) {
+            return;
+        }
+        self.last_viewport_height = Some(viewport_height);
+        let line_height = self
+            .editor
+            .read(cx)
+            .line_height()
+            .unwrap_or(cx.theme().mono_font_size * 1.4);
+        let rows = Self::whiteboard_rows_for_viewport(viewport_height, line_height);
+        if rows == self.whiteboard_rows {
+            return;
+        }
+
+        let previous_layouts = self.block_layouts.clone();
+        let previous_selection = self.editor.read(cx).selected_range();
+        self.whiteboard_rows = rows;
+        let document: gpui::SharedString = encode_for_editor(&self.blocks, rows).into();
+        let next_layouts = layouts(&document);
+        let selection =
+            map_selection_between_layouts(previous_selection, &previous_layouts, &next_layouts);
+
+        self.editor_document = document.clone();
+        self.block_layouts = next_layouts;
+        self.switching_document = true;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_value(document, window, cx);
+            editor.set_selected_range(selection, cx);
+        });
+        self.switching_document = false;
+        self.refresh_syntax_decorations(cx);
+        self.refresh_calculation_decorations(cx);
+        self.schedule_spellcheck(cx);
+        self.request_editor_layout_refresh();
+        cx.notify();
+    }
+
     pub(crate) fn detect_automatic_syntaxes(blocks: &mut [Block]) {
         for block in blocks {
             if block.kind == BlockKind::Text && !block.syntax_manually_selected {
@@ -486,6 +562,35 @@ impl Scratchpad {
 
         decorations
     }
+}
+
+fn map_selection_between_layouts(
+    selection: std::ops::Range<usize>,
+    previous: &[BlockLayout],
+    next: &[BlockLayout],
+) -> std::ops::Range<usize> {
+    map_offset_between_layouts(selection.start, previous, next)
+        ..map_offset_between_layouts(selection.end, previous, next)
+}
+
+fn map_offset_between_layouts(
+    offset: usize,
+    previous: &[BlockLayout],
+    next: &[BlockLayout],
+) -> usize {
+    let Some(index) = block_index_at(previous, offset) else {
+        return 0;
+    };
+    let Some((old, new)) = previous.get(index).zip(next.get(index)) else {
+        return next.last().map_or(0, |layout| layout.range.end);
+    };
+    let local = offset.saturating_sub(old.range.start).min(old.range.len());
+    let mapped_local = if old.range.is_empty() {
+        0
+    } else {
+        local.saturating_mul(new.range.len()) / old.range.len()
+    };
+    new.range.start + mapped_local.min(new.range.len())
 }
 
 fn block_insertion_index(
