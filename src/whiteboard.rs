@@ -13,7 +13,8 @@ use std::{
 use gpui::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EntityId, Focusable as _,
     Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-    MouseButton, ParentElement as _, PathPromptOptions, Pixels, Styled as _, Window, div,
+    MouseButton, ParentElement as _, PathPromptOptions, Pixels, StyleRefinement, Styled as _,
+    Window, div,
 };
 use gpui_component::input::{Copy, Cut, InputState, Paste, Redo, Undo};
 use gpui_component::{
@@ -736,7 +737,11 @@ impl Scratchpad {
                     .border_y_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().background)
-                    .child(thumbnail.clone())
+                    .child(
+                        thumbnail
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
                     .into_any_element(),
             );
         }

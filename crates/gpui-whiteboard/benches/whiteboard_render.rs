@@ -8,8 +8,8 @@ use std::{
 
 use gpui::{
     AnyElement, App, AppContext as _, BenchAppContext, Bounds, Context, Element as GpuiElement,
-    ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render, Window,
-    rgb,
+    ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render,
+    StyleRefinement, Styled as _, Window, rgb,
 };
 use gpui_whiteboard::{
     BoardThumbnailView, BoxGeom, Element as SceneElement, ElementKind, LocalThumbnailSnapshot,
@@ -165,6 +165,27 @@ struct MeasuredView<V> {
     samples: Rc<RefCell<PhaseSamples>>,
 }
 
+struct MeasuredCachedView<V> {
+    child: gpui::Entity<V>,
+    samples: Rc<RefCell<PhaseSamples>>,
+}
+
+impl<V> Render for MeasuredCachedView<V>
+where
+    V: Render,
+{
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        MeasuredElement {
+            inner: self
+                .child
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            samples: self.samples.clone(),
+        }
+    }
+}
+
 impl<V> Render for MeasuredView<V>
 where
     V: Render,
@@ -215,7 +236,7 @@ fn whiteboard_preview_frame_benchmark(element_count: &usize, cx: &mut BenchAppCo
     let mut window = cx.add_empty_window();
     let root = window.update(|window, cx| {
         let preview = cx.new(|_| BoardThumbnailView::new(snapshot, benchmark_style()));
-        window.replace_root(cx, |_, _| MeasuredView {
+        window.replace_root(cx, |_, _| MeasuredCachedView {
             child: preview,
             samples: samples.clone(),
         })

@@ -198,6 +198,7 @@ impl Scratchpad {
             }),
             cx.observe_global::<Theme>(move |this, cx| {
                 *whiteboard_style_for_theme.borrow_mut() = style_from_theme(cx.theme());
+                this.refresh_whiteboard_thumbnails(cx);
                 this.syntax_styles = this
                     .blocks
                     .iter()
