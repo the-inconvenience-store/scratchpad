@@ -1121,45 +1121,80 @@ pub(crate) fn paint_polyline(
             }
         }
         SegmentStyle::Dashed => {
-            let dash = (stroke_px * 4.5).max(10.0);
-            let gap = (stroke_px * 2.5).max(6.0);
-            let cycle = dash + gap;
-            let mut traveled = 0.0;
-            for seg in points.windows(2) {
-                let a = seg[0];
-                let b = seg[1];
-                let dx = b[0] - a[0];
-                let dy = b[1] - a[1];
-                let len = (dx * dx + dy * dy).sqrt();
-                if len <= 0.01 {
-                    continue;
-                }
-                let ux = dx / len;
-                let uy = dy / len;
-                let mut local = 0.0;
-                while local < len {
-                    let at = traveled + local;
-                    let phase = at % cycle;
-                    let draw = if phase < dash { dash - phase } else { 0.0 };
-                    if draw > 0.0 {
-                        let s = local;
-                        let e = (local + draw).min(len);
-                        let p0 = [a[0] + ux * s, a[1] + uy * s];
-                        let p1 = [a[0] + ux * e, a[1] + uy * e];
-                        pb.move_to(point(px(p0[0]), px(p0[1])));
-                        pb.line_to(point(px(p1[0]), px(p1[1])));
-                        local = e;
-                    } else {
-                        local = (local + (cycle - phase)).min(len);
-                    }
-                }
-                traveled += len;
-            }
+            visit_dashed_segments(points, stroke_px, |p0, p1| {
+                pb.move_to(point(px(p0[0]), px(p0[1])));
+                pb.line_to(point(px(p1[0]), px(p1[1])));
+            });
         }
     }
     if let Ok(path) = pb.build() {
         window.paint_path(path, ink);
     }
+}
+
+const MAX_DASH_SEGMENTS: usize = 16_384;
+
+fn visit_dashed_segments(
+    points: &[[f32; 2]],
+    stroke_px: f32,
+    mut visit: impl FnMut([f32; 2], [f32; 2]),
+) -> usize {
+    if !stroke_px.is_finite() {
+        return 0;
+    }
+
+    // Keep pattern distances in f64. With f32, `dash - phase` can be positive
+    // but too small to change `local`, leaving the paint loop stuck forever.
+    let dash = f64::from((stroke_px * 4.5).max(10.0));
+    let gap = f64::from((stroke_px * 2.5).max(6.0));
+    let cycle = dash + gap;
+    let mut traveled = 0.0_f64;
+    let mut emitted = 0;
+
+    for segment in points.windows(2) {
+        let [ax, ay] = segment[0].map(f64::from);
+        let [bx, by] = segment[1].map(f64::from);
+        if ![ax, ay, bx, by].into_iter().all(f64::is_finite) {
+            continue;
+        }
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len = dx.hypot(dy);
+        if len <= 0.01 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let mut local = 0.0_f64;
+
+        while local < len && emitted < MAX_DASH_SEGMENTS {
+            let phase = (traveled + local).rem_euclid(cycle);
+            if phase < dash {
+                let end = (local + dash - phase).min(len);
+                if end <= local {
+                    break;
+                }
+                visit(
+                    [(ax + ux * local) as f32, (ay + uy * local) as f32],
+                    [(ax + ux * end) as f32, (ay + uy * end) as f32],
+                );
+                emitted += 1;
+                local = end;
+            } else {
+                let end = (local + cycle - phase).min(len);
+                if end <= local {
+                    break;
+                }
+                local = end;
+            }
+        }
+        if emitted == MAX_DASH_SEGMENTS {
+            break;
+        }
+        traveled += len;
+    }
+
+    emitted
 }
 
 pub(crate) fn draw_filled_circle(hx: f32, hy: f32, radius: f32, color: Hsla, window: &mut Window) {
@@ -1380,5 +1415,32 @@ pub(crate) fn paint_alignment_guides(
         if let Ok(path) = path.build() {
             window.paint_path(path, color);
         }
+    }
+}
+
+#[cfg(test)]
+mod dashed_segment_tests {
+    use super::*;
+
+    #[test]
+    fn visitor_should_advance_when_f32_dash_remainder_is_sub_epsilon() {
+        let points = [[0.0, 0.0], [303.078_37, 0.0]];
+        let mut last_end = 0.0;
+
+        let count = visit_dashed_segments(&points, 2.222_25, |_, end| {
+            assert!(end[0] > last_end);
+            last_end = end[0];
+        });
+
+        assert_eq!(count, 19);
+    }
+
+    #[test]
+    fn visitor_should_bound_path_size_for_extreme_geometry() {
+        let points = [[0.0, 0.0], [f32::MAX, 0.0]];
+
+        let count = visit_dashed_segments(&points, 1.0, |_, _| {});
+
+        assert_eq!(count, MAX_DASH_SEGMENTS);
     }
 }
