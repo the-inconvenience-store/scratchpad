@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "macos")]
 const SYSTEM_FONT_CANDIDATES: &[(&str, u32)] = &[
-    ("/System/Library/Fonts/SFCompact.ttf", 0),
-    ("/System/Library/Fonts/SFNSMono.ttf", 0),
+    ("/System/Library/Fonts/SFCompact.ttf", 4),
+    ("/System/Library/Fonts/SFNSMono.ttf", 2),
     ("/System/Library/Fonts/Helvetica.ttc", 0),
     ("/System/Library/Fonts/PingFang.ttc", 0),
 ];
@@ -109,6 +109,9 @@ impl Font {
         SYSTEM_FONT_CANDIDATES.iter().find_map(|(path, index)| {
             let bytes = std::fs::read(path).ok()?;
             let face = ttf_parser::Face::parse(&bytes, *index).ok()?;
+            if face.weight().to_number() > 500 {
+                return None;
+            }
             let glyph = face.glyph_index('A')?;
             let mut segs = Vec::new();
             let mut outliner = Outliner {
@@ -768,6 +771,16 @@ mod tests {
         assert!(
             l.segs.iter().any(|s| matches!(s, Seg::Move(_))),
             "expected contours"
+        );
+    }
+
+    #[test]
+    fn default_font_should_use_regular_weight() {
+        let f = Font::default();
+
+        assert_eq!(
+            f.face().map(|face| face.weight()),
+            Some(ttf_parser::Weight::Normal)
         );
     }
 
