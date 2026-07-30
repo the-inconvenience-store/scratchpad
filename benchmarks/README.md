@@ -85,6 +85,21 @@ while the Whiteboard phase report separates layout, prepaint, and paint CPU
 time. Frame-budget overruns use a 120 Hz (8.33 ms) target. None of these include
 the monitor compositor or vsync latency.
 
+Run the regular Document-view renderer benchmark separately:
+
+```sh
+cargo bench --bench document_render
+```
+
+This mounts the production `Scratchpad` view with real text Blocks, tabs,
+gutter, syntax decorations, editor, and footer. It measures steady frames,
+cursor jumps between the first and last Block, long-distance scrolling, and an
+explicit GPU-completion/readback workload at 10, 100, and 250 Blocks. The
+headless test window leaves native text input unfocused because it has no macOS
+window handle; the editor's layout and paint path remains unchanged. Criterion
+reports full frame latency and the additional Document phase report separates
+layout, prepaint, and paint CPU time.
+
 In the model scenarios, `blocks_per_document` is the element count,
 `lines_per_block` is the point count for each freehand stroke, and
 `characters_per_line` is the target text-element length.

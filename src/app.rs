@@ -101,6 +101,7 @@ pub struct ScratchpadInit {
     pub keybindings: KeybindingConfig,
     pub editor_preferences: EditorPreferences,
     pub theme_preference: ThemePreference,
+    pub focus_editor: bool,
 }
 
 impl Scratchpad {
@@ -113,6 +114,7 @@ impl Scratchpad {
             keybindings,
             editor_preferences,
             theme_preference,
+            focus_editor,
         } = init;
         Self::detect_automatic_syntaxes(&mut blocks);
         let initial_line_height = cx.theme().mono_font_size * 1.4;
@@ -252,8 +254,10 @@ impl Scratchpad {
             }),
         ];
 
-        let focus_handle = editor.focus_handle(cx);
-        window.defer(cx, move |window, cx| focus_handle.focus(window, cx));
+        if focus_editor {
+            let focus_handle = editor.focus_handle(cx);
+            window.defer(cx, move |window, cx| focus_handle.focus(window, cx));
+        }
 
         let mut scratchpad = Self {
             editor,

@@ -97,6 +97,7 @@ fn run_app() -> Result<()> {
                             keybindings: keybindings_for_window,
                             editor_preferences: editor_preferences_for_window,
                             theme_preference: theme_preference_for_window,
+                            focus_editor: true,
                         },
                         window,
                         cx,
