@@ -24,6 +24,8 @@ pub enum StoreError {
     MissingDataDirectory,
     #[error("could not create the application data directory")]
     CreateDataDirectory(#[source] std::io::Error),
+    #[error("could not create the Whiteboard image directory")]
+    CreateWhiteboardImageDirectory(#[source] std::io::Error),
     #[error("could not migrate the legacy Scratchpad database")]
     MigrateLegacyDatabase(#[source] std::io::Error),
     #[error("SQLite operation failed")]
@@ -95,6 +97,13 @@ impl Store {
         )?;
         migrate_legacy_keybinding_ids(&connection)?;
         Ok(store)
+    }
+
+    pub(crate) fn whiteboard_images_dir(&self) -> Result<PathBuf, StoreError> {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let path = parent.join("whiteboard-images");
+        fs::create_dir_all(&path).map_err(StoreError::CreateWhiteboardImageDirectory)?;
+        Ok(path)
     }
 
     #[cfg(test)]

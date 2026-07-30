@@ -1400,6 +1400,23 @@ impl WhiteboardView {
         cx.notify();
     }
 
+    /// Notify the host after one or more scene mutations made through host-facing
+    /// placement methods such as [`add_image_at`].
+    pub fn notify_scene_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dirty = true;
+        self.flush(window, cx);
+    }
+
+    /// World-space center of the currently visible canvas.
+    pub fn viewport_center_world(&self) -> (f32, f32) {
+        let bounds = self.bounds.get();
+        let zoom = self.scene.camera.zoom.max(MIN_ZOOM);
+        (
+            self.scene.camera.x + f32::from(bounds.size.width) / zoom / 2.0,
+            self.scene.camera.y + f32::from(bounds.size.height) / zoom / 2.0,
+        )
+    }
+
     /// Insert a native mind-map seed built from whiteboard round-rect nodes and
     /// anchored arrows. This stays entirely inside the whiteboard scene model, so
     /// selection, movement, text editing, IME, and connector-follow all reuse the

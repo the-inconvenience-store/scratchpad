@@ -1,9 +1,15 @@
-use std::rc::Rc;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EntityId, Focusable as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Styled as _, Window,
-    div,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EntityId, Focusable as _,
+    Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _,
+    PathPromptOptions, Pixels, Styled as _, Window, div,
 };
 use gpui_component::input::{Copy, Cut, Paste, Redo, Undo};
 use gpui_component::{ActiveTheme as _, RopeExt as _, Theme};
@@ -17,6 +23,105 @@ use crate::{
     keybinds::{WhiteboardAction, WhiteboardBinding},
     model::BlockKind,
 };
+
+static IMAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct ImportedImage {
+    src: String,
+    width: f32,
+    height: f32,
+}
+
+fn import_image_file(path: &Path, images_dir: &Path) -> Option<ImportedImage> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let (width, height) = if extension == "svg" {
+        (512, 512)
+    } else {
+        image::image_dimensions(path).ok()?
+    };
+    let destination = unique_image_path(images_dir, &extension);
+    fs::copy(path, &destination).ok()?;
+    Some(ImportedImage {
+        src: destination.to_string_lossy().into_owned(),
+        width: width as f32,
+        height: height as f32,
+    })
+}
+
+fn import_clipboard_image(image: &Image, images_dir: &Path) -> Option<ImportedImage> {
+    let extension = match image.format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Ico => "ico",
+        ImageFormat::Pnm => "pnm",
+    };
+    let destination = unique_image_path(images_dir, extension);
+    fs::write(&destination, &image.bytes).ok()?;
+    let (width, height) = if image.format == ImageFormat::Svg {
+        (512, 512)
+    } else {
+        image::image_dimensions(&destination).ok()?
+    };
+    Some(ImportedImage {
+        src: destination.to_string_lossy().into_owned(),
+        width: width as f32,
+        height: height as f32,
+    })
+}
+
+fn unique_image_path(images_dir: &Path, extension: &str) -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let sequence = IMAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    images_dir.join(format!("{timestamp}-{sequence}.{extension}"))
+}
+
+fn add_imported_images<'a>(
+    board: &mut WhiteboardView,
+    paths: impl Iterator<Item = &'a PathBuf>,
+    images_dir: &Path,
+    x: f32,
+    y: f32,
+    cx: &mut Context<WhiteboardView>,
+) -> bool {
+    let mut offset = 0.0;
+    for path in paths {
+        if let Some(image) = import_image_file(path, images_dir) {
+            board.add_image_at(
+                image.src,
+                image.width,
+                image.height,
+                x + offset,
+                y + offset,
+                cx,
+            );
+            offset += 24.0;
+        }
+    }
+    offset > 0.0
+}
+
+fn place_imported_images<'a>(
+    board: &Entity<WhiteboardView>,
+    paths: impl Iterator<Item = &'a PathBuf>,
+    images_dir: &Path,
+    x: f32,
+    y: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    board.update(cx, |board, cx| {
+        if add_imported_images(board, paths, images_dir, x, y, cx) {
+            board.notify_scene_changed(window, cx);
+        }
+    });
+}
 
 pub(crate) fn style_from_theme(theme: &Theme) -> WhiteboardStyle {
     WhiteboardStyle {
@@ -43,6 +148,7 @@ impl Scratchpad {
         let parent = cx.entity().downgrade();
         let style = self.whiteboard_style_fn();
         let preview_size = self.whiteboard_preview_size();
+        let images_dir = self.store.whiteboard_images_dir().ok();
         self.whiteboards.clear();
         self.whiteboard_thumbnails.clear();
 
@@ -57,6 +163,9 @@ impl Scratchpad {
             let board_style = style.clone();
             let board = cx.new(|cx| WhiteboardView::new(scene.clone(), board_style, cx));
             let board_id = board.entity_id();
+            let board_for_callbacks = board.clone();
+            let callback_images_dir = images_dir.clone();
+            let picker_parent = parent.clone();
             board.update(cx, |board, _| {
                 board.set_native_shortcuts_enabled(false);
                 let parent = parent.clone();
@@ -71,6 +180,55 @@ impl Scratchpad {
                 board.set_on_paste(Rc::new(|_, cx| {
                     cx.read_from_clipboard().and_then(|item| item.text())
                 }));
+                board.set_on_image(Rc::new(|src, _, _, _| {
+                    let path = PathBuf::from(src);
+                    path.is_file().then(|| path.into())
+                }));
+                if let Some(images_dir) = callback_images_dir {
+                    let dropped_board = board_for_callbacks.clone();
+                    let dropped_dir = images_dir.clone();
+                    board.set_on_drop_files(Rc::new(move |paths, x, y, window, cx| {
+                        place_imported_images(
+                            &dropped_board,
+                            paths.iter(),
+                            &dropped_dir,
+                            x,
+                            y,
+                            window,
+                            cx,
+                        );
+                    }));
+
+                    let picked_board = board_for_callbacks.clone();
+                    board.set_on_place_image(Rc::new(move |x, y, window, cx| {
+                        let receiver = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: true,
+                            prompt: Some("Add Images".into()),
+                        });
+                        let picked_board = picked_board.clone();
+                        let images_dir = images_dir.clone();
+                        let picker_parent = picker_parent.clone();
+                        window
+                            .spawn(cx, async move |cx| {
+                                let paths = match receiver.await {
+                                    Ok(Ok(Some(paths))) => paths,
+                                    _ => return,
+                                };
+                                let scene_json = picked_board.update(cx, |board, cx| {
+                                    add_imported_images(board, paths.iter(), &images_dir, x, y, cx)
+                                        .then(|| board.scene().to_json())
+                                });
+                                if let Some(scene_json) = scene_json {
+                                    let _ = picker_parent.update(cx, |scratchpad, cx| {
+                                        scratchpad.whiteboard_changed(board_id, scene_json, cx);
+                                    });
+                                }
+                            })
+                            .detach();
+                    }));
+                }
             });
 
             let snapshot = LocalThumbnailSnapshot::for_scene_all_content(
@@ -310,7 +468,56 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.run_standard_whiteboard_command(WhiteboardCommand::Paste, window, cx);
+        let Some(board) = self.active_whiteboard() else {
+            return;
+        };
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(images_dir) = self.store.whiteboard_images_dir().ok() else {
+            self.run_standard_whiteboard_command(WhiteboardCommand::Paste, window, cx);
+            return;
+        };
+        let mut clipboard_images = Vec::new();
+        let mut external_paths = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    if let Some(image) = import_clipboard_image(image, &images_dir) {
+                        clipboard_images.push(image);
+                    }
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    external_paths.extend_from_slice(paths.paths());
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        if clipboard_images.is_empty() && external_paths.is_empty() {
+            self.run_standard_whiteboard_command(WhiteboardCommand::Paste, window, cx);
+            return;
+        }
+        board.update(cx, |board, cx| {
+            let (x, y) = board.viewport_center_world();
+            let mut offset = 0.0;
+            for image in clipboard_images {
+                board.add_image_at(
+                    image.src,
+                    image.width,
+                    image.height,
+                    x + offset,
+                    y + offset,
+                    cx,
+                );
+                offset += 24.0;
+            }
+            let changed_from_paths =
+                add_imported_images(board, external_paths.iter(), &images_dir, x + offset, y, cx);
+            if offset > 0.0 || changed_from_paths {
+                board.notify_scene_changed(window, cx);
+            }
+        });
+        cx.stop_propagation();
     }
 
     pub(crate) fn run_standard_whiteboard_command(

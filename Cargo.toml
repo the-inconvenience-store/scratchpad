@@ -21,6 +21,7 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["fo
 gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "f07891005fd9db2daace3fe6a1f1e4b57e70e96c", features = ["tree-sitter-languages"] }
 gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "f07891005fd9db2daace3fe6a1f1e4b57e70e96c" }
 gpui-whiteboard = { path = "crates/gpui-whiteboard" }
+image = "0.25"
 lsp-types = "0.97"
 os-spellcheck = { git = "https://github.com/packetThrower/zorite", package = "os-spellcheck" }
 numbat-exchange-rates = { version = "0.6.0", features = ["fetch-exchangerates"] }
