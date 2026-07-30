@@ -12,8 +12,8 @@ use std::{
 
 use gpui::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EntityId, Focusable as _,
-    Image, ImageFormat, ImageSource, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, PathPromptOptions, Pixels, Styled as _, Window, div,
+    Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, PathPromptOptions, Pixels, Styled as _, Window, div,
 };
 use gpui_component::input::{Copy, Cut, Paste, Redo, Undo};
 use gpui_component::{ActiveTheme as _, RopeExt as _, Theme};
@@ -489,34 +489,58 @@ impl Scratchpad {
         previews
     }
 
-    pub(crate) fn enter_whiteboard_from_double_click(
+    pub(crate) fn render_whiteboard_hit_areas(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let editor = self.editor.read(cx);
+        let line_height = editor.line_height().unwrap_or(Pixels::from(18.0));
+        let parent = cx.entity().downgrade();
+        let mut hit_areas = Vec::new();
+
+        for (index, (block, layout)) in self.blocks.iter().zip(&self.block_layouts).enumerate() {
+            if block.kind != BlockKind::Whiteboard {
+                continue;
+            }
+            let line_start = editor.text().line_start_offset(layout.start_row);
+            let line_end = editor.text().line_end_offset(layout.start_row);
+            let Some(bounds) = editor.range_to_bounds(&(line_start..line_end)) else {
+                continue;
+            };
+            let parent = parent.clone();
+            hit_areas.push(
+                div()
+                    .id(("whiteboard-preview-hit-area", index))
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(bounds.origin.y - SCRATCHPAD_TITLE_BAR_HEIGHT)
+                    .h(line_height * layout.row_count as f32)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let _ = parent.update(cx, |scratchpad, cx| {
+                            scratchpad.enter_whiteboard_edit_mode(index, window, cx);
+                        });
+                    })
+                    .into_any_element(),
+            );
+        }
+        hit_areas
+    }
+
+    fn enter_whiteboard_edit_mode(
         &mut self,
-        event: &MouseDownEvent,
+        index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.button != MouseButton::Left || event.click_count != 2 {
+        if self
+            .blocks
+            .get(index)
+            .is_none_or(|block| block.kind != BlockKind::Whiteboard)
+        {
             return;
         }
-        let editor = self.editor.read(cx);
-        let Some(index) =
-            self.blocks
-                .iter()
-                .zip(&self.block_layouts)
-                .position(|(block, layout)| {
-                    if block.kind != BlockKind::Whiteboard {
-                        return false;
-                    }
-                    let start = editor.text().line_start_offset(layout.start_row);
-                    let end_row = layout.start_row + layout.row_count.saturating_sub(1);
-                    let end = editor.text().line_end_offset(end_row);
-                    editor.range_to_bounds(&(start..end)).is_some_and(|bounds| {
-                        event.position.y >= bounds.origin.y && event.position.y <= bounds.bottom()
-                    })
-                })
-        else {
-            return;
-        };
         let Some(board) = self.whiteboards.get(index).and_then(Option::as_ref) else {
             return;
         };

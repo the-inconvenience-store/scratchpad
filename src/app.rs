@@ -548,6 +548,7 @@ impl Render for Scratchpad {
             self.line_number_gutter_layout(window, cx);
         let (backgrounds, line_numbers) = self.visible_block_rows(line_number_gutter_width, cx);
         let whiteboard_previews = self.render_whiteboard_previews(cx);
+        let whiteboard_hit_areas = self.render_whiteboard_hit_areas(cx);
         let active_block_index = block_index_at(&self.block_layouts, self.editor.read(cx).cursor())
             .unwrap_or_else(|| self.blocks.len().saturating_sub(1));
         let footer = self.render_footer(active_block_index, cx);
@@ -571,10 +572,6 @@ impl Render for Scratchpad {
                 .min_h_0()
                 .overflow_hidden()
                 .on_mouse_move(cx.listener(Self::repaint_editor_after_hover_delay))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(Self::enter_whiteboard_from_double_click),
-                )
                 .children(backgrounds)
                 .children(whiteboard_previews)
                 .child(
@@ -587,6 +584,7 @@ impl Render for Scratchpad {
                         .h_full(),
                 )
                 .children(line_numbers)
+                .children(whiteboard_hit_areas)
                 .child(footer)
                 .into_any_element()
         };
