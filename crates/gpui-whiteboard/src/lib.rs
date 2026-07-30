@@ -40,7 +40,7 @@ pub use font::Font;
 use geometry::*;
 use input::WhiteboardInputElement;
 use paint::*;
-use render_perf::WorldViewport;
+use render_perf::{SceneSpatialIndex, WorldViewport};
 pub use scene::*;
 
 use gpui::{
@@ -775,6 +775,9 @@ pub struct WhiteboardView {
     /// repeatedly cloning strings and freehand point buffers when only camera
     /// or UI state changed.
     paint_kind_cache: HashMap<u64, Arc<ElementKind>>,
+    spatial_index: SceneSpatialIndex,
+    geometry_revision: u64,
+    indexed_geometry_revision: u64,
     tool: Tool,
     temporary_pan: TemporaryPan,
     temporary_pan_keystroke: Keystroke,
@@ -948,6 +951,9 @@ impl WhiteboardView {
             text_layout_cache: HashMap::new(),
             label_layout_cache: HashMap::new(),
             paint_kind_cache: HashMap::new(),
+            spatial_index: SceneSpatialIndex::default(),
+            geometry_revision: 1,
+            indexed_geometry_revision: 0,
             tool: Tool::Pan,
             temporary_pan: TemporaryPan::default(),
             temporary_pan_keystroke: Keystroke {
@@ -1422,6 +1428,7 @@ impl WhiteboardView {
         self.font = font;
         self.text_layout_cache.clear();
         self.label_layout_cache.clear();
+        self.geometry_changed();
         cx.notify();
     }
 
@@ -1481,6 +1488,7 @@ impl WhiteboardView {
         });
         self.selected = vec![id];
         self.tool = Tool::Select;
+        self.geometry_changed();
         cx.notify();
     }
 
@@ -1525,12 +1533,14 @@ impl WhiteboardView {
         });
         self.selected = vec![id];
         self.tool = Tool::Select;
+        self.geometry_changed();
         cx.notify();
     }
 
     /// Notify the host after one or more scene mutations made through host-facing
     /// placement methods such as [`add_image_at`].
     pub fn notify_scene_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.geometry_changed();
         self.dirty = true;
         self.flush(window, cx);
     }
@@ -1755,6 +1765,7 @@ impl WhiteboardView {
 
         self.selected = vec![root_id];
         self.tool = Tool::Select;
+        self.geometry_changed();
         cx.notify();
     }
 
@@ -1962,6 +1973,7 @@ impl WhiteboardView {
 
         self.selected = vec![process_id];
         self.tool = Tool::Select;
+        self.geometry_changed();
         cx.notify();
     }
 
@@ -2353,6 +2365,7 @@ impl WhiteboardView {
         self.relayout_mindmap_subtree(root_id, &mut moved, zoom);
         self.sync_mindmap_links_for_root(root_id);
         self.sync_segment_anchors_for(&moved);
+        self.geometry_changed();
     }
 
     fn bump_mindmap_sibling_orders(&mut self, parent: u64, side: MindMapSide, from_order: usize) {
@@ -2634,6 +2647,18 @@ impl WhiteboardView {
         )
     }
 
+    fn geometry_changed(&mut self) {
+        self.geometry_revision = self.geometry_revision.wrapping_add(1);
+    }
+
+    fn visible_element_indices(&mut self, viewport: Option<WorldViewport>) -> Vec<usize> {
+        if self.indexed_geometry_revision != self.geometry_revision {
+            self.spatial_index.rebuild(&self.scene);
+            self.indexed_geometry_revision = self.geometry_revision;
+        }
+        self.spatial_index.visible_indices(viewport)
+    }
+
     fn thumbnail_spec_from_bbox(
         &self,
         anchor_element_id: Option<u64>,
@@ -2876,6 +2901,7 @@ impl WhiteboardView {
         if let Some(prev) = self.history.pop() {
             self.redo.push(std::mem::replace(&mut self.scene, prev));
             self.selected.clear();
+            self.geometry_changed();
             self.dirty = true;
             cx.notify();
             self.flush(window, cx);
@@ -2887,6 +2913,7 @@ impl WhiteboardView {
         if let Some(next) = self.redo.pop() {
             self.history.push(std::mem::replace(&mut self.scene, next));
             self.selected.clear();
+            self.geometry_changed();
             self.dirty = true;
             cx.notify();
             self.flush(window, cx);
@@ -2902,6 +2929,7 @@ impl WhiteboardView {
         let gone = std::mem::take(&mut self.selected);
         self.scene.elements.retain(|e| !gone.contains(&e.id));
         self.editing = None;
+        self.geometry_changed();
         self.dirty = true;
         cx.notify();
         self.flush(window, cx);
@@ -2947,6 +2975,7 @@ impl WhiteboardView {
             self.history.pop(); // nothing moved — drop the speculative snapshot
             return;
         }
+        self.geometry_changed();
         self.dirty = true;
         cx.notify();
         self.flush(window, cx);
@@ -3048,6 +3077,7 @@ impl WhiteboardView {
         }
         self.selected = new_ids;
         self.tool = Tool::Select;
+        self.geometry_changed();
         self.dirty = true;
         self.flush(window, cx);
         cx.notify();
@@ -3240,6 +3270,7 @@ impl WhiteboardView {
                     set_kind_width(&mut e.kind, w / zoom);
                 }
             }
+            self.geometry_changed();
             self.dirty = true;
         }
         cx.notify();
@@ -3958,6 +3989,7 @@ impl WhiteboardView {
                 });
                 self.selected = vec![id];
                 self.begin_text_edit(id, 0, window, cx);
+                self.geometry_changed();
                 self.dirty = true;
                 cx.notify();
             }
@@ -4272,6 +4304,7 @@ impl WhiteboardView {
                     self.selected = vec![id];
                     self.focus.focus(window, cx);
                 }
+                self.geometry_changed();
                 self.dirty = true;
             }
             cx.notify();
@@ -4484,6 +4517,7 @@ impl WhiteboardView {
                 }
             }
             self.sync_segment_anchors_for(&sel);
+            self.geometry_changed();
             rot.applied += delta;
             self.rotating = Some(rot);
             cx.notify();
@@ -4522,6 +4556,7 @@ impl WhiteboardView {
             }
             let changed: Vec<u64> = gr.orig.iter().map(|(id, _)| *id).collect();
             self.sync_segment_anchors_for(&changed);
+            self.geometry_changed();
             self.group_resizing = Some(gr);
             cx.notify();
             return;
@@ -4577,6 +4612,7 @@ impl WhiteboardView {
                 }
             }
             self.sync_segment_anchors_for(&[id]);
+            self.geometry_changed();
             cx.notify();
             return;
         }
@@ -4629,6 +4665,7 @@ impl WhiteboardView {
             } else {
                 self.hovered_connector = None;
             }
+            self.geometry_changed();
             cx.notify();
             return;
         }
@@ -4672,6 +4709,7 @@ impl WhiteboardView {
                     }
                 }
                 self.sync_segment_anchors_for(&sel);
+                self.geometry_changed();
                 cx.notify();
             }
             return;
@@ -4863,6 +4901,7 @@ impl WhiteboardView {
             self.caret = s + ins.len();
             self.sel_anchor = self.caret;
             self.marked_range = None;
+            self.geometry_changed();
             self.dirty = true;
             cx.notify();
             self.flush(window, cx);
@@ -4999,6 +5038,7 @@ impl WhiteboardView {
         if s < e {
             if let Some(el) = self.scene.elements.iter_mut().find(|el| el.id == id) {
                 el.styles = toggle_format(&el.styles, s, e, format);
+                self.geometry_changed();
                 self.dirty = true;
             }
         } else {
@@ -5020,6 +5060,7 @@ impl WhiteboardView {
         if s < e {
             if let Some(el) = self.scene.elements.iter_mut().find(|el| el.id == id) {
                 el.styles = toggle_highlight(&el.styles, s, e, color);
+                self.geometry_changed();
                 self.dirty = true;
             }
         } else {
@@ -5358,6 +5399,7 @@ impl WhiteboardView {
         self.scene.elements.retain(|e| {
             e.id != id || !matches!(&e.kind, ElementKind::Text(t) if t.content.trim().is_empty())
         });
+        self.geometry_changed();
         self.dirty = true;
         cx.notify();
         self.flush(window, cx);
@@ -5686,6 +5728,7 @@ impl Render for BoardThumbnailView {
                     None,
                     None,
                     None,
+                    None,
                     Some(&mut self.paint_kind_cache),
                 );
                 (cam, layers)
@@ -5706,6 +5749,7 @@ impl Render for BoardThumbnailView {
                         grid,
                         panel,
                         Some(&image_sources),
+                        None,
                         None,
                         None,
                         None,
@@ -5944,13 +5988,10 @@ impl WhiteboardView {
         let camera = self.scene.camera;
         let bounds_cell = self.bounds.clone();
         let render_viewport = self.render_viewport(Some(window.viewport_size()));
-        let visible_element_ids = self
-            .scene
-            .elements
+        let visible_element_indices = self.visible_element_indices(render_viewport);
+        let visible_element_ids = visible_element_indices
             .iter()
-            .filter(|element| {
-                render_viewport.is_none_or(|viewport| viewport.intersects(bbox(&element.kind)))
-            })
+            .filter_map(|index| self.scene.elements.get(*index))
             .map(|element| element.id)
             .collect::<HashSet<_>>();
         self.text_layout_cache
@@ -5973,7 +6014,8 @@ impl WhiteboardView {
             grid,
             panel,
             Some(&image_sources),
-            render_viewport,
+            None,
+            Some(&visible_element_indices),
             Some(&mut self.text_layout_cache),
             Some(&mut self.label_layout_cache),
             Some(&mut self.paint_kind_cache),
@@ -6041,13 +6083,10 @@ impl Render for WhiteboardView {
         let bounds_cell = self.bounds.clone();
         let board_bounds = self.bounds.get();
         let render_viewport = self.render_viewport(Some(window.viewport_size()));
-        let visible_element_ids = self
-            .scene
-            .elements
+        let visible_element_indices = self.visible_element_indices(render_viewport);
+        let visible_element_ids = visible_element_indices
             .iter()
-            .filter(|element| {
-                render_viewport.is_none_or(|viewport| viewport.intersects(bbox(&element.kind)))
-            })
+            .filter_map(|index| self.scene.elements.get(*index))
             .map(|element| element.id)
             .collect::<HashSet<_>>();
         self.text_layout_cache
@@ -6103,10 +6142,11 @@ impl Render for WhiteboardView {
         let mut layers: Vec<Layer> = Vec::new();
         let mut band: Vec<ElemPaint> = Vec::new();
         let transient_text_styles = &self.scene.transient_text_styles;
-        for e in self.scene.elements.iter_mut() {
-            if !visible_element_ids.contains(&e.id) {
+        let mut measured_geometry_changed = false;
+        for element_index in visible_element_indices {
+            let Some(e) = self.scene.elements.get_mut(element_index) else {
                 continue;
-            }
+            };
             let id = e.id;
             let stroke = e.stroke.map_or(ink, u32_to_hsla);
             let fill = e.fill.map(u32_to_hsla);
@@ -6246,8 +6286,11 @@ impl Render for WhiteboardView {
                                 styles,
                             )
                         };
-                        t.measured_w = layout.width;
-                        t.measured_h = layout.height;
+                        if t.measured_w != layout.width || t.measured_h != layout.height {
+                            t.measured_w = layout.width;
+                            t.measured_h = layout.height;
+                            measured_geometry_changed = true;
+                        }
                         // While editing: the caret at its byte offset and the
                         // selection rects (both text-local).
                         let active = editing == Some(id);
@@ -6349,6 +6392,9 @@ impl Render for WhiteboardView {
         }
         if !band.is_empty() {
             layers.push(Layer::Band(band));
+        }
+        if measured_geometry_changed {
+            self.geometry_changed();
         }
 
         // The in-progress element previews in the current active color / fill.

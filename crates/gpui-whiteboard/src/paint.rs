@@ -198,6 +198,7 @@ pub(crate) fn build_thumbnail_layers(
     panel: Hsla,
     image_sources: Option<&HashMap<u64, gpui::ImageSource>>,
     viewport: Option<WorldViewport>,
+    element_indices: Option<&[usize]>,
     mut text_layout_cache: Option<&mut HashMap<u64, CachedTextLayout>>,
     mut label_layout_cache: Option<&mut HashMap<u64, CachedLabelLayout>>,
     mut paint_kind_cache: Option<&mut HashMap<u64, Arc<ElementKind>>>,
@@ -205,7 +206,18 @@ pub(crate) fn build_thumbnail_layers(
     let mindmap_connector_styles = mindmap_connector_styles(scene, None);
     let mut layers: Vec<Layer> = Vec::new();
     let mut band: Vec<ElemPaint> = Vec::new();
-    for e in &scene.elements {
+    let all_indices;
+    let element_indices = match element_indices {
+        Some(indices) => indices,
+        None => {
+            all_indices = (0..scene.elements.len()).collect::<Vec<_>>();
+            &all_indices
+        }
+    };
+    for &element_index in element_indices {
+        let Some(e) = scene.elements.get(element_index) else {
+            continue;
+        };
         if viewport.is_some_and(|viewport| !viewport.intersects(bbox(&e.kind))) {
             continue;
         }
