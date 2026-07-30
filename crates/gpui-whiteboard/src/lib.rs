@@ -166,6 +166,7 @@ pub enum Tool {
 /// keybindings instead of using the board's built-in shortcut map.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WhiteboardCommand {
+    AcceptInlineCompletion,
     DeleteSelection,
     SelectAll,
     Deselect,
@@ -1115,13 +1116,16 @@ impl WhiteboardView {
         cx: &mut Context<Self>,
     ) {
         match command {
+            WhiteboardCommand::AcceptInlineCompletion => {
+                self.accept_inline_text_completion(window, cx);
+            }
             WhiteboardCommand::DeleteSelection => {
                 if let Some(id) = self.editing {
                     if let Some(content) = self.editing_content() {
                         if let Some((start, end)) =
                             backward_delete_range(&content, self.caret, self.sel_anchor)
                         {
-                            self.replace_range(id, start, end, "", cx);
+                            self.replace_range(id, start, end, "", window, cx);
                         }
                     } else {
                         self.editing = None;
@@ -1160,14 +1164,14 @@ impl WhiteboardView {
             WhiteboardCommand::Redo => self.redo(window, cx),
             WhiteboardCommand::Copy => {
                 if self.editing.is_some() {
-                    self.copy_text_selection(false, cx);
+                    self.copy_text_selection(false, window, cx);
                 } else {
                     self.copy_selection(window, cx);
                 }
             }
             WhiteboardCommand::Cut => {
                 if self.editing.is_some() {
-                    self.copy_text_selection(true, cx);
+                    self.copy_text_selection(true, window, cx);
                 } else if self.copy_selection(window, cx) {
                     self.delete_selected(window, cx);
                 }
@@ -1175,7 +1179,7 @@ impl WhiteboardView {
             WhiteboardCommand::Paste => {
                 if let Some(id) = self.editing {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.replace_selection(id, &text, cx);
+                        self.replace_selection(id, &text, window, cx);
                     }
                 } else {
                     self.try_paste(window, cx);
@@ -1193,15 +1197,19 @@ impl WhiteboardView {
             WhiteboardCommand::SendToBack => {
                 self.reorder_selection(ZOrder::ToBack, window, cx);
             }
-            WhiteboardCommand::Bold => self.apply_format(Format::Bold, cx),
-            WhiteboardCommand::Italic => self.apply_format(Format::Italic, cx),
-            WhiteboardCommand::Underline => self.apply_format(Format::Underline, cx),
-            WhiteboardCommand::Strikethrough => self.apply_format(Format::Strike, cx),
-            WhiteboardCommand::Highlight => self.apply_highlight(HIGHLIGHT_DEFAULT, cx),
+            WhiteboardCommand::Bold => self.apply_format(Format::Bold, window, cx),
+            WhiteboardCommand::Italic => self.apply_format(Format::Italic, window, cx),
+            WhiteboardCommand::Underline => self.apply_format(Format::Underline, window, cx),
+            WhiteboardCommand::Strikethrough => {
+                self.apply_format(Format::Strike, window, cx);
+            }
+            WhiteboardCommand::Highlight => {
+                self.apply_highlight(HIGHLIGHT_DEFAULT, window, cx);
+            }
         }
     }
 
-    fn copy_text_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+    fn copy_text_selection(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.editing else {
             return;
         };
@@ -1216,7 +1224,7 @@ impl WhiteboardView {
             content[start..end].to_owned(),
         ));
         if cut {
-            self.replace_range(id, start, end, "", cx);
+            self.replace_range(id, start, end, "", window, cx);
         }
     }
 
@@ -4804,7 +4812,15 @@ impl WhiteboardView {
 
     /// Replace the editing text's `[s, e)` with `ins`, landing the caret just after
     /// it (collapsed). The single mutation point for typing, deletion, and paste.
-    fn replace_range(&mut self, id: u64, s: usize, e: usize, ins: &str, cx: &mut Context<Self>) {
+    fn replace_range(
+        &mut self,
+        id: u64,
+        s: usize,
+        e: usize,
+        ins: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pending = self.pending_style;
         let Some(el) = self.scene.elements.iter_mut().find(|el| el.id == id) else {
             return;
@@ -4832,13 +4848,20 @@ impl WhiteboardView {
             self.marked_range = None;
             self.dirty = true;
             cx.notify();
+            self.flush(window, cx);
         }
     }
 
     /// Replace the current selection (or insert at the caret) with `ins`.
-    fn replace_selection(&mut self, id: u64, ins: &str, cx: &mut Context<Self>) {
+    fn replace_selection(
+        &mut self,
+        id: u64,
+        ins: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (s, e) = self.sel_range();
-        self.replace_range(id, s, e, ins, cx);
+        self.replace_range(id, s, e, ins, window, cx);
     }
 
     fn editing_content(&self) -> Option<String> {
@@ -4895,13 +4918,21 @@ impl WhiteboardView {
         new_text: &str,
         selected_range_relative: Option<Range<usize>>,
         mark_inserted_text: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.editing else {
             return;
         };
         let insert_start = visible_range.start;
-        self.replace_range(id, visible_range.start, visible_range.end, new_text, cx);
+        self.replace_range(
+            id,
+            visible_range.start,
+            visible_range.end,
+            new_text,
+            window,
+            cx,
+        );
 
         self.marked_range = if mark_inserted_text && !new_text.is_empty() {
             Some(insert_start..insert_start + new_text.len())
@@ -4943,7 +4974,7 @@ impl WhiteboardView {
 
     /// Toggle a boolean format over the selection while editing text; with a
     /// collapsed caret, arm a pending toggle for the next typed text instead.
-    fn apply_format(&mut self, format: Format, cx: &mut Context<Self>) {
+    fn apply_format(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.editing else {
             return;
         };
@@ -4960,10 +4991,11 @@ impl WhiteboardView {
             self.pending_style = Some(p);
         }
         cx.notify();
+        self.flush(window, cx);
     }
 
     /// Like [`apply_format`](Self::apply_format) for the highlight color.
-    fn apply_highlight(&mut self, color: u32, cx: &mut Context<Self>) {
+    fn apply_highlight(&mut self, color: u32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.editing else {
             return;
         };
@@ -4979,6 +5011,7 @@ impl WhiteboardView {
             self.pending_style = Some(p);
         }
         cx.notify();
+        self.flush(window, cx);
     }
 
     /// The formatting menu panel — a ✓-marked toggle per format — shared by the
@@ -5020,24 +5053,29 @@ impl WhiteboardView {
             .border_color(grid)
             .flex()
             .flex_col()
+            .child(frow("wb-fmt-bold", "Bold", "⌘B", st.bold).on_click(
+                cx.listener(|this, _ev, window, cx| this.apply_format(Format::Bold, window, cx)),
+            ))
             .child(
-                frow("wb-fmt-bold", "Bold", "⌘B", st.bold)
-                    .on_click(cx.listener(|this, _ev, _w, cx| this.apply_format(Format::Bold, cx))),
+                frow("wb-fmt-italic", "Italic", "⌘I", st.italic).on_click(cx.listener(
+                    |this, _ev, window, cx| {
+                        this.apply_format(Format::Italic, window, cx);
+                    },
+                )),
             )
             .child(
-                frow("wb-fmt-italic", "Italic", "⌘I", st.italic).on_click(
-                    cx.listener(|this, _ev, _w, cx| this.apply_format(Format::Italic, cx)),
-                ),
+                frow("wb-fmt-underline", "Underline", "⌘U", st.underline).on_click(cx.listener(
+                    |this, _ev, window, cx| {
+                        this.apply_format(Format::Underline, window, cx);
+                    },
+                )),
             )
             .child(
-                frow("wb-fmt-underline", "Underline", "⌘U", st.underline).on_click(
-                    cx.listener(|this, _ev, _w, cx| this.apply_format(Format::Underline, cx)),
-                ),
-            )
-            .child(
-                frow("wb-fmt-strike", "Strikethrough", "⇧⌘X", st.strike).on_click(
-                    cx.listener(|this, _ev, _w, cx| this.apply_format(Format::Strike, cx)),
-                ),
+                frow("wb-fmt-strike", "Strikethrough", "⇧⌘X", st.strike).on_click(cx.listener(
+                    |this, _ev, window, cx| {
+                        this.apply_format(Format::Strike, window, cx);
+                    },
+                )),
             )
             .child(
                 frow(
@@ -5046,9 +5084,9 @@ impl WhiteboardView {
                     "⇧⌘H",
                     st.highlight.is_some(),
                 )
-                .on_click(
-                    cx.listener(|this, _ev, _w, cx| this.apply_highlight(HIGHLIGHT_DEFAULT, cx)),
-                ),
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.apply_highlight(HIGHLIGHT_DEFAULT, window, cx);
+                })),
             )
     }
 
@@ -5099,11 +5137,11 @@ impl WhiteboardView {
                     self.caret = content.len();
                     cx.notify();
                 }
-                "b" => self.apply_format(Format::Bold, cx),
-                "i" => self.apply_format(Format::Italic, cx),
-                "u" => self.apply_format(Format::Underline, cx),
-                "x" if shift => self.apply_format(Format::Strike, cx),
-                "h" if shift => self.apply_highlight(HIGHLIGHT_DEFAULT, cx),
+                "b" => self.apply_format(Format::Bold, window, cx),
+                "i" => self.apply_format(Format::Italic, window, cx),
+                "u" => self.apply_format(Format::Underline, window, cx),
+                "x" if shift => self.apply_format(Format::Strike, window, cx),
+                "h" if shift => self.apply_highlight(HIGHLIGHT_DEFAULT, window, cx),
                 "c" | "x" => {
                     let (s, e) = self.sel_range();
                     if s < e {
@@ -5111,13 +5149,13 @@ impl WhiteboardView {
                             content[s..e].into(),
                         ));
                         if ks.key == "x" {
-                            self.replace_range(id, s, e, "", cx);
+                            self.replace_range(id, s, e, "", window, cx);
                         }
                     }
                 }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.replace_selection(id, &text, cx);
+                        self.replace_selection(id, &text, window, cx);
                     }
                 }
                 _ => cx.propagate(), // ⌘Z / ⌘W / … belong to the host
@@ -5125,18 +5163,8 @@ impl WhiteboardView {
             return;
         }
 
-        if ks.key == "tab" && self.is_mindmap_node(id) {
-            self.commit_text(window, cx);
-            self.add_mindmap_relative(id, false, window, cx);
-            return;
-        }
-        if ks.key == "tab"
-            && let Some(completion) = self
-                .on_inline_text_completion
-                .clone()
-                .and_then(|provider| provider(&content, self.caret, cx))
-        {
-            self.replace_selection(id, &completion, cx);
+        if ks.key == "tab" {
+            self.accept_inline_text_completion(window, cx);
             return;
         }
         if ks.key == "enter" && self.is_mindmap_node(id) {
@@ -5178,19 +5206,25 @@ impl WhiteboardView {
                 if let Some((start, end)) =
                     backward_delete_range(&content, self.caret, self.sel_anchor)
                 {
-                    self.replace_range(id, start, end, "", cx);
+                    self.replace_range(id, start, end, "", window, cx);
                 }
             }
             "delete" => {
                 let (s, e) = self.sel_range();
                 if s < e {
-                    self.replace_range(id, s, e, "", cx);
+                    self.replace_range(id, s, e, "", window, cx);
                 } else if self.caret < content.len() {
-                    self.replace_range(id, self.caret, caret_right(&content, self.caret), "", cx);
+                    self.replace_range(
+                        id,
+                        self.caret,
+                        caret_right(&content, self.caret),
+                        "",
+                        window,
+                        cx,
+                    );
                 }
             }
-            "enter" => self.replace_selection(id, "\n", cx),
-            "tab" => cx.propagate(),
+            "enter" => self.replace_selection(id, "\n", window, cx),
             _ => {
                 // Printable text is handled by GPUI's ElementInputHandler path.
                 // Inserting `key_char` here duplicates IME composition: pinyin is
@@ -5205,6 +5239,28 @@ impl WhiteboardView {
                 }
             }
         }
+    }
+
+    /// Accept the current host-provided completion. Without one, Tab remains
+    /// inside the active text element instead of escaping to the host focus ring.
+    fn accept_inline_text_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.editing else {
+            return;
+        };
+        if self.is_mindmap_node(id) {
+            self.commit_text(window, cx);
+            self.add_mindmap_relative(id, false, window, cx);
+            return;
+        }
+        let Some(content) = self.editing_content() else {
+            return;
+        };
+        let insertion = self
+            .on_inline_text_completion
+            .clone()
+            .and_then(|provider| provider(&content, self.caret, cx))
+            .unwrap_or_else(|| "\t".to_owned());
+        self.replace_selection(id, &insertion, window, cx);
     }
 
     /// Enter edit mode on text `id`, placing the caret at byte offset `at`.
@@ -5588,6 +5644,31 @@ fn backward_delete_range(
     }
 }
 
+fn text_with_inline_completion(
+    content: &str,
+    styles: &[StyleSpan],
+    caret: usize,
+    completion: &str,
+    color: u32,
+) -> (String, Vec<StyleSpan>) {
+    let caret = floor_boundary(content, caret);
+    let mut preview = String::with_capacity(content.len() + completion.len());
+    preview.push_str(&content[..caret]);
+    preview.push_str(completion);
+    preview.push_str(&content[caret..]);
+    let styles = splice_styles(
+        styles,
+        caret,
+        caret,
+        completion.len(),
+        RunStyle {
+            color: Some(color),
+            ..RunStyle::default()
+        },
+    );
+    (preview, styles)
+}
+
 /// Start of the line holding `at` (just past the previous '\n', else 0).
 fn line_start(content: &str, at: usize) -> usize {
     content[..at.min(content.len())]
@@ -5870,6 +5951,18 @@ impl Render for WhiteboardView {
         let font = self.font.clone();
         let editing = self.editing;
         let (caret_at, sel_anchor) = (self.caret, self.sel_anchor);
+        let inline_completion = if caret_at == sel_anchor && self.marked_range.is_none() {
+            editing.and_then(|id| {
+                let content = self.edit_target(id)?.content;
+                let completion = self
+                    .on_inline_text_completion
+                    .as_ref()
+                    .and_then(|provider| provider(&content, caret_at, cx))?;
+                (!completion.is_empty()).then_some((id, completion))
+            })
+        } else {
+            None
+        };
         // A translucent accent fills the selected glyphs (kept readable).
         let sel_fill = gpui::hsla(selection.h, selection.s, selection.l, 0.30);
         let mindmap_connector_styles: HashMap<u64, MindMapConnectorStyle> = self
@@ -5999,15 +6092,37 @@ impl Render for WhiteboardView {
                 // Canvas-drawn kinds: shapes / lines / pen / text.
                 kind => {
                     let text = if let ElementKind::Text(t) = kind {
-                        let layout = cached_text_layout(
-                            text_layout_cache,
-                            &font,
-                            id,
-                            &t.content,
-                            t.size,
-                            None,
-                            styles,
-                        );
+                        let layout = if let Some((_, completion)) = inline_completion
+                            .as_ref()
+                            .filter(|(editing_id, _)| *editing_id == id)
+                        {
+                            let (preview, preview_styles) = text_with_inline_completion(
+                                &t.content,
+                                styles,
+                                caret_at,
+                                completion,
+                                hsla_to_u32(text),
+                            );
+                            cached_text_layout(
+                                text_layout_cache,
+                                &font,
+                                id,
+                                &preview,
+                                t.size,
+                                None,
+                                &preview_styles,
+                            )
+                        } else {
+                            cached_text_layout(
+                                text_layout_cache,
+                                &font,
+                                id,
+                                &t.content,
+                                t.size,
+                                None,
+                                styles,
+                            )
+                        };
                         t.measured_w = layout.width;
                         t.measured_h = layout.height;
                         // While editing: the caret at its byte offset and the
@@ -8429,6 +8544,23 @@ mod tests {
         assert_eq!(backward_delete_range(text, 3, 3), Some((1, 3)));
         assert_eq!(backward_delete_range(text, 4, 1), Some((1, 4)));
         assert_eq!(backward_delete_range(text, 0, 0), None);
+    }
+
+    #[test]
+    fn inline_completion_preview_should_append_styled_text_without_mutating_content() {
+        let content = "hello * 3 =";
+        let (preview, styles) =
+            text_with_inline_completion(content, &[], content.len(), " 69", 0x808080ff);
+
+        assert_eq!(
+            (content, preview.as_str(), styles[0].start, styles[0].end),
+            (
+                "hello * 3 =",
+                "hello * 3 = 69",
+                content.len(),
+                content.len() + 3
+            )
+        );
     }
 
     #[test]

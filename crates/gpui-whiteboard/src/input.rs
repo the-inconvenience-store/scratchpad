@@ -54,7 +54,7 @@ impl EntityInputHandler for WhiteboardView {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(text) = self.editing_content() else {
@@ -68,7 +68,7 @@ impl EntityInputHandler for WhiteboardView {
                 let (start, end) = self.sel_range();
                 start..end
             });
-        self.replace_text_in_visible_range(visible_range, new_text, None, false, cx);
+        self.replace_text_in_visible_range(visible_range, new_text, None, false, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -76,7 +76,7 @@ impl EntityInputHandler for WhiteboardView {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(text) = self.editing_content() else {
@@ -100,6 +100,7 @@ impl EntityInputHandler for WhiteboardView {
             new_text,
             selected_range_relative,
             !new_text.is_empty(),
+            window,
             cx,
         );
     }

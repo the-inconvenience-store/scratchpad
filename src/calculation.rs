@@ -1026,6 +1026,14 @@ mod tests {
     }
 
     #[test]
+    fn whiteboard_suggestion_should_use_variables_from_the_same_text_element() {
+        let body = "hello = 23\nhello * 3 =";
+        let result = whiteboard_calculation_completion(body, body.len(), Arc::new(HashMap::new()));
+
+        assert_eq!(result.as_deref(), Some(" 69"));
+    }
+
+    #[test]
     fn suggestion_should_not_use_variables_from_another_block() {
         let blocks = vec![block("Price = 10", "text"), block("Price * 2 =", "text")];
         let document = encode_for_editor(&blocks, 1);

@@ -16,6 +16,7 @@ const INPUT_CONTEXT: &str = "Input";
 pub const WHITEBOARD_CONTEXT: &str = "Whiteboard";
 pub const WHITEBOARD_TEXT_EDITING_CONTEXT: &str = "Whiteboard whiteboard_text_editing";
 const WHITEBOARD_TOOL_CONTEXT: &str = "Whiteboard && !whiteboard_text_editing";
+const WHITEBOARD_TEXT_COMMAND_CONTEXT: &str = "Whiteboard && whiteboard_text_editing";
 
 actions!(
     scratchpad,
@@ -62,6 +63,7 @@ pub enum WhiteboardBinding {
     MindMap,
     Flowchart,
     Image,
+    AcceptInlineCompletion,
     DeleteSelection,
     BringForward,
     BringToFront,
@@ -334,6 +336,11 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
     whiteboard_definition!(Flowchart, "Whiteboard: Flowchart Tool", "Add a flowchart."),
     whiteboard_definition!(Image, "Whiteboard: Image Tool", "Place an image."),
     whiteboard_definition!(
+        AcceptInlineCompletion,
+        "Whiteboard: Accept Inline Completion",
+        "Accept an inline calculation or insert a tab while editing Whiteboard text."
+    ),
+    whiteboard_definition!(
         DeleteSelection,
         "Whiteboard: Delete Selection",
         "Delete selected Whiteboard elements."
@@ -516,6 +523,7 @@ impl WhiteboardBinding {
             Self::MindMap => "whiteboard_mind_map",
             Self::Flowchart => "whiteboard_flowchart",
             Self::Image => "whiteboard_image",
+            Self::AcceptInlineCompletion => "whiteboard_accept_inline_completion",
             Self::DeleteSelection => "whiteboard_delete_selection",
             Self::BringForward => "whiteboard_bring_forward",
             Self::BringToFront => "whiteboard_bring_to_front",
@@ -548,6 +556,7 @@ impl WhiteboardBinding {
             Self::MindMap => "m",
             Self::Flowchart => "f",
             Self::Image => "i",
+            Self::AcceptInlineCompletion => "tab",
             Self::DeleteSelection => "backspace",
             Self::BringForward => "secondary-]",
             Self::BringToFront => "secondary-shift-]",
@@ -738,6 +747,9 @@ fn context(id: BindingId) -> Option<&'static str> {
         | BindingId::Cut
         | BindingId::Copy
         | BindingId::Paste => Some(INPUT_CONTEXT),
+        BindingId::Whiteboard(WhiteboardBinding::AcceptInlineCompletion) => {
+            Some(WHITEBOARD_TEXT_COMMAND_CONTEXT)
+        }
         BindingId::Whiteboard(binding) if binding.is_tool() => Some(WHITEBOARD_TOOL_CONTEXT),
         BindingId::Whiteboard(_) => Some(WHITEBOARD_CONTEXT),
     }
@@ -1319,6 +1331,34 @@ mod tests {
             binding
                 .action()
                 .partial_eq(&WhiteboardAction(WhiteboardBinding::DeleteSelection))
+        }));
+    }
+
+    #[test]
+    fn whiteboard_completion_should_override_root_tab_navigation() {
+        use gpui::{KeyContext, Keymap};
+
+        let binding = BindingId::Whiteboard(WhiteboardBinding::AcceptInlineCompletion);
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("tab", CreateDocument, Some("Root")),
+            key_binding(binding, default_binding(binding)),
+        ]);
+        let Ok(root_context) = KeyContext::parse("Root") else {
+            panic!("invalid root key context");
+        };
+        let Ok(whiteboard_context) = KeyContext::parse(WHITEBOARD_TEXT_EDITING_CONTEXT) else {
+            panic!("invalid whiteboard text-editing key context");
+        };
+        let Ok(keystroke) = Keystroke::parse("tab") else {
+            panic!("invalid tab shortcut");
+        };
+        let (matches, _) =
+            keymap.bindings_for_input(&[keystroke], &[root_context, whiteboard_context]);
+
+        assert!(matches.first().is_some_and(|binding| {
+            binding
+                .action()
+                .partial_eq(&WhiteboardAction(WhiteboardBinding::AcceptInlineCompletion))
         }));
     }
 }

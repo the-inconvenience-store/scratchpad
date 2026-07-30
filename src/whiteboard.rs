@@ -805,6 +805,7 @@ fn whiteboard_tool(binding: WhiteboardBinding) -> Option<Tool> {
 
 fn whiteboard_command(binding: WhiteboardBinding) -> Option<WhiteboardCommand> {
     Some(match binding {
+        WhiteboardBinding::AcceptInlineCompletion => WhiteboardCommand::AcceptInlineCompletion,
         WhiteboardBinding::DeleteSelection => WhiteboardCommand::DeleteSelection,
         WhiteboardBinding::BringForward => WhiteboardCommand::BringForward,
         WhiteboardBinding::BringToFront => WhiteboardCommand::BringToFront,
