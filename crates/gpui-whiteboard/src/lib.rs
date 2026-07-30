@@ -888,6 +888,7 @@ pub struct BoardThumbnailView {
     snapshot: LocalThumbnailSnapshot,
     style: WhiteboardStyleFn,
     font: Font,
+    on_image: Option<ImageFn>,
 }
 
 impl WhiteboardView {
@@ -5563,13 +5564,43 @@ impl Render for BoardEmbedView {
     }
 }
 
+fn resolve_image_sources(
+    scene: &Scene,
+    provider: Option<&ImageFn>,
+    visible_element_ids: Option<&HashSet<u64>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> HashMap<u64, gpui::ImageSource> {
+    let Some(provider) = provider else {
+        return HashMap::new();
+    };
+    scene
+        .elements
+        .iter()
+        .filter(|element| visible_element_ids.is_none_or(|visible| visible.contains(&element.id)))
+        .filter_map(|element| {
+            let ElementKind::Image(image) = &element.kind else {
+                return None;
+            };
+            provider(&image.src, snap_quarter(image.rotation), window, cx)
+                .map(|source| (element.id, source))
+        })
+        .collect()
+}
+
 impl BoardThumbnailView {
     pub fn new(snapshot: LocalThumbnailSnapshot, style: WhiteboardStyleFn) -> Self {
         Self {
             snapshot,
             style,
             font: Font::default(),
+            on_image: None,
         }
+    }
+
+    /// Install the same host image resolver used by the editable board.
+    pub fn set_on_image(&mut self, f: ImageFn) {
+        self.on_image = Some(f);
     }
 
     pub fn snapshot(&self) -> &LocalThumbnailSnapshot {
@@ -5582,7 +5613,7 @@ impl BoardThumbnailView {
 }
 
 impl Render for BoardThumbnailView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let WhiteboardStyle {
             bg,
             grid,
@@ -5592,6 +5623,13 @@ impl Render for BoardThumbnailView {
             ..
         } = (self.style)();
         let cam = self.snapshot.spec.camera;
+        let image_sources = resolve_image_sources(
+            &self.snapshot.scene,
+            self.on_image.as_ref(),
+            None,
+            window,
+            cx,
+        );
         let layers = build_thumbnail_layers(
             &self.snapshot.scene,
             &self.font,
@@ -5600,6 +5638,7 @@ impl Render for BoardThumbnailView {
             text,
             grid,
             panel,
+            Some(&image_sources),
             None,
             None,
             None,
@@ -5821,7 +5860,7 @@ fn shape_label_block(
 }
 
 impl WhiteboardView {
-    fn render_read_only(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_read_only(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let WhiteboardStyle {
             bg,
             grid,
@@ -5846,6 +5885,13 @@ impl WhiteboardView {
             .retain(|element_id, _| visible_element_ids.contains(element_id));
         self.label_layout_cache
             .retain(|element_id, _| visible_element_ids.contains(element_id));
+        let image_sources = resolve_image_sources(
+            &self.scene,
+            self.on_image.as_ref(),
+            Some(&visible_element_ids),
+            window,
+            cx,
+        );
         let layers = build_thumbnail_layers(
             &self.scene,
             &self.font,
@@ -5854,6 +5900,7 @@ impl WhiteboardView {
             text,
             grid,
             panel,
+            Some(&image_sources),
             render_viewport,
             Some(&mut self.text_layout_cache),
             Some(&mut self.label_layout_cache),
@@ -5943,29 +5990,13 @@ impl Render for WhiteboardView {
         // different angles don't collide. The rotation is snapped to a quarter
         // turn (images rotate in 90° steps), so a steady angle hits the host's
         // cache and only re-rotates as the drag crosses a 90° boundary.
-        let img_sources: HashMap<u64, gpui::ImageSource> = {
-            let items: Vec<(u64, String, f32)> = self
-                .scene
-                .elements
-                .iter()
-                .filter(|element| visible_element_ids.contains(&element.id))
-                .filter_map(|e| match &e.kind {
-                    ElementKind::Image(im) => {
-                        Some((e.id, im.src.clone(), snap_quarter(im.rotation)))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let mut map = HashMap::new();
-            if let Some(f) = self.on_image.clone() {
-                for (id, src, rot) in items {
-                    if let Some(s) = f(&src, rot, window, cx) {
-                        map.insert(id, s);
-                    }
-                }
-            }
-            map
-        };
+        let img_sources = resolve_image_sources(
+            &self.scene,
+            self.on_image.as_ref(),
+            Some(&visible_element_ids),
+            window,
+            cx,
+        );
 
         // One ordered pass over the elements, building the paint stack as a list
         // of layers in `elements` order (later = on top). Canvas-drawn kinds

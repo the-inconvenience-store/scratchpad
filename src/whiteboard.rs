@@ -328,6 +328,7 @@ impl Scratchpad {
             let delete_template_parent = parent.clone();
             let board_templates = templates.clone();
             let image_cache = Rc::new(RefCell::new(HashMap::new()));
+            let thumbnail_image_cache = image_cache.clone();
             board.update(cx, |board, cx| {
                 board.set_native_shortcuts_enabled(false);
                 board.set_templates(board_templates, cx);
@@ -433,7 +434,13 @@ impl Scratchpad {
                 preview_size.1,
             );
             let thumbnail_style = style.clone();
-            let thumbnail = cx.new(|_| BoardThumbnailView::new(snapshot, thumbnail_style));
+            let thumbnail = cx.new(|_| {
+                let mut thumbnail = BoardThumbnailView::new(snapshot, thumbnail_style);
+                thumbnail.set_on_image(Rc::new(move |src, rotation, _, _| {
+                    whiteboard_image_source(src, rotation, &thumbnail_image_cache)
+                }));
+                thumbnail
+            });
             self.whiteboards.push(Some(board));
             self.whiteboard_thumbnails.push(Some(thumbnail));
         }

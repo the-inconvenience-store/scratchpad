@@ -196,6 +196,7 @@ pub(crate) fn build_thumbnail_layers(
     text: Hsla,
     grid: Hsla,
     panel: Hsla,
+    image_sources: Option<&HashMap<u64, gpui::ImageSource>>,
     viewport: Option<WorldViewport>,
     mut text_layout_cache: Option<&mut HashMap<u64, CachedTextLayout>>,
     mut label_layout_cache: Option<&mut HashMap<u64, CachedLabelLayout>>,
@@ -278,14 +279,21 @@ pub(crate) fn build_thumbnail_layers(
                     (x0, y0, x1 - x0, y1 - y0)
                 };
                 let zoom = cam.zoom.max(MIN_ZOOM);
-                layers.push(Layer::Overlay(
-                    div()
-                        .absolute()
-                        .left(px((bx - cam.x) * zoom))
-                        .top(px((by - cam.y) * zoom))
-                        .w(px(bw * zoom))
-                        .h(px(bh * zoom))
-                        .rounded(px(2.0))
+                let frame = div()
+                    .absolute()
+                    .left(px((bx - cam.x) * zoom))
+                    .top(px((by - cam.y) * zoom))
+                    .w(px(bw * zoom))
+                    .h(px(bh * zoom))
+                    .overflow_hidden()
+                    .rounded(px(2.0));
+                let image = match image_sources.and_then(|sources| sources.get(&id)) {
+                    Some(source) => frame.child(
+                        gpui::img(source.clone())
+                            .w(px(bw * zoom))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                    None => frame
                         .bg(panel)
                         .border_1()
                         .border_color(grid)
@@ -296,10 +304,10 @@ pub(crate) fn build_thumbnail_layers(
                             div()
                                 .text_size(px(11.0 * zoom))
                                 .text_color(text)
-                                .child("Image"),
-                        )
-                        .into_any_element(),
-                ));
+                                .child("Loading…"),
+                        ),
+                };
+                layers.push(Layer::Overlay(image.into_any_element()));
             }
             kind => {
                 let text_outline = thumbnail_text_outline(
