@@ -2419,6 +2419,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-whiteboard"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "log",
+ "serde",
+ "serde_json",
+ "ttf-parser",
+]
+
+[[package]]
 name = "gpui_linux"
 version = "0.1.0"
 source = "git+https://github.com/zed-industries/zed#c97b7c0ea41acf56e9726964eca10c2078e921b0"
@@ -5778,6 +5789,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui-component-assets",
+ "gpui-whiteboard",
  "gpui_platform",
  "lsp-types",
  "native-menu-icons",
