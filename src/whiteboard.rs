@@ -1,15 +1,19 @@
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     fs,
+    io::Cursor,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use gpui::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EntityId, Focusable as _,
-    Image, ImageFormat, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _,
-    PathPromptOptions, Pixels, Styled as _, Window, div,
+    Image, ImageFormat, ImageSource, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, PathPromptOptions, Pixels, Styled as _, Window, div,
 };
 use gpui_component::input::{Copy, Cut, Paste, Redo, Undo};
 use gpui_component::{ActiveTheme as _, RopeExt as _, Theme};
@@ -171,6 +175,44 @@ fn unique_image_path(images_dir: &Path, extension: &str) -> PathBuf {
     images_dir.join(format!("{timestamp}-{sequence}.{extension}"))
 }
 
+fn whiteboard_image_source(
+    src: &str,
+    rotation: f32,
+    cache: &RefCell<HashMap<(String, i32), ImageSource>>,
+) -> Option<ImageSource> {
+    let quarter_turn = (rotation / std::f32::consts::FRAC_PI_2).round() as i32;
+    let quarter_turn = quarter_turn.rem_euclid(4);
+    let path = PathBuf::from(src);
+    if !path.is_file() {
+        return None;
+    }
+    if quarter_turn == 0 {
+        return Some(path.into());
+    }
+    let key = (src.to_owned(), quarter_turn);
+    if let Some(source) = cache.borrow().get(&key) {
+        return Some(source.clone());
+    }
+    let decoded = image::open(&path).ok()?;
+    let rotated = match quarter_turn {
+        1 => decoded.rotate90(),
+        2 => decoded.rotate180(),
+        3 => decoded.rotate270(),
+        _ => decoded,
+    };
+    let mut encoded = Cursor::new(Vec::new());
+    rotated
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .ok()?;
+    let source = ImageSource::from(Arc::new(Image {
+        format: ImageFormat::Png,
+        bytes: encoded.into_inner(),
+        id: IMAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+    }));
+    cache.borrow_mut().insert(key, source.clone());
+    Some(source)
+}
+
 fn add_imported_images<'a>(
     board: &mut WhiteboardView,
     paths: impl Iterator<Item = &'a PathBuf>,
@@ -255,6 +297,7 @@ impl Scratchpad {
             let board_for_callbacks = board.clone();
             let callback_images_dir = images_dir.clone();
             let picker_parent = parent.clone();
+            let image_cache = Rc::new(RefCell::new(HashMap::new()));
             board.update(cx, |board, _| {
                 board.set_native_shortcuts_enabled(false);
                 let parent = parent.clone();
@@ -276,9 +319,8 @@ impl Scratchpad {
                         .then(|| whiteboard_calculation_completion(content, offset, rates))
                         .flatten()
                 }));
-                board.set_on_image(Rc::new(|src, _, _, _| {
-                    let path = PathBuf::from(src);
-                    path.is_file().then(|| path.into())
+                board.set_on_image(Rc::new(move |src, rotation, _, _| {
+                    whiteboard_image_source(src, rotation, &image_cache)
                 }));
                 if let Some(images_dir) = callback_images_dir {
                     let dropped_board = board_for_callbacks.clone();
