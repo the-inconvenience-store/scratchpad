@@ -434,19 +434,42 @@ impl Scratchpad {
         }) else {
             return;
         };
-        let Some(block) = self.blocks.get_mut(index) else {
-            return;
-        };
-        if block.body == scene_json {
-            return;
+        {
+            let Some(block) = self.blocks.get_mut(index) else {
+                return;
+            };
+            if block.body == scene_json {
+                return;
+            }
+            block.body.clone_from(&scene_json);
+            if let Some(id) = block.id {
+                self.dirty_block_ids.insert(id);
+            }
         }
-        block.body = scene_json;
-        if let Some(id) = block.id {
-            self.dirty_block_ids.insert(id);
-        }
-        self.refresh_whiteboard_thumbnails(cx);
+        self.refresh_whiteboard_thumbnail_from_scene(index, Scene::from_json(&scene_json), cx);
         self.mark_dirty_and_schedule_save(cx);
         cx.notify();
+    }
+
+    fn refresh_whiteboard_thumbnail_from_scene(
+        &self,
+        index: usize,
+        scene: Scene,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thumbnail) = self
+            .whiteboard_thumbnails
+            .get(index)
+            .and_then(Option::as_ref)
+        else {
+            return;
+        };
+        let (width, height) = self.whiteboard_preview_size();
+        let snapshot = LocalThumbnailSnapshot::for_scene_all_content(scene, width, height);
+        thumbnail.update(cx, |thumbnail, cx| {
+            thumbnail.set_snapshot(snapshot);
+            cx.notify();
+        });
     }
 
     pub(crate) fn render_whiteboard_previews(&self, cx: &App) -> Vec<gpui::AnyElement> {
