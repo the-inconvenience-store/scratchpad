@@ -329,7 +329,7 @@ impl Scratchpad {
 
             let scene = Scene::from_json(&block.body);
             let board_style = style.clone();
-            let board = cx.new(|cx| WhiteboardView::new(scene.clone(), board_style, cx));
+            let board = cx.new(|cx| WhiteboardView::new(scene, board_style, cx));
             let board_id = board.entity_id();
             let board_for_callbacks = board.clone();
             let callback_images_dir = images_dir.clone();
@@ -346,11 +346,11 @@ impl Scratchpad {
                 }
                 board.set_templates(board_templates, cx);
                 let parent = parent.clone();
-                board.set_on_change(Rc::new(move |scene_json, _, cx| {
+                board.set_on_change(Rc::new(move |_, cx| {
                     let parent = parent.clone();
                     cx.defer(move |cx| {
                         let _ = parent.update(cx, |scratchpad, cx| {
-                            scratchpad.whiteboard_changed(board_id, scene_json, cx);
+                            scratchpad.whiteboard_changed(board_id, cx);
                         });
                     });
                 }));
@@ -426,13 +426,12 @@ impl Scratchpad {
                                     Ok(Ok(Some(paths))) => paths,
                                     _ => return,
                                 };
-                                let scene_json = picked_board.update(cx, |board, cx| {
+                                let changed = picked_board.update(cx, |board, cx| {
                                     add_imported_images(board, paths.iter(), &images_dir, x, y, cx)
-                                        .then(|| board.scene().to_json())
                                 });
-                                if let Some(scene_json) = scene_json {
+                                if changed {
                                     let _ = picker_parent.update(cx, |scratchpad, cx| {
-                                        scratchpad.whiteboard_changed(board_id, scene_json, cx);
+                                        scratchpad.whiteboard_changed(board_id, cx);
                                     });
                                 }
                             })
@@ -441,14 +440,25 @@ impl Scratchpad {
                 }
             });
 
-            let snapshot = LocalThumbnailSnapshot::for_scene_all_content(
-                scene,
-                preview_size.0,
-                preview_size.1,
-            );
+            let spec = board
+                .read(cx)
+                .local_thumbnail_spec_for_mode(
+                    gpui_whiteboard::LocalThumbnailMode::AllContent,
+                    preview_size.0,
+                    preview_size.1,
+                )
+                .unwrap_or_else(|| {
+                    LocalThumbnailSnapshot::for_scene_all_content(
+                        Scene::default(),
+                        preview_size.0,
+                        preview_size.1,
+                    )
+                    .spec
+                });
             let thumbnail_style = style.clone();
             let thumbnail = cx.new(|_| {
-                let mut thumbnail = BoardThumbnailView::new(snapshot, thumbnail_style);
+                let mut thumbnail =
+                    BoardThumbnailView::new_live(board.clone(), spec, thumbnail_style);
                 thumbnail.set_on_image(Rc::new(move |src, rotation, _, _| {
                     whiteboard_image_source(src, rotation, &thumbnail_image_cache)
                 }));
@@ -624,24 +634,25 @@ impl Scratchpad {
             if block.kind != BlockKind::Whiteboard {
                 continue;
             }
-            let snapshot = LocalThumbnailSnapshot::for_scene_all_content(
-                board.read(cx).scene().clone(),
-                width,
-                height,
-            );
+            let spec = board
+                .read(cx)
+                .local_thumbnail_spec_for_mode(
+                    gpui_whiteboard::LocalThumbnailMode::AllContent,
+                    width,
+                    height,
+                )
+                .unwrap_or_else(|| {
+                    LocalThumbnailSnapshot::for_scene_all_content(Scene::default(), width, height)
+                        .spec
+                });
             thumbnail.update(cx, |thumbnail, cx| {
-                thumbnail.set_snapshot(snapshot);
+                thumbnail.set_live_spec(spec);
                 cx.notify();
             });
         }
     }
 
-    fn whiteboard_changed(
-        &mut self,
-        board_id: EntityId,
-        scene_json: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn whiteboard_changed(&mut self, board_id: EntityId, cx: &mut Context<Self>) {
         let Some(index) = self.whiteboards.iter().position(|candidate| {
             candidate
                 .as_ref()
@@ -649,42 +660,48 @@ impl Scratchpad {
         }) else {
             return;
         };
-        {
-            let Some(block) = self.blocks.get_mut(index) else {
-                return;
-            };
-            if block.body == scene_json {
-                return;
-            }
-            block.body.clone_from(&scene_json);
-            if let Some(id) = block.id {
-                self.dirty_block_ids.insert(id);
-            }
+        let Some(block) = self.blocks.get(index) else {
+            return;
+        };
+        if let Some(id) = block.id {
+            self.dirty_block_ids.insert(id);
         }
-        self.refresh_whiteboard_thumbnail_from_scene(index, Scene::from_json(&scene_json), cx);
+        self.dirty_whiteboard_ids.insert(board_id);
         self.mark_dirty_and_schedule_save(cx);
         cx.notify();
     }
 
-    fn refresh_whiteboard_thumbnail_from_scene(
-        &self,
-        index: usize,
-        scene: Scene,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(thumbnail) = self
-            .whiteboard_thumbnails
-            .get(index)
-            .and_then(Option::as_ref)
-        else {
-            return;
-        };
-        let (width, height) = self.whiteboard_preview_size();
-        let snapshot = LocalThumbnailSnapshot::for_scene_all_content(scene, width, height);
-        thumbnail.update(cx, |thumbnail, cx| {
-            thumbnail.set_snapshot(snapshot);
-            cx.notify();
-        });
+    pub(crate) fn dirty_whiteboard_snapshots(&self, cx: &App) -> Vec<(usize, Scene)> {
+        self.whiteboards
+            .iter()
+            .enumerate()
+            .filter_map(|(index, board)| {
+                let board = board.as_ref()?;
+                self.dirty_whiteboard_ids
+                    .contains(&board.entity_id())
+                    .then(|| (index, board.read(cx).scene().clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn apply_serialized_whiteboards(&mut self, serialized: Vec<(usize, String)>) {
+        for (index, scene_json) in serialized {
+            let Some(block) = self.blocks.get_mut(index) else {
+                continue;
+            };
+            if block.kind == BlockKind::Whiteboard {
+                block.body = scene_json;
+            }
+        }
+    }
+
+    pub(crate) fn serialize_dirty_whiteboards_now(&mut self, cx: &App) {
+        let serialized = self
+            .dirty_whiteboard_snapshots(cx)
+            .into_iter()
+            .map(|(index, scene)| (index, scene.to_json()))
+            .collect();
+        self.apply_serialized_whiteboards(serialized);
     }
 
     pub(crate) fn render_whiteboard_previews(&self, cx: &App) -> Vec<gpui::AnyElement> {

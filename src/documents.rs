@@ -54,7 +54,7 @@ impl Scratchpad {
         cx: &mut Context<Self>,
     ) {
         if save_current {
-            self.save_active_document();
+            self.save_active_document(cx);
         }
         match self.store.create_document() {
             Ok(document) => {
@@ -242,7 +242,7 @@ impl Scratchpad {
             return;
         }
         if save_current {
-            self.save_active_document();
+            self.save_active_document(cx);
         }
         match self
             .store
@@ -276,7 +276,7 @@ impl Scratchpad {
 
     fn close_document(&mut self, document_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if document_id == self.active_document_id {
-            self.save_active_document();
+            self.save_active_document(cx);
         }
         if let Err(error) = self.store.close_document(document_id) {
             eprintln!("Could not close document: {error}");
@@ -412,6 +412,7 @@ impl Scratchpad {
             self.save_task.take();
             self.dirty_since = None;
             self.dirty_block_ids.clear();
+            self.dirty_whiteboard_ids.clear();
         }
         if let Err(error) = self.store.delete_document(document_id) {
             eprintln!("Could not delete document: {error}");
@@ -467,6 +468,7 @@ impl Scratchpad {
         self.pending_block_boundary_move = None;
         self.dirty_since = None;
         self.dirty_block_ids.clear();
+        self.dirty_whiteboard_ids.clear();
         self.save_task.take();
         self.clear_calculations(cx);
         self.refresh_syntax_decorations(cx);
@@ -476,8 +478,9 @@ impl Scratchpad {
         cx.notify();
     }
 
-    fn save_active_document(&mut self) {
+    fn save_active_document(&mut self, cx: &gpui::App) {
         self.save_task.take();
+        self.serialize_dirty_whiteboards_now(cx);
         let blocks = self.blocks.clone();
         let changed_block_count = self.changed_block_count();
         match self
@@ -488,6 +491,7 @@ impl Scratchpad {
                 self.blocks = saved;
                 self.dirty_since = None;
                 self.dirty_block_ids.clear();
+                self.dirty_whiteboard_ids.clear();
             }
             Err(error) => eprintln!("Scratchpad save failed: {error}"),
         }

@@ -85,9 +85,9 @@ let board = cx.new(|cx| {
         }),
         cx,
     );
-    // Persist on every change (the only hook most boards need):
-    v.set_on_change(Rc::new(move |scene_json, _window, cx| {
-        // store `scene_json` wherever this board lives
+    // Mark the host dirty; snapshot/serialize on its normal save debounce:
+    v.set_on_change(Rc::new(move |_window, cx| {
+        // schedule persistence of `v.scene()` through the host
     }));
     v
 });
@@ -231,14 +231,16 @@ text / document embedding.
 
 ### `BoardThumbnailView`
 
-A lightweight, read-only local thumbnail renderer built from a
-`LocalThumbnailSnapshot`.
+A lightweight, read-only local thumbnail renderer built from a frozen snapshot
+or a live board entity.
 
 | Method | Signature | Purpose |
 | --- | --- | --- |
 | `new` | `fn new(snapshot: LocalThumbnailSnapshot, style: WhiteboardStyleFn) -> Self` | Build a chrome-free thumbnail view. |
-| `snapshot` | `fn snapshot(&self) -> &LocalThumbnailSnapshot` | Read the current thumbnail snapshot. |
+| `new_live` | `fn new_live(board: Entity<WhiteboardView>, spec: LocalThumbnailSpec, style: WhiteboardStyleFn) -> Self` | Render a board without retaining a second scene. |
+| `snapshot` | `fn snapshot(&self) -> Option<&LocalThumbnailSnapshot>` | Read the frozen snapshot, if this is not a live thumbnail. |
 | `set_snapshot` | `fn set_snapshot(&mut self, snapshot: LocalThumbnailSnapshot)` | Replace the rendered snapshot without rebuilding the surrounding host UI. |
+| `set_live_spec` | `fn set_live_spec(&mut self, spec: LocalThumbnailSpec)` | Reframe a live thumbnail without copying its scene. |
 
 ### Thumbnail focus types
 
@@ -315,7 +317,7 @@ Coordinates passed to hooks are **world-space** (see [`Camera`]).
 
 | Setter | Type | Fires when… | You should… |
 | --- | --- | --- | --- |
-| `set_on_change` | `ChangeFn` = `Fn(String, &mut Window, &mut App)` | the board changes (element committed/moved/deleted, camera moved) | persist the scene JSON string |
+| `set_on_change` | `ChangeFn` = `Fn(&mut Window, &mut App)` | the board changes (element committed/moved/deleted, camera moved) | mark the host dirty and debounce a scene snapshot |
 | `set_on_place_embed` | `PlaceEmbedFn` = `Fn(f32, f32, &mut Window, &mut App)` | the page-card tool is clicked at `(x, y)` | pick a page, then call `add_embed(page_id, title, x, y, cx)` |
 | `set_on_open` | `OpenPageFn` = `Fn(i64, &mut Window, &mut App)` | a page-card is double-clicked | open that page (`page_id`) in your app |
 | `set_on_image` | `ImageFn` = `Fn(&str, f32, &mut Window, &mut App) -> Option<ImageSource>` | each paint, per image element | return the decoded bitmap for `src` rotated by the `f32` radians (decode off-thread; `None` until ready, then re-render) |

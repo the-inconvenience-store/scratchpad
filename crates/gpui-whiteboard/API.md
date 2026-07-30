@@ -43,7 +43,7 @@ world-space `f32` (see [`Camera`](#camera)).
 | [`Tool`](#tool) | enum | 15 variants | The active tool (UI state, not persisted) |
 | [`WhiteboardStyle`](#whiteboardstyle) | struct | 9 fields | Theme colors, read at paint time |
 | [`WhiteboardStyleFn`](#whiteboardstylefn) | type alias | `Rc<dyn Fn() -> WhiteboardStyle>` | The host's theme closure |
-| [`ChangeFn`](#changefn) | type alias | `Rc<dyn Fn(String, &mut Window, &mut App)>` | Persist-on-change hook |
+| [`ChangeFn`](#changefn) | type alias | `Rc<dyn Fn(&mut Window, &mut App)>` | Dirty-state hook |
 | [`PlaceEmbedFn`](#placeembedfn) | type alias | `Rc<dyn Fn(f32, f32, &mut Window, &mut App)>` | Page-card tool clicked |
 | [`OpenPageFn`](#openpagefn) | type alias | `Rc<dyn Fn(i64, &mut Window, &mut App)>` | Page-card double-clicked |
 | [`ImageFn`](#imagefn) | type alias | `Rc<dyn Fn(&str, f32, &mut Window, &mut App) -> Option<ImageSource>>` | Fetch a decoded (rotated) bitmap |
@@ -453,14 +453,21 @@ pub struct BoardThumbnailView { /* entity */ }
 
 impl BoardThumbnailView {
     pub fn new(snapshot: LocalThumbnailSnapshot, style: WhiteboardStyleFn) -> Self
-    pub fn snapshot(&self) -> &LocalThumbnailSnapshot
+    pub fn new_live(
+        board: Entity<WhiteboardView>,
+        spec: LocalThumbnailSpec,
+        style: WhiteboardStyleFn,
+    ) -> Self
+    pub fn snapshot(&self) -> Option<&LocalThumbnailSnapshot>
     pub fn set_snapshot(&mut self, snapshot: LocalThumbnailSnapshot)
+    pub fn set_live_spec(&mut self, spec: LocalThumbnailSpec)
 }
 ```
 
-A static, non-interactive rendering of a
-[`LocalThumbnailSnapshot`](#local-thumbnails) — for board lists, cards, and
-document blocks. No input handling at all; swap the snapshot to refresh.
+A non-interactive rendering for board lists, cards, and document blocks.
+`new` owns a frozen snapshot. `new_live` reads the current scene from an
+existing board entity and retains only its framing spec, avoiding a duplicate
+scene; call `set_live_spec` when the desired framing changes.
 
 ---
 
@@ -729,7 +736,7 @@ theme recomputation.
 ## `ChangeFn`
 
 ```rust
-pub type ChangeFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type ChangeFn = Rc<dyn Fn(&mut Window, &mut App)>;
 ```
 
 The persistence hook — install with
@@ -740,11 +747,9 @@ deleted, text edited, z-order changed, undo/redo, paste, template stamp, or the
 camera moved. Changes made during a drag are batched (a `dirty` flag) and
 flushed on mouse-up, so you get one call per gesture, not per mouse-move.
 
-**Arguments** — the full scene serialized as JSON
-([`Scene::to_json`](#sceneto_json)).
-
-**The host must** — store the string wherever this board lives. Nothing else;
-don't parse it.
+**The host must** — mark the containing document dirty. Snapshot and serialize
+[`scene`](#whiteboardviewscene) on the host's normal save debounce so editing
+does not pay whole-scene JSON cost on every interaction.
 
 **Guarantees & edge cases** —
 [`add_embed`](#whiteboardviewadd_embed) / [`add_image_at`](#whiteboardviewadd_image_at)
@@ -1145,7 +1150,7 @@ moved, or deleted; a selected root offers Direction and Connector pickers.
 ```rust
 let board = cx.new(|cx| {
     let mut v = WhiteboardView::new(Scene::from_json(&stored), style_fn.clone(), cx);
-    v.set_on_change(Rc::new(|json, _w, _cx| store(json)));
+    v.set_on_change(Rc::new(|_w, _cx| mark_dirty()));
     v
 });
 ```

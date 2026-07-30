@@ -463,7 +463,7 @@ pub type WhiteboardStyleFn = Rc<dyn Fn() -> WhiteboardStyle>;
 
 /// Called when the board changes (an element committed/moved/deleted, the camera
 /// moved), with the serialized scene JSON, so the host can persist it.
-pub type ChangeFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
+pub type ChangeFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Called when the page-card tool is clicked at world `(x, y)` — the host picks
 /// a page and calls [`WhiteboardView::add_embed`].
@@ -891,10 +891,18 @@ pub struct BoardEmbedView {
 /// A lightweight, chrome-free thumbnail renderer for embedding a local board
 /// snapshot in documents, lists, and rich-text blocks.
 pub struct BoardThumbnailView {
-    snapshot: LocalThumbnailSnapshot,
+    source: ThumbnailSource,
     style: WhiteboardStyleFn,
     font: Font,
     on_image: Option<ImageFn>,
+}
+
+enum ThumbnailSource {
+    Snapshot(LocalThumbnailSnapshot),
+    Live {
+        board: Entity<WhiteboardView>,
+        spec: LocalThumbnailSpec,
+    },
 }
 
 impl WhiteboardView {
@@ -1000,7 +1008,8 @@ impl WhiteboardView {
         this
     }
 
-    /// Install the persistence hook (called with the serialized scene on change).
+    /// Install the change hook. Hosts can debounce scene snapshots and
+    /// serialization without paying that cost on every interaction.
     pub fn set_on_change(&mut self, f: ChangeFn) {
         self.on_change = Some(f);
     }
@@ -2964,7 +2973,7 @@ impl WhiteboardView {
         }
         self.dirty = false;
         if let Some(f) = self.on_change.clone() {
-            f(self.scene.to_json(), window, cx);
+            f(window, cx);
         }
     }
 
@@ -5608,7 +5617,22 @@ fn resolve_image_sources(
 impl BoardThumbnailView {
     pub fn new(snapshot: LocalThumbnailSnapshot, style: WhiteboardStyleFn) -> Self {
         Self {
-            snapshot,
+            source: ThumbnailSource::Snapshot(snapshot),
+            style,
+            font: Font::default(),
+            on_image: None,
+        }
+    }
+
+    /// Build a thumbnail that reads the current scene from an existing board.
+    /// Only the framing spec is retained, so the scene is not duplicated.
+    pub fn new_live(
+        board: Entity<WhiteboardView>,
+        spec: LocalThumbnailSpec,
+        style: WhiteboardStyleFn,
+    ) -> Self {
+        Self {
+            source: ThumbnailSource::Live { board, spec },
             style,
             font: Font::default(),
             on_image: None,
@@ -5620,12 +5644,25 @@ impl BoardThumbnailView {
         self.on_image = Some(f);
     }
 
-    pub fn snapshot(&self) -> &LocalThumbnailSnapshot {
-        &self.snapshot
+    pub fn snapshot(&self) -> Option<&LocalThumbnailSnapshot> {
+        match &self.source {
+            ThumbnailSource::Snapshot(snapshot) => Some(snapshot),
+            ThumbnailSource::Live { .. } => None,
+        }
     }
 
     pub fn set_snapshot(&mut self, snapshot: LocalThumbnailSnapshot) {
-        self.snapshot = snapshot;
+        self.source = ThumbnailSource::Snapshot(snapshot);
+    }
+
+    /// Update the framing for a live thumbnail without copying its scene.
+    pub fn set_live_spec(&mut self, spec: LocalThumbnailSpec) {
+        if let ThumbnailSource::Live {
+            spec: current_spec, ..
+        } = &mut self.source
+        {
+            *current_spec = spec;
+        }
     }
 }
 
@@ -5639,27 +5676,55 @@ impl Render for BoardThumbnailView {
             panel,
             ..
         } = (self.style)();
-        let cam = self.snapshot.spec.camera;
-        let image_sources = resolve_image_sources(
-            &self.snapshot.scene,
-            self.on_image.as_ref(),
-            None,
-            window,
-            cx,
-        );
-        let layers = build_thumbnail_layers(
-            &self.snapshot.scene,
-            &self.font,
-            cam,
-            ink,
-            text,
-            grid,
-            panel,
-            Some(&image_sources),
-            None,
-            None,
-            None,
-        );
+        let (cam, layers) = match &self.source {
+            ThumbnailSource::Snapshot(snapshot) => {
+                let cam = snapshot.spec.camera;
+                let image_sources = resolve_image_sources(
+                    &snapshot.scene,
+                    self.on_image.as_ref(),
+                    None,
+                    window,
+                    cx,
+                );
+                let layers = build_thumbnail_layers(
+                    &snapshot.scene,
+                    &self.font,
+                    cam,
+                    ink,
+                    text,
+                    grid,
+                    panel,
+                    Some(&image_sources),
+                    None,
+                    None,
+                    None,
+                );
+                (cam, layers)
+            }
+            ThumbnailSource::Live { board, spec } => {
+                let cam = spec.camera;
+                let font = &self.font;
+                let on_image = self.on_image.as_ref();
+                let layers = board.update(cx, |board, cx| {
+                    let image_sources =
+                        resolve_image_sources(&board.scene, on_image, None, window, cx);
+                    build_thumbnail_layers(
+                        &board.scene,
+                        font,
+                        cam,
+                        ink,
+                        text,
+                        grid,
+                        panel,
+                        Some(&image_sources),
+                        None,
+                        None,
+                        None,
+                    )
+                });
+                (cam, layers)
+            }
+        };
         let board_layer = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| paint_board(bounds, cam, bg, grid, window),
