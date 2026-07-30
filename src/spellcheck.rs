@@ -4,7 +4,11 @@ use gpui::{App, BorrowAppContext as _, Context, Global, HighlightStyle, Underlin
 use gpui_component::{ActiveTheme as _, input::TextDecoration};
 use os_spellcheck::SpellChecker;
 
-use crate::{app::Scratchpad, language::PLAIN_TEXT_ID, model::BlockLayout};
+use crate::{
+    app::Scratchpad,
+    language::PLAIN_TEXT_ID,
+    model::{BlockKind, BlockLayout},
+};
 
 const MARKDOWN_ID: &str = "markdown";
 const SPELLCHECK_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -68,7 +72,9 @@ impl Scratchpad {
             .blocks
             .iter()
             .zip(&self.block_layouts)
-            .filter(|(block, _)| supports_spellcheck(&block.syntax))
+            .filter(|(block, _)| {
+                block.kind == BlockKind::Text && supports_spellcheck(&block.syntax)
+            })
             .flat_map(|(block, layout)| {
                 checker
                     .check(&block.body)

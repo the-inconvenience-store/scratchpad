@@ -17,8 +17,8 @@ use crate::{
     },
     language::{PLAIN_TEXT_ID, detect_syntax, syntax_by_id},
     model::{
-        Block, BlockLayout, block_index_at, encode, insert_block_at, layouts, split_block_at,
-        sync_blocks,
+        Block, BlockKind, BlockLayout, block_index_at, encode, insert_block_at, layouts,
+        split_block_at, sync_blocks,
     },
 };
 
@@ -80,7 +80,7 @@ impl Scratchpad {
         let synced = sync_blocks(&value, std::mem::take(&mut self.blocks));
         let mut blocks = synced.blocks;
         for (block, changed) in blocks.iter_mut().zip(&synced.changed) {
-            if *changed && !block.syntax_manually_selected {
+            if *changed && block.kind == BlockKind::Text && !block.syntax_manually_selected {
                 block.syntax = detect_syntax(&block.body).id.to_owned();
             }
         }
@@ -446,14 +446,14 @@ impl Scratchpad {
 
     pub(crate) fn detect_automatic_syntaxes(blocks: &mut [Block]) {
         for block in blocks {
-            if !block.syntax_manually_selected {
+            if block.kind == BlockKind::Text && !block.syntax_manually_selected {
                 block.syntax = detect_syntax(&block.body).id.to_owned();
             }
         }
     }
 
     pub(crate) fn build_block_syntax_styles(block: &Block, cx: &App) -> Vec<TextDecoration> {
-        if block.syntax == PLAIN_TEXT_ID || block.body.is_empty() {
+        if block.kind != BlockKind::Text || block.syntax == PLAIN_TEXT_ID || block.body.is_empty() {
             return Vec::new();
         }
 

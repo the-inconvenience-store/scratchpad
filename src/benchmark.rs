@@ -393,6 +393,7 @@ fn seed_block(scenario: &Scenario, document_index: usize, block_index: usize) ->
     }
     Block {
         id: None,
+        kind: Default::default(),
         body,
         syntax: if block_index.is_multiple_of(3) {
             "rust".to_owned()

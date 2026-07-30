@@ -6,9 +6,33 @@ const BLOCK_SEPARATOR: &str = "\n\u{2063}";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub id: Option<i64>,
+    pub kind: BlockKind,
     pub body: String,
     pub syntax: String,
     pub syntax_manually_selected: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockKind {
+    #[default]
+    Text,
+    Whiteboard,
+}
+
+impl BlockKind {
+    pub const fn storage_key(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Whiteboard => "whiteboard",
+        }
+    }
+
+    pub fn from_storage_key(value: &str) -> Self {
+        match value {
+            "whiteboard" => Self::Whiteboard,
+            _ => Self::Text,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +68,9 @@ pub fn encode_with_spare_capacity(blocks: &[Block], spare_capacity: usize) -> St
         if index > 0 {
             encoded.push_str(BLOCK_SEPARATOR);
         }
-        encoded.push_str(&block.body);
+        if block.kind == BlockKind::Text {
+            encoded.push_str(&block.body);
+        }
     }
     encoded
 }
@@ -74,7 +100,7 @@ pub fn sync_blocks(value: &str, previous: Vec<Block>) -> SyncedBlocks {
             + usize::from(value.as_bytes().get(range.end) == Some(&b'\n'));
 
         if let Some(mut block) = previous.next() {
-            let body_changed = block.body != body;
+            let body_changed = block.kind == BlockKind::Text && block.body != body;
             if body_changed {
                 block.body.clear();
                 block.body.push_str(body);
@@ -84,6 +110,7 @@ pub fn sync_blocks(value: &str, previous: Vec<Block>) -> SyncedBlocks {
         } else {
             blocks.push(Block {
                 id: None,
+                kind: BlockKind::Text,
                 body: body.to_owned(),
                 syntax: "text".to_owned(),
                 syntax_manually_selected: false,
@@ -164,6 +191,7 @@ pub fn insert_block_at(blocks: &mut Vec<Block>, index: usize) -> usize {
         new_index,
         Block {
             id: None,
+            kind: BlockKind::Text,
             body: String::new(),
             syntax: "text".to_owned(),
             syntax_manually_selected: false,
@@ -174,6 +202,9 @@ pub fn insert_block_at(blocks: &mut Vec<Block>, index: usize) -> usize {
 
 pub fn split_block_at(blocks: &mut Vec<Block>, index: usize, offset: usize) -> Option<usize> {
     let block = blocks.get_mut(index)?;
+    if block.kind != BlockKind::Text {
+        return None;
+    }
     if !block.body.is_char_boundary(offset) {
         return None;
     }
@@ -181,6 +212,7 @@ pub fn split_block_at(blocks: &mut Vec<Block>, index: usize, offset: usize) -> O
     let trailing_body = block.body.split_off(offset);
     let trailing_block = Block {
         id: None,
+        kind: BlockKind::Text,
         body: trailing_body,
         syntax: block.syntax.clone(),
         syntax_manually_selected: block.syntax_manually_selected,
@@ -197,6 +229,7 @@ mod tests {
     fn block(body: &str) -> Block {
         Block {
             id: None,
+            kind: BlockKind::Text,
             body: body.to_owned(),
             syntax: "text".to_owned(),
             syntax_manually_selected: false,
@@ -288,6 +321,7 @@ mod tests {
         let body_pointer = body.as_ptr();
         let previous = vec![Block {
             id: None,
+            kind: BlockKind::Text,
             body,
             syntax: "text".to_owned(),
             syntax_manually_selected: false,
@@ -376,5 +410,37 @@ mod tests {
         let inserted = split_block_at(&mut blocks, 0, 2);
 
         assert_eq!(inserted, None);
+    }
+
+    #[test]
+    fn encode_should_hide_whiteboard_scene_json_from_editor() {
+        let mut whiteboard = block(r#"{"elements":[{"id":1}]}"#);
+        whiteboard.kind = BlockKind::Whiteboard;
+
+        assert_eq!(
+            encode(&[block("before"), whiteboard, block("after")]),
+            "before\n\u{2063}\n\u{2063}after"
+        );
+    }
+
+    #[test]
+    fn sync_blocks_should_preserve_whiteboard_scene_json() {
+        let mut whiteboard = block(r#"{"elements":[{"id":1}]}"#);
+        whiteboard.kind = BlockKind::Whiteboard;
+        let previous = vec![block("before"), whiteboard.clone(), block("after")];
+
+        let synced = sync_blocks(&encode(&previous), previous);
+
+        assert_eq!(synced.blocks[1], whiteboard);
+        assert!(!synced.changed[1]);
+    }
+
+    #[test]
+    fn split_block_at_should_reject_whiteboard_blocks() {
+        let mut whiteboard = block("{}");
+        whiteboard.kind = BlockKind::Whiteboard;
+        let mut blocks = vec![whiteboard];
+
+        assert_eq!(split_block_at(&mut blocks, 0, 0), None);
     }
 }

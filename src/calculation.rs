@@ -18,7 +18,7 @@ use lsp_types::{
 use crate::{
     app::Scratchpad,
     language::PLAIN_TEXT_ID,
-    model::{Block, encode, layouts},
+    model::{Block, BlockKind, encode, layouts},
 };
 
 const MARKDOWN_ID: &str = "markdown";
@@ -482,7 +482,7 @@ fn calculate_blocks_with_results(
         .iter()
         .zip(&original_layouts)
         .map(|(block, layout)| {
-            if supports_calculations(&block.syntax) {
+            if block.kind == BlockKind::Text && supports_calculations(&block.syntax) {
                 let known_outputs = known_results
                     .iter()
                     .filter(|result| ranges_overlap(&result.output, &layout.range))
@@ -931,6 +931,7 @@ mod tests {
     fn block(body: &str, syntax: &str) -> Block {
         Block {
             id: None,
+            kind: Default::default(),
             body: body.to_owned(),
             syntax: syntax.to_owned(),
             syntax_manually_selected: true,

@@ -9,7 +9,10 @@ use directories::ProjectDirs;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use thiserror::Error;
 
-use crate::{documents::Document, model::Block};
+use crate::{
+    documents::Document,
+    model::{Block, BlockKind},
+};
 
 const DATABASE_FILENAME: &str = "blocks.sqlite3";
 const LEGACY_DATABASE_FILENAME: &str = "notes.sqlite3";
@@ -62,6 +65,7 @@ impl Store {
                 id          INTEGER PRIMARY KEY,
                 document_id INTEGER NOT NULL DEFAULT 1,
                 position    INTEGER NOT NULL,
+                kind        TEXT NOT NULL DEFAULT 'text',
                 body        TEXT NOT NULL,
                 syntax      TEXT NOT NULL DEFAULT 'text',
                 syntax_manually_selected INTEGER NOT NULL DEFAULT 0,
@@ -80,6 +84,7 @@ impl Store {
             ",
         )?;
         migrate_block_language_columns(&connection)?;
+        migrate_block_kind_column(&connection)?;
         migrate_block_document_column(&connection)?;
         connection.execute_batch(
             "
@@ -101,7 +106,7 @@ impl Store {
     pub fn load_document(&self, document_id: i64) -> Result<Vec<Block>, StoreError> {
         let connection = self.connect()?;
         let mut statement = connection.prepare(
-            "SELECT id, body, syntax, syntax_manually_selected
+            "SELECT id, kind, body, syntax, syntax_manually_selected
                  FROM blocks
                  WHERE document_id = ?1
                  ORDER BY position ASC",
@@ -109,9 +114,10 @@ impl Store {
         let rows = statement.query_map([document_id], |row| {
             Ok(Block {
                 id: Some(row.get(0)?),
-                body: row.get(1)?,
-                syntax: row.get(2)?,
-                syntax_manually_selected: row.get(3)?,
+                kind: BlockKind::from_storage_key(&row.get::<_, String>(1)?),
+                body: row.get(2)?,
+                syntax: row.get(3)?,
+                syntax_manually_selected: row.get(4)?,
             })
         })?;
         let blocks = rows.collect::<Result<Vec<_>, _>>()?;
@@ -119,6 +125,7 @@ impl Store {
         if blocks.is_empty() {
             Ok(vec![Block {
                 id: None,
+                kind: BlockKind::Text,
                 body: String::new(),
                 syntax: "text".to_owned(),
                 syntax_manually_selected: false,
@@ -440,6 +447,20 @@ fn migrate_block_document_column(connection: &Connection) -> Result<(), rusqlite
     Ok(())
 }
 
+fn migrate_block_kind_column(connection: &Connection) -> Result<(), rusqlite::Error> {
+    let mut statement = connection.prepare("PRAGMA table_info(blocks)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|column| column == "kind") {
+        connection.execute(
+            "ALTER TABLE blocks ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn migrate_legacy_keybinding_ids(connection: &Connection) -> Result<(), rusqlite::Error> {
     for (legacy_id, block_id) in [
         ("create_block", "create_block_after"),
@@ -465,12 +486,13 @@ fn insert_block(
 ) -> Result<i64, rusqlite::Error> {
     transaction.execute(
         "INSERT INTO blocks
-            (id, document_id, position, body, syntax, syntax_manually_selected, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())",
+            (id, document_id, position, kind, body, syntax, syntax_manually_selected, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, unixepoch())",
         params![
             block.id,
             document_id,
             position as i64,
+            block.kind.storage_key(),
             block.body,
             block.syntax,
             block.syntax_manually_selected
@@ -532,22 +554,25 @@ fn update_block(
     transaction.execute(
         "UPDATE blocks
          SET position = ?3,
-             body = ?4,
-             syntax = ?5,
-             syntax_manually_selected = ?6,
+             kind = ?4,
+             body = ?5,
+             syntax = ?6,
+             syntax_manually_selected = ?7,
              updated_at = unixepoch()
          WHERE id = ?1
            AND document_id = ?2
            AND (
                position != ?3
-               OR body != ?4
-               OR syntax != ?5
-               OR syntax_manually_selected != ?6
+               OR kind != ?4
+               OR body != ?5
+               OR syntax != ?6
+               OR syntax_manually_selected != ?7
            )",
         params![
             block.id,
             document_id,
             position as i64,
+            block.kind.storage_key(),
             block.body,
             block.syntax,
             block.syntax_manually_selected
@@ -608,6 +633,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("load failed: {error}")),
             vec![Block {
                 id: None,
+                kind: BlockKind::Text,
                 body: String::new(),
                 syntax: "text".to_owned(),
                 syntax_manually_selected: false,
@@ -647,12 +673,14 @@ mod tests {
             .unwrap_or_else(|error| panic!("document should be created: {error}"));
         let first_blocks = vec![Block {
             id: None,
+            kind: BlockKind::Text,
             body: "first document".to_owned(),
             syntax: "text".to_owned(),
             syntax_manually_selected: false,
         }];
         let second_blocks = vec![Block {
             id: None,
+            kind: BlockKind::Text,
             body: "second document".to_owned(),
             syntax: "markdown".to_owned(),
             syntax_manually_selected: true,
@@ -736,12 +764,14 @@ mod tests {
         let blocks = vec![
             Block {
                 id: None,
+                kind: BlockKind::Text,
                 body: "second".to_owned(),
                 syntax: "rust".to_owned(),
                 syntax_manually_selected: true,
             },
             Block {
                 id: None,
+                kind: BlockKind::Text,
                 body: "first".to_owned(),
                 syntax: "markdown".to_owned(),
                 syntax_manually_selected: false,
@@ -775,12 +805,14 @@ mod tests {
         let blocks = vec![
             Block {
                 id: None,
+                kind: BlockKind::Text,
                 body: "alpha".to_owned(),
                 syntax: "text".to_owned(),
                 syntax_manually_selected: false,
             },
             Block {
                 id: None,
+                kind: BlockKind::Text,
                 body: "beta".to_owned(),
                 syntax: "rust".to_owned(),
                 syntax_manually_selected: true,
@@ -810,12 +842,35 @@ mod tests {
     }
 
     #[test]
+    fn save_should_round_trip_whiteboard_blocks() {
+        let store = temporary_store();
+        let blocks = vec![Block {
+            id: None,
+            kind: BlockKind::Whiteboard,
+            body: r#"{"camera":{"x":4.0,"y":8.0,"zoom":1.5},"elements":[]}"#.to_owned(),
+            syntax: "text".to_owned(),
+            syntax_manually_selected: false,
+        }];
+
+        let saved = store
+            .save(blocks)
+            .unwrap_or_else(|error| panic!("whiteboard should save: {error}"));
+        let loaded = store
+            .load()
+            .unwrap_or_else(|error| panic!("whiteboard should load: {error}"));
+
+        assert_eq!(loaded, saved);
+        let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
     fn save_should_apply_insertions_deletions_and_reordering() {
         let store = temporary_store();
         let blocks = ["alpha", "beta", "gamma"]
             .into_iter()
             .map(|body| Block {
                 id: None,
+                kind: BlockKind::Text,
                 body: body.to_owned(),
                 syntax: "text".to_owned(),
                 syntax_manually_selected: false,
@@ -829,6 +884,7 @@ mod tests {
             saved[2].clone(),
             Block {
                 id: None,
+                kind: BlockKind::Text,
                 body: "new".to_owned(),
                 syntax: "markdown".to_owned(),
                 syntax_manually_selected: true,
@@ -858,6 +914,7 @@ mod tests {
         let blocks = vec![
             Block {
                 id: Some(1),
+                kind: BlockKind::Text,
                 body: "small".to_owned(),
                 syntax: "text".to_owned(),
                 syntax_manually_selected: false,
@@ -873,6 +930,7 @@ mod tests {
     fn bulk_save_should_keep_large_documents_incremental() {
         let blocks = vec![Block {
             id: Some(1),
+            kind: BlockKind::Text,
             body: "x".repeat(BULK_SAVE_MAX_BYTES + 1),
             syntax: "text".to_owned(),
             syntax_manually_selected: false,
@@ -913,6 +971,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("migrated blocks should load: {error}"));
 
         assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, BlockKind::Text);
         assert_eq!(blocks[0].body, "# Existing block");
         assert_eq!(blocks[0].syntax, "text");
         assert!(!blocks[0].syntax_manually_selected);

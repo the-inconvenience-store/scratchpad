@@ -505,6 +505,7 @@ impl Scratchpad {
 fn empty_block() -> Block {
     Block {
         id: None,
+        kind: Default::default(),
         body: String::new(),
         syntax: "text".to_owned(),
         syntax_manually_selected: false,
