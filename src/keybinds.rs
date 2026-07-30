@@ -46,7 +46,6 @@ pub struct WhiteboardAction(pub WhiteboardBinding);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum WhiteboardBinding {
-    Pan,
     Select,
     Pen,
     Rectangle,
@@ -303,11 +302,6 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
         native_menu_section: NativeMenuSection::EditClipboard,
     },
     whiteboard_definition!(
-        Pan,
-        "Whiteboard: Pan Tool",
-        "Pan around the active Whiteboard Block."
-    ),
-    whiteboard_definition!(
         Select,
         "Whiteboard: Select Tool",
         "Select Whiteboard elements."
@@ -484,8 +478,7 @@ impl WhiteboardBinding {
     fn is_tool(self) -> bool {
         matches!(
             self,
-            Self::Pan
-                | Self::Select
+            Self::Select
                 | Self::Pen
                 | Self::Rectangle
                 | Self::Ellipse
@@ -506,7 +499,6 @@ impl WhiteboardBinding {
 
     fn storage_key(self) -> &'static str {
         match self {
-            Self::Pan => "whiteboard_pan",
             Self::Select => "whiteboard_select",
             Self::Pen => "whiteboard_pen",
             Self::Rectangle => "whiteboard_rectangle",
@@ -539,7 +531,6 @@ impl WhiteboardBinding {
 
     fn default_binding(self) -> &'static str {
         match self {
-            Self::Pan => "h",
             Self::Select => "v",
             Self::Pen => "p",
             Self::Rectangle => "r",
@@ -1298,7 +1289,7 @@ mod tests {
     fn whiteboard_tool_shortcut_should_not_match_while_editing_text() {
         use gpui::{KeyContext, Keymap};
 
-        let binding = BindingId::Whiteboard(WhiteboardBinding::Pan);
+        let binding = BindingId::Whiteboard(WhiteboardBinding::Select);
         let shortcut = default_binding(binding);
         let keymap = Keymap::new(vec![key_binding(binding, shortcut)]);
         let Ok(context) = KeyContext::parse(WHITEBOARD_TEXT_EDITING_CONTEXT) else {

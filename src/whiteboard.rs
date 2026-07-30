@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     fs,
     io::Cursor,
@@ -16,9 +16,11 @@ use gpui::{
     MouseButton, ParentElement as _, PathPromptOptions, Pixels, Styled as _, Window, div,
 };
 use gpui_component::input::{Copy, Cut, InputState, Paste, Redo, Undo};
-use gpui_component::{ActiveTheme as _, RopeExt as _, Theme};
+use gpui_component::{
+    ActiveTheme as _, RopeExt as _, Theme, WindowExt as _, dialog::DialogButtonProps, input::Input,
+};
 use gpui_whiteboard::{
-    BoardThumbnailView, LocalThumbnailSnapshot, RunStyle, Scene, StyleSpan, Tool,
+    BoardThumbnailView, LocalThumbnailSnapshot, RunStyle, Scene, StyleSpan, Template, Tool,
     WhiteboardCommand, WhiteboardStyle, WhiteboardStyleFn, WhiteboardView, merge_style_layers,
 };
 use os_spellcheck::SpellChecker;
@@ -304,6 +306,7 @@ impl Scratchpad {
         let style = self.whiteboard_style_fn();
         let preview_size = self.whiteboard_preview_size();
         let images_dir = self.store.whiteboard_images_dir().ok();
+        let templates = self.load_whiteboard_templates();
         self.whiteboards.clear();
         self.whiteboard_thumbnails.clear();
 
@@ -321,9 +324,13 @@ impl Scratchpad {
             let board_for_callbacks = board.clone();
             let callback_images_dir = images_dir.clone();
             let picker_parent = parent.clone();
+            let save_template_parent = parent.clone();
+            let delete_template_parent = parent.clone();
+            let board_templates = templates.clone();
             let image_cache = Rc::new(RefCell::new(HashMap::new()));
-            board.update(cx, |board, _| {
+            board.update(cx, |board, cx| {
                 board.set_native_shortcuts_enabled(false);
+                board.set_templates(board_templates, cx);
                 let parent = parent.clone();
                 board.set_on_change(Rc::new(move |scene_json, _, cx| {
                     let parent = parent.clone();
@@ -345,6 +352,26 @@ impl Scratchpad {
                     enabled
                         .then(|| whiteboard_calculation_completion(content, offset, rates))
                         .flatten()
+                }));
+                board.set_on_save_template(Rc::new(move |elements_json, window, cx| {
+                    let parent = save_template_parent.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = parent.update(cx, |scratchpad, cx| {
+                            scratchpad.open_save_whiteboard_template_dialog(
+                                elements_json,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                }));
+                board.set_on_delete_template(Rc::new(move |template_id, window, cx| {
+                    let parent = delete_template_parent.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = parent.update(cx, |scratchpad, cx| {
+                            scratchpad.confirm_delete_whiteboard_template(template_id, window, cx);
+                        });
+                    });
                 }));
                 board.set_on_image(Rc::new(move |src, rotation, _, _| {
                     whiteboard_image_source(src, rotation, &image_cache)
@@ -410,6 +437,128 @@ impl Scratchpad {
             self.whiteboards.push(Some(board));
             self.whiteboard_thumbnails.push(Some(thumbnail));
         }
+    }
+
+    fn load_whiteboard_templates(&self) -> Vec<Template> {
+        match self.store.load_whiteboard_templates() {
+            Ok(templates) => templates
+                .into_iter()
+                .map(|template| {
+                    Template::from_json(template.id, template.name, &template.elements_json)
+                })
+                .collect(),
+            Err(error) => {
+                eprintln!("Could not load Whiteboard templates: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn refresh_whiteboard_templates(&self, cx: &mut Context<Self>) {
+        let templates = self.load_whiteboard_templates();
+        for board in self.whiteboards.iter().flatten() {
+            board.update(cx, |board, cx| {
+                board.set_templates(templates.clone(), cx);
+            });
+        }
+    }
+
+    fn open_save_whiteboard_template_dialog(
+        &mut self,
+        elements_json: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Template name")
+                .default_value("")
+        });
+        let initialized = Rc::new(Cell::new(false));
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |dialog, window, cx| {
+            if !initialized.replace(true) {
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+            dialog
+                .title("Save as template")
+                .child(Input::new(&input))
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Save")
+                        .show_cancel(true),
+                )
+                .on_ok({
+                    let input = input.clone();
+                    let elements_json = elements_json.clone();
+                    let view = view.clone();
+                    move |_, _, cx| {
+                        let name = input.read(cx).value().trim().to_owned();
+                        let name = if name.is_empty() {
+                            "Untitled template".to_owned()
+                        } else {
+                            name
+                        };
+                        view.update(cx, |scratchpad, cx| {
+                            match scratchpad
+                                .store
+                                .create_whiteboard_template(&name, &elements_json)
+                            {
+                                Ok(_) => scratchpad.refresh_whiteboard_templates(cx),
+                                Err(error) => {
+                                    eprintln!("Could not save Whiteboard template: {error}");
+                                }
+                            }
+                        });
+                        true
+                    }
+                })
+        });
+    }
+
+    fn confirm_delete_whiteboard_template(
+        &mut self,
+        template_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .store
+            .load_whiteboard_templates()
+            .ok()
+            .and_then(|templates| {
+                templates
+                    .into_iter()
+                    .find(|template| template.id == template_id)
+            })
+            .map_or_else(|| "this template".to_owned(), |template| template.name);
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let delete_view = view.clone();
+            dialog
+                .title("Delete template?")
+                .description(format!(
+                    "“{name}” will be permanently deleted. This cannot be undone."
+                ))
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Delete")
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    delete_view.update(cx, |scratchpad, cx| {
+                        match scratchpad.store.delete_whiteboard_template(template_id) {
+                            Ok(()) => scratchpad.refresh_whiteboard_templates(cx),
+                            Err(error) => {
+                                eprintln!("Could not delete Whiteboard template: {error}");
+                            }
+                        }
+                    });
+                    true
+                })
+        });
     }
 
     fn whiteboard_style_fn(&self) -> WhiteboardStyleFn {
@@ -782,7 +931,6 @@ impl Scratchpad {
 
 fn whiteboard_tool(binding: WhiteboardBinding) -> Option<Tool> {
     Some(match binding {
-        WhiteboardBinding::Pan => Tool::Pan,
         WhiteboardBinding::Select => Tool::Select,
         WhiteboardBinding::Pen => Tool::Pen,
         WhiteboardBinding::Rectangle => Tool::Rect,

@@ -46,12 +46,12 @@ pub use scene::*;
 use gpui::{
     AnyElement, AnyView, App, AppContext, Bounds, Context, CursorStyle, Div, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PathBuilder,
-    PinchEvent, Pixels, Point, Render, Rgba, ScrollDelta, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Style, Styled, StyledImage, TransformationMatrix, UTF16Selection,
-    Window, canvas, div, fill, hsla, linear_color_stop, linear_gradient, point, px, relative, rgba,
-    size,
+    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement,
+    PathBuilder, PinchEvent, Pixels, Point, Render, Rgba, ScrollDelta, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Style, Styled, StyledImage, TransformationMatrix,
+    UTF16Selection, Window, canvas, div, fill, hsla, linear_color_stop, linear_gradient, point, px,
+    relative, rgba, size,
 };
 use serde::{Deserialize, Serialize};
 
@@ -218,7 +218,7 @@ impl Tool {
     /// keyboard shortcut where one exists (see [`shortcut`](Tool::shortcut)).
     fn label(self) -> &'static str {
         match self {
-            Tool::Pan => "Pan — drag to move (H)",
+            Tool::Pan => "Pan — drag to move (hold Space)",
             Tool::Select => "Select (V)",
             Tool::Pen => "Pen (P)",
             Tool::Rect => "Rectangle (R)",
@@ -242,7 +242,6 @@ impl Tool {
     /// The single-key shortcut that selects this tool, if any.
     fn shortcut(key: &str) -> Option<Tool> {
         Some(match key {
-            "h" => Tool::Pan,
             "v" => Tool::Select,
             "p" => Tool::Pen,
             "r" => Tool::Rect,
@@ -339,7 +338,7 @@ impl ToolGroup {
                 Tool::Star,
             ],
             ToolGroup::Lines => &[Tool::Pen, Tool::Line, Tool::Arrow, Tool::DashedArrow],
-            ToolGroup::PagesImages => &[Tool::MindMap, Tool::Flowchart, Tool::Embed, Tool::Image],
+            ToolGroup::PagesImages => &[Tool::MindMap, Tool::Flowchart, Tool::Image],
         }
     }
 
@@ -569,6 +568,30 @@ struct Pending {
     kind: ElementKind,
 }
 
+#[derive(Default)]
+struct TemporaryPan {
+    previous_tool: Option<Tool>,
+}
+
+impl TemporaryPan {
+    fn press(&mut self, tool: &mut Tool) -> bool {
+        if self.previous_tool.is_some() {
+            return false;
+        }
+        self.previous_tool = Some(*tool);
+        *tool = Tool::Pan;
+        true
+    }
+
+    fn release(&mut self, tool: &mut Tool) -> bool {
+        let Some(previous_tool) = self.previous_tool.take() else {
+            return false;
+        };
+        *tool = previous_tool;
+        true
+    }
+}
+
 /// A connector point shown on a hovered shape. `index` is 0/1/2/3 = top/right/bottom/left.
 #[derive(Clone, Copy, PartialEq)]
 struct ConnectPoint {
@@ -744,6 +767,7 @@ pub struct WhiteboardView {
     text_layout_cache: HashMap<u64, CachedTextLayout>,
     label_layout_cache: HashMap<u64, CachedLabelLayout>,
     tool: Tool,
+    space_pan: TemporaryPan,
     /// Keyboard focus — grabbed while editing a text element.
     focus: FocusHandle,
     /// The text element currently being edited (Text tool / double-click).
@@ -904,6 +928,7 @@ impl WhiteboardView {
             text_layout_cache: HashMap::new(),
             label_layout_cache: HashMap::new(),
             tool: Tool::Pan,
+            space_pan: TemporaryPan::default(),
             focus: cx.focus_handle(),
             editing: None,
             caret: 0,
@@ -1068,6 +1093,7 @@ impl WhiteboardView {
         self.read_only = read_only;
         if read_only {
             self.tool = Tool::Pan;
+            self.space_pan = TemporaryPan::default();
             self.selected.clear();
             self.editing = None;
             self.pending = None;
@@ -5434,6 +5460,19 @@ impl WhiteboardView {
             }
             return;
         }
+        // Space is a momentary hand tool while the canvas, rather than a text
+        // element, owns keyboard input. Key repeat must not replace the original
+        // tool saved on the first key-down.
+        let modifiers = ev.keystroke.modifiers;
+        if self.editing.is_none()
+            && ev.keystroke.key == "space"
+            && !(modifiers.platform || modifiers.control || modifiers.alt)
+        {
+            if self.space_pan.press(&mut self.tool) {
+                cx.notify();
+            }
+            return;
+        }
         // Not editing text → keys are board shortcuts (tools, delete, undo/redo).
         if self.editing.is_none() {
             if !self.handle_shortcut(ev, window, cx) {
@@ -5443,6 +5482,18 @@ impl WhiteboardView {
         }
         // Editing → full text-box key handling (caret, selection, edit, clipboard).
         self.text_edit_key(ev, window, cx);
+    }
+
+    fn on_key_up(&mut self, ev: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key != "space" {
+            cx.propagate();
+            return;
+        }
+        if !self.space_pan.release(&mut self.tool) {
+            cx.propagate();
+            return;
+        }
+        cx.notify();
     }
 }
 
@@ -7752,6 +7803,7 @@ impl Render for WhiteboardView {
         };
         root.on_pinch(cx.listener(Self::on_pinch))
             .on_key_down(cx.listener(Self::on_key))
+            .on_key_up(cx.listener(Self::on_key_up))
             // Files dragged from the OS land as `ExternalPaths`; hand them to the
             // host (which imports any images) at the drop point.
             .on_drop::<gpui::ExternalPaths>(cx.listener(
@@ -7789,6 +7841,31 @@ impl Render for WhiteboardView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_pan_should_restore_original_tool_after_key_repeat() {
+        let mut temporary_pan = TemporaryPan::default();
+        let mut tool = Tool::Pen;
+
+        let first_press = temporary_pan.press(&mut tool);
+        let repeated_press = temporary_pan.press(&mut tool);
+        let release = temporary_pan.release(&mut tool);
+
+        assert_eq!(
+            (first_press, repeated_press, release, tool),
+            (true, false, true, Tool::Pen)
+        );
+    }
+
+    #[test]
+    fn pan_should_not_have_a_toggle_shortcut() {
+        assert_eq!(Tool::shortcut("h"), None);
+    }
+
+    #[test]
+    fn pages_and_images_group_should_not_include_page_cards() {
+        assert!(!ToolGroup::PagesImages.tools().contains(&Tool::Embed));
+    }
 
     #[test]
     fn text_layout_cache_reuses_outlines_until_content_changes() {

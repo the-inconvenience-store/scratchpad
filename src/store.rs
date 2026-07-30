@@ -37,6 +37,13 @@ pub struct Store {
     path: PathBuf,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WhiteboardTemplate {
+    pub id: i64,
+    pub name: String,
+    pub elements_json: String,
+}
+
 impl Store {
     pub fn open_default() -> Result<Self, StoreError> {
         let project_dirs = ProjectDirs::from("dev", "Scratchpad", "Scratchpad")
@@ -83,6 +90,12 @@ impl Store {
                 value       TEXT NOT NULL,
                 updated_at  INTEGER NOT NULL DEFAULT (unixepoch())
             );
+            CREATE TABLE IF NOT EXISTS whiteboard_templates (
+                id            INTEGER PRIMARY KEY,
+                name          TEXT NOT NULL,
+                elements_json TEXT NOT NULL,
+                created_at    INTEGER NOT NULL DEFAULT (unixepoch())
+            );
             ",
         )?;
         migrate_block_language_columns(&connection)?;
@@ -104,6 +117,43 @@ impl Store {
         let path = parent.join("whiteboard-images");
         fs::create_dir_all(&path).map_err(StoreError::CreateWhiteboardImageDirectory)?;
         Ok(path)
+    }
+
+    pub(crate) fn load_whiteboard_templates(&self) -> Result<Vec<WhiteboardTemplate>, StoreError> {
+        let connection = self.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT id, name, elements_json
+             FROM whiteboard_templates
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(WhiteboardTemplate {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                elements_json: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn create_whiteboard_template(
+        &self,
+        name: &str,
+        elements_json: &str,
+    ) -> Result<i64, StoreError> {
+        let connection = self.connect()?;
+        connection.execute(
+            "INSERT INTO whiteboard_templates (name, elements_json)
+             VALUES (?1, ?2)",
+            params![name, elements_json],
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    pub(crate) fn delete_whiteboard_template(&self, id: i64) -> Result<(), StoreError> {
+        let connection = self.connect()?;
+        connection.execute("DELETE FROM whiteboard_templates WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -901,6 +951,50 @@ mod tests {
             .unwrap_or_else(|error| panic!("whiteboard should load: {error}"));
 
         assert_eq!(loaded, saved);
+        let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn whiteboard_templates_should_persist_and_delete() {
+        let store = temporary_store();
+        let first_id = store
+            .create_whiteboard_template("First", r#"[{"id":1}]"#)
+            .unwrap_or_else(|error| panic!("first template should save: {error}"));
+        let second_id = store
+            .create_whiteboard_template("Second", r#"[{"id":2}]"#)
+            .unwrap_or_else(|error| panic!("second template should save: {error}"));
+
+        assert_eq!(
+            store
+                .load_whiteboard_templates()
+                .unwrap_or_else(|error| panic!("templates should load: {error}")),
+            vec![
+                WhiteboardTemplate {
+                    id: second_id,
+                    name: "Second".to_owned(),
+                    elements_json: r#"[{"id":2}]"#.to_owned(),
+                },
+                WhiteboardTemplate {
+                    id: first_id,
+                    name: "First".to_owned(),
+                    elements_json: r#"[{"id":1}]"#.to_owned(),
+                },
+            ]
+        );
+
+        store
+            .delete_whiteboard_template(second_id)
+            .unwrap_or_else(|error| panic!("template should delete: {error}"));
+        assert_eq!(
+            store
+                .load_whiteboard_templates()
+                .unwrap_or_else(|error| panic!("templates should reload: {error}")),
+            vec![WhiteboardTemplate {
+                id: first_id,
+                name: "First".to_owned(),
+                elements_json: r#"[{"id":1}]"#.to_owned(),
+            }]
+        );
         let _ = fs::remove_file(store.path());
     }
 
