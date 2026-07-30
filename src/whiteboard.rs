@@ -37,28 +37,32 @@ use crate::{
 
 static IMAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+fn visible_whiteboard_anchor(
+    start_row: usize,
+    row_count: usize,
+    visible_rows: std::ops::Range<usize>,
+) -> Option<(usize, usize)> {
+    let block_end = start_row.saturating_add(row_count);
+    let anchor_row = start_row.max(visible_rows.start);
+    (anchor_row < block_end.min(visible_rows.end))
+        .then_some((anchor_row, anchor_row.saturating_sub(start_row)))
+}
+
 fn whiteboard_overlay_geometry(
     editor: &InputState,
     layout: &BlockLayout,
-    next_layout: Option<&BlockLayout>,
     line_height: Pixels,
 ) -> Option<(Pixels, Pixels)> {
-    let line_start = editor.text().line_start_offset(layout.start_row);
-    let line_end = editor.text().line_end_offset(layout.start_row);
+    let visible_rows = editor.visible_row_range()?;
+    let (anchor_row, rows_above_anchor) =
+        visible_whiteboard_anchor(layout.start_row, layout.row_count, visible_rows)?;
+    let line_start = editor.text().line_start_offset(anchor_row);
+    let line_end = editor.text().line_end_offset(anchor_row);
     let bounds = editor.range_to_bounds(&(line_start..line_end))?;
-    let reserved_height = line_height * layout.row_count as f32;
-    let height = next_layout
-        .and_then(|next| {
-            let next_start = editor.text().line_start_offset(next.start_row);
-            let next_end = editor.text().line_end_offset(next.start_row);
-            editor.range_to_bounds(&(next_start..next_end))
-        })
-        .map_or(reserved_height, |next_bounds| {
-            (next_bounds.origin.y - bounds.origin.y)
-                .max(line_height)
-                .min(reserved_height)
-        });
-    Some((bounds.origin.y - SCRATCHPAD_TITLE_BAR_HEIGHT, height))
+    let top =
+        bounds.origin.y - SCRATCHPAD_TITLE_BAR_HEIGHT - line_height * rows_above_anchor as f32;
+    let height = line_height * layout.row_count as f32;
+    Some((top, height))
 }
 
 fn whiteboard_text_features(content: &str, cx: &mut App) -> Vec<StyleSpan> {
@@ -664,12 +668,11 @@ impl Scratchpad {
         let line_height = editor.line_height().unwrap_or(Pixels::from(18.0));
         let mut previews = Vec::new();
 
-        for (index, ((block, layout), thumbnail)) in self
+        for ((block, layout), thumbnail) in self
             .blocks
             .iter()
             .zip(&self.block_layouts)
             .zip(&self.whiteboard_thumbnails)
-            .enumerate()
         {
             if block.kind != BlockKind::Whiteboard {
                 continue;
@@ -677,12 +680,8 @@ impl Scratchpad {
             let Some(thumbnail) = thumbnail else {
                 continue;
             };
-            let Some((top, height)) = whiteboard_overlay_geometry(
-                editor,
-                layout,
-                self.block_layouts.get(index + 1),
-                line_height,
-            ) else {
+            let Some((top, height)) = whiteboard_overlay_geometry(editor, layout, line_height)
+            else {
                 continue;
             };
             previews.push(
@@ -716,12 +715,8 @@ impl Scratchpad {
             if block.kind != BlockKind::Whiteboard {
                 continue;
             }
-            let Some((top, height)) = whiteboard_overlay_geometry(
-                editor,
-                layout,
-                self.block_layouts.get(index + 1),
-                line_height,
-            ) else {
+            let Some((top, height)) = whiteboard_overlay_geometry(editor, layout, line_height)
+            else {
                 continue;
             };
             let parent = parent.clone();
@@ -973,4 +968,24 @@ fn whiteboard_command(binding: WhiteboardBinding) -> Option<WhiteboardCommand> {
         WhiteboardBinding::Highlight => WhiteboardCommand::Highlight,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_whiteboard_anchor;
+
+    #[test]
+    fn visible_anchor_should_use_block_start_before_scrolling_past_it() {
+        assert_eq!(visible_whiteboard_anchor(10, 40, 0..20), Some((10, 0)));
+    }
+
+    #[test]
+    fn visible_anchor_should_preserve_offset_after_block_start_scrolls_out() {
+        assert_eq!(visible_whiteboard_anchor(10, 40, 25..50), Some((25, 15)));
+    }
+
+    #[test]
+    fn visible_anchor_should_hide_fully_scrolled_past_block() {
+        assert_eq!(visible_whiteboard_anchor(10, 40, 50..60), None);
+    }
 }
