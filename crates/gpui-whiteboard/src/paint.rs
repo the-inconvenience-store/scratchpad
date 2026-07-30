@@ -202,6 +202,7 @@ pub(crate) fn build_thumbnail_layers(
     mut text_layout_cache: Option<&mut HashMap<u64, CachedTextLayout>>,
     mut label_layout_cache: Option<&mut HashMap<u64, CachedLabelLayout>>,
     mut paint_kind_cache: Option<&mut HashMap<u64, Arc<ElementKind>>>,
+    text_path_cache: Option<Rc<RefCell<HashMap<u64, CachedScreenTextPaths>>>>,
 ) -> Vec<Layer> {
     let mindmap_connector_styles = mindmap_connector_styles(scene, None);
     let mut layers: Vec<Layer> = Vec::new();
@@ -326,6 +327,7 @@ pub(crate) fn build_thumbnail_layers(
                     id,
                     text_layout_cache.as_deref_mut(),
                     label_layout_cache.as_deref_mut(),
+                    text_path_cache.clone(),
                 );
                 band.push(ElemPaint {
                     kind: cached_paint_kind(paint_kind_cache.as_deref_mut(), id, kind),
@@ -463,6 +465,25 @@ mod prepared_paint_tests {
 
         assert!(mindmap_connector_styles(&scene, None).is_empty());
     }
+
+    #[test]
+    fn stroke_detail_is_reduced_only_when_points_are_subpixel() {
+        let points = [[0.0, 0.0], [0.1, 0.0], [0.2, 0.0], [1.0, 0.0]];
+        let mut zoomed_out = Vec::new();
+        for_each_render_stroke_point(&points, 0.1, |point, _| zoomed_out.push(point));
+        let mut zoomed_in = Vec::new();
+        for_each_render_stroke_point(&points, 8.0, |point, _| zoomed_in.push(point));
+
+        assert_eq!(zoomed_out, vec![points[0], points[3]]);
+        assert_eq!(zoomed_in, points);
+    }
+
+    #[test]
+    fn tiny_text_is_kept_while_editing() {
+        assert!(!should_paint_text_detail(18.0, 0.1, false));
+        assert!(should_paint_text_detail(18.0, 0.1, true));
+        assert!(should_paint_text_detail(18.0, 1.0, false));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -476,6 +497,7 @@ pub(crate) fn thumbnail_text_outline(
     element_id: u64,
     mut text_layout_cache: Option<&mut HashMap<u64, CachedTextLayout>>,
     label_layout_cache: Option<&mut HashMap<u64, CachedLabelLayout>>,
+    path_cache: Option<Rc<RefCell<HashMap<u64, CachedScreenTextPaths>>>>,
 ) -> Option<TextOutline> {
     if let ElementKind::Text(t) = kind {
         let layout = match text_layout_cache.as_deref_mut() {
@@ -485,6 +507,8 @@ pub(crate) fn thumbnail_text_outline(
             None => prepare_text_layout(font, &t.content, t.size, None, styles, 0),
         };
         return Some(TextOutline {
+            element_id,
+            layout_signature: layout.signature,
             segs: layout.segs.clone(),
             colored_segs: layout.colored_segs.clone(),
             bold_segs: layout.bold_segs.clone(),
@@ -495,10 +519,12 @@ pub(crate) fn thumbnail_text_outline(
             rotation: t.rotation,
             pivot: [t.x + layout.width / 2.0, t.y + layout.height / 2.0],
             line_height: layout.line_height,
+            font_size: t.size,
             caret: None,
             selection: Vec::new(),
             sel_color: hsla(0.0, 0.0, 0.0, 0.0),
             decorations: layout.decorations.clone(),
+            path_cache,
         });
     }
     if is_closed_shape(kind)
@@ -509,8 +535,13 @@ pub(crate) fn thumbnail_text_outline(
         let cached_label = label_layout_cache.map(|cache| {
             cached_label_layout(cache, font, element_id, kind, bx, by, bw, bh, text, styles)
         });
-        let (x, y, layout) = if let Some(label) = cached_label {
-            (bx + label.offset_x, by + label.offset_y, label.text)
+        let (x, y, font_size, layout) = if let Some(label) = cached_label {
+            (
+                bx + label.offset_x,
+                by + label.offset_y,
+                label.size,
+                label.text,
+            )
         } else {
             let block = shape_label_block(font, kind, bx, by, bw, bh, text);
             let layout = match text_layout_cache {
@@ -525,9 +556,11 @@ pub(crate) fn thumbnail_text_outline(
                 ),
                 None => prepare_text_layout(font, text, block.size, Some(block.wrap), styles, 0),
             };
-            (block.x, block.y, layout)
+            (block.x, block.y, block.size, layout)
         };
         return Some(TextOutline {
+            element_id,
+            layout_signature: layout.signature,
             segs: layout.segs.clone(),
             colored_segs: layout.colored_segs.clone(),
             bold_segs: layout.bold_segs.clone(),
@@ -538,10 +571,12 @@ pub(crate) fn thumbnail_text_outline(
             rotation: rot,
             pivot: [bx + bw / 2.0, by + bh / 2.0],
             line_height: layout.line_height,
+            font_size,
             caret: None,
             selection: Vec::new(),
             sel_color: hsla(0.0, 0.0, 0.0, 0.0),
             decorations: layout.decorations.clone(),
+            path_cache,
         });
     }
     None
@@ -768,6 +803,8 @@ pub(crate) fn prepare_text_layout(
 }
 
 pub(crate) struct TextOutline {
+    pub(crate) element_id: u64,
+    pub(crate) layout_signature: u64,
     pub(crate) segs: Arc<[font::Seg]>,
     pub(crate) colored_segs: Arc<[(u32, Arc<[font::Seg]>)]>,
     /// Bold glyphs' outlines, stroked over the fill (synthetic bold), + the
@@ -783,6 +820,7 @@ pub(crate) struct TextOutline {
     /// triangle's base-anchored text) still rotates with the shape.
     pub(crate) pivot: [f32; 2],
     pub(crate) line_height: f32,
+    pub(crate) font_size: f32,
     /// Caret's text-local top, when this text is being edited.
     pub(crate) caret: Option<[f32; 2]>,
     /// Selection highlight rects (text-local `[x, y, w, h]`), when editing.
@@ -791,12 +829,24 @@ pub(crate) struct TextOutline {
     pub(crate) sel_color: Hsla,
     /// Underline / strikethrough / highlight runs (text-local), from the styling.
     pub(crate) decorations: Arc<[font::Decoration]>,
+    pub(crate) path_cache: Option<Rc<RefCell<HashMap<u64, CachedScreenTextPaths>>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedScreenTextPaths {
+    signature: u64,
+    fill: Option<Path<Pixels>>,
+    colored: Vec<Option<Path<Pixels>>>,
+    bold: Option<Path<Pixels>>,
 }
 
 /// Paint a text element's vector outlines (and, when editing, its caret). Local
 /// glyph points are placed at `(x, y)`, rotated about the block's center, then
 /// projected to the screen — so text rotates and scales like the shapes.
 pub(crate) fn paint_text(t: &TextOutline, cam: Camera, origin: Point<Pixels>, window: &mut Window) {
+    if !should_paint_text_detail(t.font_size, cam.zoom, t.caret.is_some()) {
+        return;
+    }
     let color = t.color;
     let (cx, cy) = (t.pivot[0], t.pivot[1]);
     let tf = |p: [f32; 2]| {
@@ -863,27 +913,63 @@ pub(crate) fn paint_text(t: &TextOutline, cam: Camera, origin: Point<Pixels>, wi
             }
         }
     };
-    if !t.segs.is_empty() {
-        let mut pb = PathBuilder::fill();
-        emit(&mut pb, &t.segs);
-        if let Ok(path) = pb.build() {
+    let build_glyph_paths = || {
+        let fill = if t.segs.is_empty() {
+            None
+        } else {
+            let mut path = PathBuilder::fill();
+            emit(&mut path, &t.segs);
+            path.build().ok()
+        };
+        let colored = t
+            .colored_segs
+            .iter()
+            .map(|(_, segments)| {
+                let mut path = PathBuilder::fill();
+                emit(&mut path, segments);
+                path.build().ok()
+            })
+            .collect();
+        // Synthetic bold: stroke the bold glyphs' outlines over the solid fill
+        // (a doubled fill would cancel under even-odd winding and read hollow).
+        let bold = if t.bold_segs.is_empty() {
+            None
+        } else {
+            let zoom = cam.zoom.max(MIN_ZOOM);
+            let mut path = PathBuilder::stroke(px((t.bold_width * zoom).max(0.5)));
+            emit(&mut path, &t.bold_segs);
+            path.build().ok()
+        };
+        CachedScreenTextPaths {
+            signature: screen_text_path_signature(t, cam, origin),
+            fill,
+            colored,
+            bold,
+        }
+    };
+    let paths = if let Some(cache) = &t.path_cache {
+        let signature = screen_text_path_signature(t, cam, origin);
+        let mut cache = cache.borrow_mut();
+        if cache
+            .get(&t.element_id)
+            .is_none_or(|paths| paths.signature != signature)
+        {
+            cache.insert(t.element_id, build_glyph_paths());
+        }
+        cache.get(&t.element_id).cloned()
+    } else {
+        Some(build_glyph_paths())
+    };
+    if let Some(paths) = paths {
+        if let Some(path) = paths.fill {
             window.paint_path(path, color);
         }
-    }
-    for (color, segments) in t.colored_segs.iter() {
-        let mut pb = PathBuilder::fill();
-        emit(&mut pb, segments);
-        if let Ok(path) = pb.build() {
-            window.paint_path(path, u32_to_hsla(*color));
+        for ((color, _), path) in t.colored_segs.iter().zip(paths.colored) {
+            if let Some(path) = path {
+                window.paint_path(path, u32_to_hsla(*color));
+            }
         }
-    }
-    // Synthetic bold: stroke the bold glyphs' outlines over the solid fill (a
-    // doubled fill would cancel under even-odd winding and read as hollow).
-    if !t.bold_segs.is_empty() {
-        let zoom = cam.zoom.max(MIN_ZOOM);
-        let mut pb = PathBuilder::stroke(px((t.bold_width * zoom).max(0.5)));
-        emit(&mut pb, &t.bold_segs);
-        if let Ok(path) = pb.build() {
+        if let Some(path) = paths.bold {
             window.paint_path(path, color);
         }
     }
@@ -903,6 +989,30 @@ pub(crate) fn paint_text(t: &TextOutline, cam: Camera, origin: Point<Pixels>, wi
             window.paint_path(path, color);
         }
     }
+}
+
+fn should_paint_text_detail(font_size: f32, zoom: f32, editing: bool) -> bool {
+    editing || font_size * zoom.max(MIN_ZOOM) >= MIN_TEXT_DETAIL_PX
+}
+
+fn screen_text_path_signature(t: &TextOutline, cam: Camera, origin: Point<Pixels>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    t.layout_signature.hash(&mut hasher);
+    for value in [
+        t.x,
+        t.y,
+        t.rotation,
+        t.pivot[0],
+        t.pivot[1],
+        cam.x,
+        cam.y,
+        cam.zoom,
+        f32::from(origin.x),
+        f32::from(origin.y),
+    ] {
+        value.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Paint one element at the current camera.
@@ -966,12 +1076,39 @@ pub(crate) fn paint_stroke(
     }
     let z = cam.zoom.max(MIN_ZOOM);
     let mut pb = PathBuilder::stroke(px((world_w * z).max(0.5)));
-    pb.move_to(to_screen(points[0][0], points[0][1], cam, origin));
-    for p in &points[1..] {
-        pb.line_to(to_screen(p[0], p[1], cam, origin));
-    }
+    for_each_render_stroke_point(points, z, |point, first| {
+        let screen = to_screen(point[0], point[1], cam, origin);
+        if first {
+            pb.move_to(screen);
+        } else {
+            pb.line_to(screen);
+        }
+    });
     if let Ok(path) = pb.build() {
         window.paint_path(path, ink);
+    }
+}
+
+fn for_each_render_stroke_point(
+    points: &[[f32; 2]],
+    zoom: f32,
+    mut visit: impl FnMut([f32; 2], bool),
+) {
+    let Some(&first) = points.first() else {
+        return;
+    };
+    visit(first, true);
+    let threshold_world = MIN_RENDER_POINT_PX / zoom.max(MIN_ZOOM);
+    let threshold_sq = threshold_world * threshold_world;
+    let mut previous = first;
+    for (index, &point) in points.iter().enumerate().skip(1) {
+        let is_last = index + 1 == points.len();
+        let dx = point[0] - previous[0];
+        let dy = point[1] - previous[1];
+        if is_last || dx * dx + dy * dy >= threshold_sq {
+            visit(point, false);
+            previous = point;
+        }
     }
 }
 

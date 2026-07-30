@@ -17,10 +17,11 @@
 //! camera and a host can supply a custom face ([`Font`]). See `README.md` for the
 //! full API and usage; design notes in `docs/whiteboard-architecture.md`.
 //!
-//! Perf note: element geometry is re-tessellated when painted (as GPUI's own
-//! `painting`/`brush` examples do), but rendering is viewport-culled and text
-//! glyph layouts are cached. A built-`Path` cache remains a further optimization
-//! for extremely dense visible scenes.
+//! Rendering uses native quad fast paths for upright box shapes, a retained
+//! spatial index for viewport culling, and caches for glyph layout, immutable
+//! element geometry, and screen-space text paths. Zoomed-out freehand/text detail
+//! is reduced only below subpixel/legibility thresholds; persisted scene data is
+//! never simplified.
 
 mod font;
 mod geometry;
@@ -29,7 +30,7 @@ mod paint;
 mod render_perf;
 mod scene;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -48,7 +49,7 @@ use gpui::{
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement,
-    PathBuilder, PinchEvent, Pixels, Point, Render, Rgba, ScrollDelta, ScrollWheelEvent,
+    Path, PathBuilder, PinchEvent, Pixels, Point, Render, Rgba, ScrollDelta, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Style, Styled, StyledImage, TransformationMatrix,
     UTF16Selection, Window, canvas, div, fill, hsla, linear_color_stop, linear_gradient, point, px,
     quad, relative, rgba, size,
@@ -91,6 +92,12 @@ const WIDTH_MAX: f32 = 20.0;
 const WIDTH_SLIDER_W: f32 = 156.0;
 /// Minimum on-screen gap between recorded freehand points (input thinning).
 const MIN_POINT_PX: f32 = 2.0;
+/// Points closer than this on screen are visually redundant during rendering.
+/// Input keeps the full stored stroke; zooming back in restores every detail.
+const MIN_RENDER_POINT_PX: f32 = 0.75;
+/// Vector glyph detail below this screen size is not legible and costs more
+/// than the pixel coverage it contributes.
+const MIN_TEXT_DETAIL_PX: f32 = 3.0;
 /// Hit-test tolerance around an element's bounds, in screen px.
 const SELECT_PAD: f32 = 6.0;
 /// Most undo steps kept (bounds memory; each step is a scene snapshot).
@@ -775,6 +782,7 @@ pub struct WhiteboardView {
     /// repeatedly cloning strings and freehand point buffers when only camera
     /// or UI state changed.
     paint_kind_cache: HashMap<u64, Arc<ElementKind>>,
+    text_path_cache: Rc<RefCell<HashMap<u64, CachedScreenTextPaths>>>,
     spatial_index: SceneSpatialIndex,
     geometry_revision: u64,
     indexed_geometry_revision: u64,
@@ -903,6 +911,7 @@ pub struct BoardThumbnailView {
     font: Font,
     on_image: Option<ImageFn>,
     paint_kind_cache: HashMap<u64, Arc<ElementKind>>,
+    text_path_cache: Rc<RefCell<HashMap<u64, CachedScreenTextPaths>>>,
 }
 
 enum ThumbnailSource {
@@ -951,6 +960,7 @@ impl WhiteboardView {
             text_layout_cache: HashMap::new(),
             label_layout_cache: HashMap::new(),
             paint_kind_cache: HashMap::new(),
+            text_path_cache: Rc::new(RefCell::new(HashMap::new())),
             spatial_index: SceneSpatialIndex::default(),
             geometry_revision: 1,
             indexed_geometry_revision: 0,
@@ -2655,6 +2665,22 @@ impl WhiteboardView {
         if self.indexed_geometry_revision != self.geometry_revision {
             self.spatial_index.rebuild(&self.scene);
             self.indexed_geometry_revision = self.geometry_revision;
+            let cache_limit = self.scene.elements.len().saturating_add(64);
+            if self.paint_kind_cache.len() > cache_limit
+                || self.text_path_cache.borrow().len() > cache_limit
+            {
+                let live_ids = self
+                    .scene
+                    .elements
+                    .iter()
+                    .map(|element| element.id)
+                    .collect::<HashSet<_>>();
+                self.paint_kind_cache
+                    .retain(|element_id, _| live_ids.contains(element_id));
+                self.text_path_cache
+                    .borrow_mut()
+                    .retain(|element_id, _| live_ids.contains(element_id));
+            }
         }
         self.spatial_index.visible_indices(viewport)
     }
@@ -5650,6 +5676,7 @@ impl BoardThumbnailView {
             font: Font::default(),
             on_image: None,
             paint_kind_cache: HashMap::new(),
+            text_path_cache: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 
@@ -5666,6 +5693,7 @@ impl BoardThumbnailView {
             font: Font::default(),
             on_image: None,
             paint_kind_cache: HashMap::new(),
+            text_path_cache: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 
@@ -5730,6 +5758,7 @@ impl Render for BoardThumbnailView {
                     None,
                     None,
                     Some(&mut self.paint_kind_cache),
+                    Some(self.text_path_cache.clone()),
                 );
                 (cam, layers)
             }
@@ -5754,6 +5783,7 @@ impl Render for BoardThumbnailView {
                         None,
                         None,
                         Some(&mut board.paint_kind_cache),
+                        Some(board.text_path_cache.clone()),
                     )
                 });
                 (cam, layers)
@@ -6019,6 +6049,7 @@ impl WhiteboardView {
             Some(&mut self.text_layout_cache),
             Some(&mut self.label_layout_cache),
             Some(&mut self.paint_kind_cache),
+            Some(self.text_path_cache.clone()),
         );
         let board_layer = canvas(
             move |bounds, _, _| bounds_cell.set(bounds),
@@ -6302,6 +6333,8 @@ impl Render for WhiteboardView {
                             Vec::new()
                         };
                         Some(TextOutline {
+                            element_id: id,
+                            layout_signature: layout.signature,
                             segs: layout.segs.clone(),
                             colored_segs: layout.colored_segs.clone(),
                             bold_segs: layout.bold_segs.clone(),
@@ -6312,10 +6345,12 @@ impl Render for WhiteboardView {
                             rotation: t.rotation,
                             pivot: [t.x + layout.width / 2.0, t.y + layout.height / 2.0],
                             line_height: layout.line_height,
+                            font_size: t.size,
                             caret,
                             selection,
                             sel_color: sel_fill,
                             decorations: layout.decorations.clone(),
+                            path_cache: Some(self.text_path_cache.clone()),
                         })
                     } else if is_closed_shape(kind)
                         && let Some((bx, by, bw, bh, rot)) = box_like(kind)
@@ -6362,6 +6397,8 @@ impl Render for WhiteboardView {
                             Vec::new()
                         };
                         Some(TextOutline {
+                            element_id: id,
+                            layout_signature: label_layout.text.signature,
                             segs: label_layout.text.segs.clone(),
                             colored_segs: label_layout.text.colored_segs.clone(),
                             bold_segs: label_layout.text.bold_segs.clone(),
@@ -6372,10 +6409,12 @@ impl Render for WhiteboardView {
                             rotation: rot,
                             pivot: [bx + bw / 2.0, by + bh / 2.0],
                             line_height: label_layout.text.line_height,
+                            font_size: label_layout.size,
                             caret,
                             selection,
                             sel_color: sel_fill,
                             decorations: label_layout.text.decorations.clone(),
+                            path_cache: Some(self.text_path_cache.clone()),
                         })
                     } else {
                         None
