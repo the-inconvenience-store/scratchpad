@@ -85,6 +85,7 @@ world-space `f32` (see [`Camera`](#camera)).
 | [`WhiteboardView::scene`](#whiteboardviewscene) | method | `fn scene(&self) -> &Scene` | Borrow the current board document |
 | [`WhiteboardView::tool`](#whiteboardviewtool) | method | `fn tool(&self) -> Tool` | The active tool |
 | [`WhiteboardView::set_tool`](#whiteboardviewset_tool) | method | `fn set_tool(&mut self, tool: Tool, cx)` | Switch the active tool |
+| [`WhiteboardView::set_temporary_pan_keystroke`](#temporary-pan-shortcut) | method | `fn set_temporary_pan_keystroke(&mut self, keystroke: Keystroke, cx)` | Customize the hold-to-pan shortcut |
 | [`WhiteboardView::reset_view`](#whiteboardviewreset_view) | method | `fn reset_view(&mut self, cx)` | Back to the origin at 100% |
 | [`WhiteboardView::zoom_in`](#whiteboardviewzoom_in--whiteboardviewzoom_out) | method | `fn zoom_in(&mut self, cx)` | Zoom a step about the canvas center |
 | [`WhiteboardView::zoom_out`](#whiteboardviewzoom_in--whiteboardviewzoom_out) | method | `fn zoom_out(&mut self, cx)` | Zoom out a step about the canvas center |
@@ -1089,6 +1090,20 @@ A read-only board renders without the toolbar or any editing affordances and
 ignores editing input (wheel pan/zoom too — it sits quietly inside another
 scroll surface). Used by [`BoardEmbedView`](#boardembedview); also togglable
 live on any view.
+
+### Temporary Pan shortcut
+
+```rust
+pub fn set_temporary_pan_keystroke(
+    &mut self,
+    keystroke: Keystroke,
+    cx: &mut Context<Self>,
+)
+```
+
+Set the shortcut that temporarily activates the Pan tool while held. Releasing
+the key restores the tool that was active before it was pressed. The default is
+`Space`; hosts can replace it with a persisted user keybinding.
 
 ### Mind-map & flowchart seeds
 

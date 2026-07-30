@@ -46,8 +46,8 @@ pub use scene::*;
 use gpui::{
     AnyElement, AnyView, App, AppContext, Bounds, Context, CursorStyle, Div, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement,
+    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement,
     PathBuilder, PinchEvent, Pixels, Point, Render, Rgba, ScrollDelta, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Style, Styled, StyledImage, TransformationMatrix,
     UTF16Selection, Window, canvas, div, fill, hsla, linear_color_stop, linear_gradient, point, px,
@@ -72,6 +72,11 @@ const VIEWPORT_CULL_MARGIN_PX: f32 = 96.0;
 fn accepts_wheel_input(read_only: bool) -> bool {
     !read_only
 }
+
+fn matches_temporary_pan_shortcut(pressed: &Keystroke, configured: &Keystroke) -> bool {
+    pressed.key == configured.key && pressed.modifiers == configured.modifiers
+}
+
 /// Pen nib in screen px. A stored width is world-space (`NIB / zoom` at draw
 /// time) so strokes/shapes feel like a constant nib yet scale with the content.
 /// Also the default of [`WhiteboardView::active_width`].
@@ -767,7 +772,8 @@ pub struct WhiteboardView {
     text_layout_cache: HashMap<u64, CachedTextLayout>,
     label_layout_cache: HashMap<u64, CachedLabelLayout>,
     tool: Tool,
-    space_pan: TemporaryPan,
+    temporary_pan: TemporaryPan,
+    temporary_pan_keystroke: Keystroke,
     /// Keyboard focus — grabbed while editing a text element.
     focus: FocusHandle,
     /// The text element currently being edited (Text tool / double-click).
@@ -929,7 +935,11 @@ impl WhiteboardView {
             text_layout_cache: HashMap::new(),
             label_layout_cache: HashMap::new(),
             tool: Tool::Pan,
-            space_pan: TemporaryPan::default(),
+            temporary_pan: TemporaryPan::default(),
+            temporary_pan_keystroke: Keystroke {
+                key: "space".to_owned(),
+                ..Keystroke::default()
+            },
             focus: cx.focus_handle(),
             editing: None,
             caret: 0,
@@ -1094,7 +1104,7 @@ impl WhiteboardView {
         self.read_only = read_only;
         if read_only {
             self.tool = Tool::Pan;
-            self.space_pan = TemporaryPan::default();
+            self.temporary_pan = TemporaryPan::default();
             self.selected.clear();
             self.editing = None;
             self.pending = None;
@@ -1133,6 +1143,15 @@ impl WhiteboardView {
     /// are allowed to propagate to the containing application.
     pub fn set_native_shortcuts_enabled(&mut self, enabled: bool) {
         self.native_shortcuts_enabled = enabled;
+    }
+
+    /// Set the hold-to-pan shortcut. The previous tool is restored on key release.
+    pub fn set_temporary_pan_keystroke(&mut self, keystroke: Keystroke, cx: &mut Context<Self>) {
+        let restored = self.temporary_pan.release(&mut self.tool);
+        self.temporary_pan_keystroke = keystroke;
+        if restored {
+            cx.notify();
+        }
     }
 
     /// Execute a host-dispatched whiteboard command.
@@ -5461,15 +5480,13 @@ impl WhiteboardView {
             }
             return;
         }
-        // Space is a momentary hand tool while the canvas, rather than a text
-        // element, owns keyboard input. Key repeat must not replace the original
-        // tool saved on the first key-down.
-        let modifiers = ev.keystroke.modifiers;
+        // The configured shortcut is a momentary hand tool while the canvas,
+        // rather than a text element, owns keyboard input. Key repeat must not
+        // replace the original tool saved on the first key-down.
         if self.editing.is_none()
-            && ev.keystroke.key == "space"
-            && !(modifiers.platform || modifiers.control || modifiers.alt)
+            && matches_temporary_pan_shortcut(&ev.keystroke, &self.temporary_pan_keystroke)
         {
-            if self.space_pan.press(&mut self.tool) {
+            if self.temporary_pan.press(&mut self.tool) {
                 cx.notify();
             }
             return;
@@ -5486,11 +5503,11 @@ impl WhiteboardView {
     }
 
     fn on_key_up(&mut self, ev: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if ev.keystroke.key != "space" {
+        if ev.keystroke.key != self.temporary_pan_keystroke.key {
             cx.propagate();
             return;
         }
-        if !self.space_pan.release(&mut self.tool) {
+        if !self.temporary_pan.release(&mut self.tool) {
             cx.propagate();
             return;
         }
@@ -7886,6 +7903,20 @@ mod tests {
             (first_press, repeated_press, release, tool),
             (true, false, true, Tool::Pen)
         );
+    }
+
+    #[test]
+    fn temporary_pan_shortcut_should_match_a_custom_key_and_modifiers() {
+        let Ok(configured) = Keystroke::parse("shift-h") else {
+            panic!("invalid test shortcut");
+        };
+        let pressed = Keystroke {
+            key: "h".to_owned(),
+            modifiers: configured.modifiers,
+            key_char: Some("H".to_owned()),
+        };
+
+        assert!(matches_temporary_pan_shortcut(&pressed, &configured));
     }
 
     #[test]

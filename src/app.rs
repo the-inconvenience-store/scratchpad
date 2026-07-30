@@ -28,12 +28,12 @@ use crate::{
     editor::PendingBlockBoundaryMove,
     editor_preferences::EditorPreferences,
     keybinds::{
-        ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT, WHITEBOARD_CONTEXT,
-        WHITEBOARD_TEXT_EDITING_CONTEXT,
+        BindingId, ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT, WHITEBOARD_CONTEXT,
+        WHITEBOARD_TEXT_EDITING_CONTEXT, WhiteboardBinding,
     },
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
     model::{Block, BlockLayout, block_index_at, encode_for_editor, layouts},
-    settings::{SettingsView, register_settings_launcher},
+    settings::{KeybindingChanged, SettingsView, register_settings_launcher},
     spellcheck::SpellcheckPreference,
     store::Store,
     theme_preferences::ThemePreference,
@@ -177,6 +177,11 @@ impl Scratchpad {
         let whiteboard_style = Rc::new(RefCell::new(style_from_theme(cx.theme())));
         let whiteboard_style_for_theme = whiteboard_style.clone();
         let _subscriptions = vec![
+            cx.subscribe(&settings, |this, _, event: &KeybindingChanged, cx| {
+                if event.id == BindingId::Whiteboard(WhiteboardBinding::Pan) {
+                    this.set_whiteboard_temporary_pan_binding(&event.binding, cx);
+                }
+            }),
             cx.observe_global::<SpellcheckPreference>(|this, cx| {
                 this.spellcheck_enabled = cx.global::<SpellcheckPreference>().enabled;
                 this.schedule_spellcheck(cx);

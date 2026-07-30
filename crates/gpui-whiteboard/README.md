@@ -208,6 +208,7 @@ drive them — but they're here for custom chrome):
 | --- | --- | --- |
 | `tool` / `set_tool` | `fn tool(&self) -> Tool` · `fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>)` | Read / set the active [`Tool`](#tool). |
 | `read_only` / `set_read_only` | `fn read_only(&self) -> bool` · `fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>)` | Read / toggle forced-pan read-only mode. |
+| `set_temporary_pan_keystroke` | `fn set_temporary_pan_keystroke(&mut self, keystroke: Keystroke, cx: &mut Context<Self>)` | Customize the hold-to-pan shortcut. |
 | `zoom_in` / `zoom_out` / `reset_view` | `fn …(&mut self, cx: &mut Context<Self>)` | Zoom about the viewport center; `reset_view` returns to 100% at the origin. |
 | `undo` / `redo` | `fn …(&mut self, window: &mut Window, cx: &mut Context<Self>)` | Step the history. (`⌘Z` / `⌘⇧Z` do this already.) |
 | `scene` | `fn scene(&self) -> &Scene` | Borrow the current model — e.g. to persist after an `add_embed`/`add_image_at` (which don't auto-fire `on_change`). |
@@ -441,7 +442,8 @@ The view handles these when it has focus (it focuses on a canvas click):
 
 | Input | Action |
 | --- | --- |
-| `H` `V` `P` `R` `O` `D` `G` `U` `S` `X` `L` `A` `T` `I` | pick a tool (pan, select, pen, rect, ellipse, diamond, triangle, rounded-rect, star, hexagon, line, arrow, text, image) |
+| `V` `P` `R` `O` `D` `G` `U` `S` `X` `L` `A` `T` `I` | pick a tool (select, pen, rect, ellipse, diamond, triangle, rounded-rect, star, hexagon, line, arrow, text, image) |
+| hold `Space` | temporarily use the Pan tool; release to restore the previous tool (the host can customize this shortcut) |
 | `⌫` / `Delete` | delete the selection |
 | `⌘Z` / `⌘⇧Z` | undo / redo |
 | `⌘C` / `⌘X` / `⌘V` | copy / cut / paste the selection |

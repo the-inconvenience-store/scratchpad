@@ -46,6 +46,7 @@ pub struct WhiteboardAction(pub WhiteboardBinding);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum WhiteboardBinding {
+    Pan,
     Select,
     Pen,
     Rectangle,
@@ -302,6 +303,11 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
         native_menu_section: NativeMenuSection::EditClipboard,
     },
     whiteboard_definition!(
+        Pan,
+        "Whiteboard: Temporary Pan Tool",
+        "Hold this shortcut to pan, then release it to restore the previous tool."
+    ),
+    whiteboard_definition!(
         Select,
         "Whiteboard: Select Tool",
         "Select Whiteboard elements."
@@ -478,7 +484,8 @@ impl WhiteboardBinding {
     fn is_tool(self) -> bool {
         matches!(
             self,
-            Self::Select
+            Self::Pan
+                | Self::Select
                 | Self::Pen
                 | Self::Rectangle
                 | Self::Ellipse
@@ -499,6 +506,7 @@ impl WhiteboardBinding {
 
     fn storage_key(self) -> &'static str {
         match self {
+            Self::Pan => "whiteboard_pan",
             Self::Select => "whiteboard_select",
             Self::Pen => "whiteboard_pen",
             Self::Rectangle => "whiteboard_rectangle",
@@ -531,6 +539,7 @@ impl WhiteboardBinding {
 
     fn default_binding(self) -> &'static str {
         match self {
+            Self::Pan => "space",
             Self::Select => "v",
             Self::Pen => "p",
             Self::Rectangle => "r",
@@ -577,7 +586,9 @@ pub fn install(config: &KeybindingConfig, cx: &mut App) {
         ),
     ]);
     for definition in BINDING_DEFINITIONS {
-        cx.bind_keys([key_binding(definition.id, config.binding(definition.id))]);
+        if uses_gpui_key_binding(definition.id) {
+            cx.bind_keys([key_binding(definition.id, config.binding(definition.id))]);
+        }
         if let Some(binding) =
             whiteboard_standard_key_binding(definition.id, config.binding(definition.id))
         {
@@ -604,7 +615,9 @@ pub fn replace(
     store
         .set_keybinding(id.storage_key(), persisted)
         .map_err(KeybindingError::Store)?;
-    bind_replacement(cx, id, &previous, binding);
+    if uses_gpui_key_binding(id) {
+        bind_replacement(cx, id, &previous, binding);
+    }
     config.set(id, binding.to_owned());
     install_native_menus(cx);
     Ok(())
@@ -678,6 +691,10 @@ fn default_binding(id: BindingId) -> &'static str {
         BindingId::Paste => "secondary-v",
         BindingId::Whiteboard(binding) => binding.default_binding(),
     }
+}
+
+fn uses_gpui_key_binding(id: BindingId) -> bool {
+    id != BindingId::Whiteboard(WhiteboardBinding::Pan)
 }
 
 fn action_name(id: BindingId) -> &'static str {
@@ -1148,6 +1165,23 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert!(invalid.is_empty(), "invalid default shortcuts: {invalid:?}");
+    }
+
+    #[test]
+    fn temporary_pan_should_be_configurable_without_a_sticky_gpui_binding() {
+        let id = BindingId::Whiteboard(WhiteboardBinding::Pan);
+        let definition = BINDING_DEFINITIONS
+            .iter()
+            .find(|definition| definition.id == id);
+
+        assert_eq!(
+            (
+                definition.map(|definition| definition.category),
+                default_binding(id),
+                uses_gpui_key_binding(id),
+            ),
+            (Some("Whiteboard"), "space", false)
+        );
     }
 
     #[test]

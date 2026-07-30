@@ -12,7 +12,7 @@ use std::{
 
 use gpui::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EntityId, Focusable as _,
-    Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent,
+    Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
     MouseButton, ParentElement as _, PathPromptOptions, Pixels, Styled as _, Window, div,
 };
 use gpui_component::input::{Copy, Cut, InputState, Paste, Redo, Undo};
@@ -30,7 +30,7 @@ use crate::{
     calculation::{
         calculation_snapshot, whiteboard_calculation_completion, whiteboard_calculation_ranges,
     },
-    keybinds::{WhiteboardAction, WhiteboardBinding},
+    keybinds::{BindingId, WhiteboardAction, WhiteboardBinding},
     language::{PLAIN_TEXT_ID, detect_syntax},
     model::{Block, BlockKind, BlockLayout},
 };
@@ -311,6 +311,12 @@ impl Scratchpad {
         let preview_size = self.whiteboard_preview_size();
         let images_dir = self.store.whiteboard_images_dir().ok();
         let templates = self.load_whiteboard_templates();
+        let temporary_pan_keystroke = Keystroke::parse(
+            self.settings
+                .read(cx)
+                .keybinding(BindingId::Whiteboard(WhiteboardBinding::Pan)),
+        )
+        .ok();
         self.whiteboards.clear();
         self.whiteboard_thumbnails.clear();
 
@@ -335,6 +341,9 @@ impl Scratchpad {
             let thumbnail_image_cache = image_cache.clone();
             board.update(cx, |board, cx| {
                 board.set_native_shortcuts_enabled(false);
+                if let Some(keystroke) = temporary_pan_keystroke.clone() {
+                    board.set_temporary_pan_keystroke(keystroke, cx);
+                }
                 board.set_templates(board_templates, cx);
                 let parent = parent.clone();
                 board.set_on_change(Rc::new(move |scene_json, _, cx| {
@@ -470,6 +479,21 @@ impl Scratchpad {
         for board in self.whiteboards.iter().flatten() {
             board.update(cx, |board, cx| {
                 board.set_templates(templates.clone(), cx);
+            });
+        }
+    }
+
+    pub(crate) fn set_whiteboard_temporary_pan_binding(
+        &self,
+        binding: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(keystroke) = Keystroke::parse(binding) else {
+            return;
+        };
+        for board in self.whiteboards.iter().flatten() {
+            board.update(cx, |board, cx| {
+                board.set_temporary_pan_keystroke(keystroke.clone(), cx);
             });
         }
     }
@@ -933,6 +957,7 @@ impl Scratchpad {
 
 fn whiteboard_tool(binding: WhiteboardBinding) -> Option<Tool> {
     Some(match binding {
+        WhiteboardBinding::Pan => Tool::Pan,
         WhiteboardBinding::Select => Tool::Select,
         WhiteboardBinding::Pen => Tool::Pen,
         WhiteboardBinding::Rectangle => Tool::Rect,

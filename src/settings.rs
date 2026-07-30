@@ -1,9 +1,9 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    App, Context, Entity, EntityId, FocusHandle, Focusable, Global, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
@@ -174,6 +174,14 @@ pub struct SettingsView {
 }
 
 #[derive(Clone)]
+pub(crate) struct KeybindingChanged {
+    pub(crate) id: BindingId,
+    pub(crate) binding: String,
+}
+
+impl EventEmitter<KeybindingChanged> for SettingsView {}
+
+#[derive(Clone)]
 struct SettingsLauncher {
     owner: EntityId,
     settings: Entity<SettingsView>,
@@ -234,6 +242,7 @@ impl SettingsView {
             Ok(()) => {
                 self.recording = None;
                 self.error = None;
+                cx.emit(KeybindingChanged { id, binding });
             }
             Err(error) => self.error = Some((id, error.to_string())),
         }
@@ -242,10 +251,20 @@ impl SettingsView {
 
     fn reset_binding(&mut self, id: BindingId, cx: &mut Context<Self>) {
         match keybinds::reset(&self.store, &mut self.config, id, cx) {
-            Ok(()) => self.error = None,
+            Ok(()) => {
+                self.error = None;
+                cx.emit(KeybindingChanged {
+                    id,
+                    binding: self.config.binding(id).to_owned(),
+                });
+            }
             Err(error) => self.error = Some((id, error.to_string())),
         }
         cx.notify();
+    }
+
+    pub(crate) fn keybinding(&self, id: BindingId) -> &str {
+        self.config.binding(id)
     }
 
     fn setting_pages(&self, cx: &mut Context<Self>) -> Vec<SettingPage> {
