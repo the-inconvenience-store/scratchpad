@@ -74,6 +74,7 @@ It renders through GPUI's headless Metal renderer and covers:
 - a sparse 10,000-element scene for viewport-index performance;
 - zoomed-out detail for text/stroke level-of-detail behavior;
 - alternating camera zoom for dynamic path invalidation;
+- alternating camera translation for pan responsiveness;
 - an explicit GPU-completion/readback workload.
 
 Criterion's regular render durations include frame update, draw, and real Metal

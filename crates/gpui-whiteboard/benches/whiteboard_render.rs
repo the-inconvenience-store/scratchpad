@@ -402,6 +402,43 @@ fn whiteboard_camera_change_frame_benchmark(element_count: &usize, cx: &mut Benc
 }
 
 #[gpui::bench(
+    inputs = camera_element_counts(),
+    group = "Whiteboard pan GPU frame",
+    input_name = "elements",
+    sample_size = 15,
+    fps = 120
+)]
+fn whiteboard_pan_frame_benchmark(element_count: &usize, cx: &mut BenchAppContext) {
+    let samples = Rc::new(RefCell::new(PhaseSamples::default()));
+    let forward = Rc::new(std::cell::Cell::new(true));
+    let mut window = cx.add_empty_window();
+    let root = window.update(|window, cx| {
+        let board =
+            cx.new(|cx| WhiteboardView::new(mixed_scene(*element_count), benchmark_style(), cx));
+        window.replace_root(cx, |_, _| MeasuredView {
+            child: board,
+            samples: samples.clone(),
+        })
+    });
+
+    cx.bench_renderer(root, move |view, _, cx| {
+        let direction = if forward.replace(!forward.get()) {
+            1.0
+        } else {
+            -1.0
+        };
+        view.child.update(cx, |board, cx| {
+            board.pan_by(8.0 * direction, -6.0 * direction, cx);
+        });
+    });
+    aggregate_samples(
+        "pan",
+        *element_count,
+        std::mem::take(&mut *samples.borrow_mut()),
+    );
+}
+
+#[gpui::bench(
     inputs = completion_element_counts(),
     group = "Whiteboard GPU completion readback",
     input_name = "elements",
@@ -625,6 +662,11 @@ fn whiteboard_camera_change_frame(criterion: &mut criterion::Criterion) {
     print_aggregate_samples("camera-change");
 }
 
+fn whiteboard_pan_frame(criterion: &mut criterion::Criterion) {
+    whiteboard_pan_frame_benchmark(criterion);
+    print_aggregate_samples("pan");
+}
+
 fn whiteboard_gpu_completion(criterion: &mut criterion::Criterion) {
     whiteboard_gpu_completion_benchmark(criterion);
     print_aggregate_samples("gpu-completion");
@@ -639,6 +681,7 @@ gpui::bench_group!(
     whiteboard_sparse_edit_frame,
     whiteboard_zoomed_detail_frame,
     whiteboard_camera_change_frame,
+    whiteboard_pan_frame,
     whiteboard_gpu_completion
 );
 gpui::bench_main!(benches);

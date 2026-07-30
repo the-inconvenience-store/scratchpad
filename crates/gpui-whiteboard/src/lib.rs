@@ -2904,6 +2904,13 @@ impl WhiteboardView {
         self.zoom_centered(1.0 / 1.2, cx);
     }
 
+    /// Pan the viewport by a screen-space delta.
+    pub fn pan_by(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        self.scene.camera.pan_by(dx, dy);
+        self.dirty = true;
+        cx.notify();
+    }
+
     fn zoom_centered(&mut self, factor: f32, cx: &mut Context<Self>) {
         let b = self.bounds.get();
         let rx = f32::from(b.size.width) / 2.0;
