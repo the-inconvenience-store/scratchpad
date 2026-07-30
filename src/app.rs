@@ -27,7 +27,10 @@ use crate::{
     documents::Document,
     editor::PendingBlockBoundaryMove,
     editor_preferences::EditorPreferences,
-    keybinds::{ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT, WHITEBOARD_CONTEXT},
+    keybinds::{
+        ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT, WHITEBOARD_CONTEXT,
+        WHITEBOARD_TEXT_EDITING_CONTEXT,
+    },
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
     model::{Block, BlockLayout, block_index_at, encode_for_editor, layouts},
     settings::{SettingsView, register_settings_launcher},
@@ -564,9 +567,14 @@ impl Render for Scratchpad {
         let document_tabs = self.render_document_tabs(cx);
         let dialog_layer = Root::render_dialog_layer(window, cx);
         let editor_body = if let Some(board) = self.active_whiteboard() {
+            let key_context = if board.read(cx).is_editing_text() {
+                WHITEBOARD_TEXT_EDITING_CONTEXT
+            } else {
+                WHITEBOARD_CONTEXT
+            };
             div()
                 .id("editor-body")
-                .key_context(WHITEBOARD_CONTEXT)
+                .key_context(key_context)
                 .relative()
                 .flex_1()
                 .min_h_0()

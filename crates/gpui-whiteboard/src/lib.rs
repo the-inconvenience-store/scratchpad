@@ -1095,6 +1095,11 @@ impl WhiteboardView {
         self.focus.focus(window, cx);
     }
 
+    /// Whether a text element or shape label currently owns keyboard input.
+    pub fn is_editing_text(&self) -> bool {
+        self.editing.is_some()
+    }
+
     /// Enable or disable the crate's built-in shortcut map. Text navigation and
     /// text insertion remain native when disabled; host-dispatchable commands
     /// are allowed to propagate to the containing application.

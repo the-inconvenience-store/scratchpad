@@ -14,6 +14,8 @@ use crate::store::{Store, StoreError};
 pub const SCRATCHPAD_CONTEXT: &str = "Scratchpad";
 const INPUT_CONTEXT: &str = "Input";
 pub const WHITEBOARD_CONTEXT: &str = "Whiteboard";
+pub const WHITEBOARD_TEXT_EDITING_CONTEXT: &str = "Whiteboard whiteboard_text_editing";
+const WHITEBOARD_TOOL_CONTEXT: &str = "Whiteboard && !whiteboard_text_editing";
 
 actions!(
     scratchpad,
@@ -472,6 +474,29 @@ impl BindingId {
 }
 
 impl WhiteboardBinding {
+    fn is_tool(self) -> bool {
+        matches!(
+            self,
+            Self::Pan
+                | Self::Select
+                | Self::Pen
+                | Self::Rectangle
+                | Self::Ellipse
+                | Self::Diamond
+                | Self::Triangle
+                | Self::RoundedRectangle
+                | Self::Star
+                | Self::Hexagon
+                | Self::Line
+                | Self::Arrow
+                | Self::DashedArrow
+                | Self::Text
+                | Self::MindMap
+                | Self::Flowchart
+                | Self::Image
+        )
+    }
+
     fn storage_key(self) -> &'static str {
         match self {
             Self::Pan => "whiteboard_pan",
@@ -713,6 +738,7 @@ fn context(id: BindingId) -> Option<&'static str> {
         | BindingId::Cut
         | BindingId::Copy
         | BindingId::Paste => Some(INPUT_CONTEXT),
+        BindingId::Whiteboard(binding) if binding.is_tool() => Some(WHITEBOARD_TOOL_CONTEXT),
         BindingId::Whiteboard(_) => Some(WHITEBOARD_CONTEXT),
     }
 }
@@ -1254,5 +1280,45 @@ mod tests {
                 .first()
                 .is_some_and(|binding| binding.action().partial_eq(&MoveToBlockStart))
         );
+    }
+
+    #[test]
+    fn whiteboard_tool_shortcut_should_not_match_while_editing_text() {
+        use gpui::{KeyContext, Keymap};
+
+        let binding = BindingId::Whiteboard(WhiteboardBinding::Pan);
+        let shortcut = default_binding(binding);
+        let keymap = Keymap::new(vec![key_binding(binding, shortcut)]);
+        let Ok(context) = KeyContext::parse(WHITEBOARD_TEXT_EDITING_CONTEXT) else {
+            panic!("invalid whiteboard text-editing key context");
+        };
+        let Ok(keystroke) = Keystroke::parse(shortcut) else {
+            panic!("invalid whiteboard tool shortcut");
+        };
+        let (matches, _) = keymap.bindings_for_input(&[keystroke], &[context]);
+
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn whiteboard_delete_shortcut_should_match_while_editing_text() {
+        use gpui::{KeyContext, Keymap};
+
+        let binding = BindingId::Whiteboard(WhiteboardBinding::DeleteSelection);
+        let shortcut = default_binding(binding);
+        let keymap = Keymap::new(vec![key_binding(binding, shortcut)]);
+        let Ok(context) = KeyContext::parse(WHITEBOARD_TEXT_EDITING_CONTEXT) else {
+            panic!("invalid whiteboard text-editing key context");
+        };
+        let Ok(keystroke) = Keystroke::parse(shortcut) else {
+            panic!("invalid whiteboard delete shortcut");
+        };
+        let (matches, _) = keymap.bindings_for_input(&[keystroke], &[context]);
+
+        assert!(matches.first().is_some_and(|binding| {
+            binding
+                .action()
+                .partial_eq(&WhiteboardAction(WhiteboardBinding::DeleteSelection))
+        }));
     }
 }

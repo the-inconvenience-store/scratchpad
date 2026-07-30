@@ -654,14 +654,25 @@ impl Scratchpad {
         let Some(board) = self.active_whiteboard() else {
             return;
         };
-        board.update(cx, |board, cx| {
+        let handled = board.update(cx, |board, cx| {
             if let Some(tool) = whiteboard_tool(action.0) {
+                if board.is_editing_text() {
+                    return false;
+                }
                 board.set_tool(tool, cx);
+                true
             } else if let Some(command) = whiteboard_command(action.0) {
                 board.execute_command(command, window, cx);
+                true
+            } else {
+                false
             }
         });
-        cx.stop_propagation();
+        if handled {
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
     }
 
     pub(crate) fn whiteboard_undo(
