@@ -760,26 +760,26 @@ impl Scratchpad {
                 .top(top)
                 .h(height)
                 .overflow_hidden()
-                .border_color(if selected {
-                    cx.theme().primary
-                } else {
-                    cx.theme().border
-                })
+                .border_y_1()
+                .border_color(cx.theme().border)
                 .bg(cx.theme().background);
-            let preview = if selected {
-                preview.border_2()
-            } else {
-                preview.border_y_1()
-            };
-            previews.push(
-                preview
-                    .child(
-                        thumbnail
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
-                    )
-                    .into_any_element(),
+            let preview = preview.child(
+                thumbnail
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
             );
+            let preview = if selected {
+                preview.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_2()
+                        .border_color(cx.theme().primary),
+                )
+            } else {
+                preview
+            };
+            previews.push(preview.into_any_element());
         }
         previews
     }
