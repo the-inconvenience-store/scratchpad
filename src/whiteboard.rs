@@ -820,7 +820,7 @@ impl Scratchpad {
                         if event.click_count() >= 2 {
                             scratchpad.enter_whiteboard_edit_mode(index, window, cx);
                         } else {
-                            scratchpad.select_whiteboard(index, cx);
+                            scratchpad.select_whiteboard(index, window, cx);
                         }
                     });
                     cx.stop_propagation();
@@ -840,11 +840,12 @@ impl Scratchpad {
         hit_areas
     }
 
-    fn select_whiteboard(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn select_whiteboard(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(board) = self.whiteboards.get(index).and_then(Option::as_ref) else {
             return;
         };
         self.selected_whiteboard = Some(board.entity_id());
+        self.whiteboard_preview_focus.focus(window, cx);
         cx.notify();
     }
 

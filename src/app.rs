@@ -85,6 +85,7 @@ pub struct Scratchpad {
     pub(crate) whiteboard_style: Rc<RefCell<WhiteboardStyle>>,
     pub(crate) editing_whiteboard: Option<EntityId>,
     pub(crate) selected_whiteboard: Option<EntityId>,
+    pub(crate) whiteboard_preview_focus: FocusHandle,
     pub(crate) folding_enabled: Rc<Cell<bool>>,
     pub(crate) gutter_layout_cache: Option<GutterLayoutCache>,
     pub(crate) settings: Entity<SettingsView>,
@@ -298,6 +299,7 @@ impl Scratchpad {
             whiteboard_style,
             editing_whiteboard: None,
             selected_whiteboard: None,
+            whiteboard_preview_focus: cx.focus_handle(),
             folding_enabled,
             gutter_layout_cache: None,
             settings,
@@ -634,6 +636,7 @@ impl Render for Scratchpad {
         v_flex()
             .id("scratchpad")
             .key_context(scratchpad_key_context)
+            .track_focus(&self.whiteboard_preview_focus)
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().background)
