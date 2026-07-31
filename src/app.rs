@@ -616,7 +616,7 @@ impl Render for Scratchpad {
                         .py_0()
                         .h_full(),
                 )
-                .child(line_numbers)
+                .children(line_numbers)
                 .children(whiteboard_hit_areas)
                 .child(footer)
                 .into_any_element()

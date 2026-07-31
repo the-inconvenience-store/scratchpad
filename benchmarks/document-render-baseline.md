@@ -32,11 +32,11 @@ scrolls spent about 3.4 ms in prepaint. A controlled run with syntax
 decorations disabled reduced cursor prepaint to 1.3–1.4 ms, identifying cold
 syntax-styled text shaping as the dominant interaction cost.
 
-## Batched Block chrome
+## Rejected two-canvas experiment
 
-Scratchpad now paints visible Block backgrounds and line numbers with two
+This experiment painted visible Block backgrounds and line numbers with two
 canvases instead of constructing two GPUI layout nodes per visible row. It also
-caches gutter measurement and finds the visible Block interval with binary
+cached gutter measurement and found the visible Block interval with binary
 partitioning.
 
 | Workload | Blocks | Criterion frame/readback | Layout | Prepaint | Paint |
@@ -57,3 +57,15 @@ layout and paint also fell in every cursor and scroll workload; their
 end-to-end totals remain dominated by cold syntax shaping and concurrent
 system load. GPU readback means improved by 22.0% at 100 Blocks and 40.5% at
 250 Blocks.
+
+The canvas text layer did not display the line-number glyphs in the production
+window, so this exact configuration was rejected and is not the current
+implementation. Scratchpad keeps the safe background canvas, gutter
+measurement cache, and visible-Block binary lookup, but renders line numbers
+through GPUI text elements.
+
+A verification run of the corrected implementation was invalidated by heavy
+external contention: it contained a 240 ms scroll frame, and GPU readback rose
+to 39–49 ms. Those results do not replace the initial reference baseline. Run
+the suite again on an otherwise-idle machine before using it for a quantitative
+comparison of the corrected renderer.

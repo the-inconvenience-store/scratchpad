@@ -1,6 +1,7 @@
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, Focusable as _, Font, Hsla, IntoElement,
-    Pixels, SharedString, Styled as _, TextAlign, TextRun, Window, canvas, fill, point, px, size,
+    ParentElement as _, Pixels, SharedString, Styled as _, TextRun, Window, canvas, div, fill,
+    point, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, RopeExt as _,
@@ -39,12 +40,6 @@ struct BlockBackground {
     height: Pixels,
     color: Hsla,
     border_color: Option<Hsla>,
-}
-
-struct BlockLineNumber {
-    top: Pixels,
-    height: Pixels,
-    label: SharedString,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -516,17 +511,10 @@ impl Scratchpad {
         &self,
         gutter_width: Pixels,
         cx: &App,
-    ) -> (AnyElement, AnyElement) {
+    ) -> (AnyElement, Vec<AnyElement>) {
         let editor = self.editor.read(cx);
         let Some(visible_rows) = editor.visible_row_range() else {
-            return block_chrome_canvases(
-                Vec::new(),
-                Vec::new(),
-                gutter_width,
-                cx.theme().mono_font_family.clone(),
-                cx.theme().mono_font_size,
-                cx.theme().muted_foreground,
-            );
+            return (block_background_canvas(Vec::new()), Vec::new());
         };
 
         let mut backgrounds = Vec::new();
@@ -571,22 +559,27 @@ impl Scratchpad {
                     border_color: is_last_row.then(|| cx.theme().border.opacity(0.55)),
                 });
 
-                line_numbers.push(BlockLineNumber {
-                    top,
-                    height: line_number_height,
-                    label: (row - block.start_row + 1).to_string().into(),
-                });
+                line_numbers.push(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(top)
+                        .w(gutter_width)
+                        .h(line_number_height)
+                        .pr(LINE_NUMBER_HORIZONTAL_INSET)
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(cx.theme().mono_font_size)
+                        .text_color(cx.theme().muted_foreground)
+                        .child((row - block.start_row + 1).to_string())
+                        .into_any_element(),
+                );
             }
         }
 
-        block_chrome_canvases(
-            backgrounds,
-            line_numbers,
-            gutter_width,
-            cx.theme().mono_font_family.clone(),
-            cx.theme().mono_font_size,
-            cx.theme().muted_foreground,
-        )
+        (block_background_canvas(backgrounds), line_numbers)
     }
 
     pub(crate) fn line_number_gutter_layout(
@@ -732,15 +725,8 @@ impl Scratchpad {
     }
 }
 
-fn block_chrome_canvases(
-    backgrounds: Vec<BlockBackground>,
-    line_numbers: Vec<BlockLineNumber>,
-    gutter_width: Pixels,
-    font_family: SharedString,
-    font_size: Pixels,
-    text_color: Hsla,
-) -> (AnyElement, AnyElement) {
-    let backgrounds = canvas(
+fn block_background_canvas(backgrounds: Vec<BlockBackground>) -> AnyElement {
+    canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             for row in backgrounds {
@@ -764,49 +750,7 @@ fn block_chrome_canvases(
     )
     .absolute()
     .size_full()
-    .into_any_element();
-
-    let line_numbers = canvas(
-        move |_, window, _| {
-            let font = Font {
-                family: font_family,
-                ..window.text_style().font()
-            };
-            line_numbers
-                .into_iter()
-                .map(|row| {
-                    let shaped = window.text_system().shape_line(
-                        row.label.clone(),
-                        font_size,
-                        &[TextRun {
-                            len: row.label.len(),
-                            font: font.clone(),
-                            color: text_color,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }],
-                        None,
-                    );
-                    (row, shaped)
-                })
-                .collect::<Vec<_>>()
-        },
-        move |bounds, rows, window, cx| {
-            for (row, shaped) in rows {
-                let origin = point(
-                    bounds.origin.x + gutter_width - LINE_NUMBER_HORIZONTAL_INSET - shaped.width(),
-                    bounds.origin.y + row.top,
-                );
-                let _ = shaped.paint(origin, row.height, TextAlign::Left, None, window, cx);
-            }
-        },
-    )
-    .absolute()
-    .size_full()
-    .into_any_element();
-
-    (backgrounds, line_numbers)
+    .into_any_element()
 }
 
 fn map_selection_between_layouts(
