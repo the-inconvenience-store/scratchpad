@@ -25,7 +25,7 @@ use crate::{
         CalculationCompletionProvider, CalculationState, ProtectedResult, calculation_snapshot,
     },
     documents::Document,
-    editor::PendingBlockBoundaryMove,
+    editor::{GutterLayoutCache, PendingBlockBoundaryMove},
     editor_preferences::EditorPreferences,
     keybinds::{
         BindingId, ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT, WHITEBOARD_CONTEXT,
@@ -84,6 +84,7 @@ pub struct Scratchpad {
     pub(crate) whiteboard_style: Rc<RefCell<WhiteboardStyle>>,
     pub(crate) editing_whiteboard: Option<EntityId>,
     pub(crate) folding_enabled: Rc<Cell<bool>>,
+    pub(crate) gutter_layout_cache: Option<GutterLayoutCache>,
     pub(crate) settings: Entity<SettingsView>,
     syntax_selector_open: bool,
     syntax_menu: Option<Entity<PopupMenu>>,
@@ -295,6 +296,7 @@ impl Scratchpad {
             whiteboard_style,
             editing_whiteboard: None,
             folding_enabled,
+            gutter_layout_cache: None,
             settings,
             syntax_selector_open: false,
             syntax_menu: None,
@@ -603,7 +605,7 @@ impl Render for Scratchpad {
                 .min_h_0()
                 .overflow_hidden()
                 .on_mouse_move(cx.listener(Self::repaint_editor_after_hover_delay))
-                .children(backgrounds)
+                .child(backgrounds)
                 .children(whiteboard_previews)
                 .child(
                     Input::new(&self.editor)
@@ -614,7 +616,7 @@ impl Render for Scratchpad {
                         .py_0()
                         .h_full(),
                 )
-                .children(line_numbers)
+                .child(line_numbers)
                 .children(whiteboard_hit_areas)
                 .child(footer)
                 .into_any_element()

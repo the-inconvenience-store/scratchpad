@@ -98,7 +98,8 @@ explicit GPU-completion/readback workload at 10, 100, and 250 Blocks. The
 headless test window leaves native text input unfocused because it has no macOS
 window handle; the editor's layout and paint path remains unchanged. Criterion
 reports full frame latency and the additional Document phase report separates
-layout, prepaint, and paint CPU time.
+layout, prepaint, and paint CPU time. The initial and optimized reference run
+is recorded in [`document-render-baseline.md`](document-render-baseline.md).
 
 In the model scenarios, `blocks_per_document` is the element count,
 `lines_per_block` is the point count for each freehand stroke, and

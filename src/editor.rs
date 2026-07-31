@@ -1,6 +1,6 @@
 use gpui::{
-    App, ClipboardItem, Context, Entity, Focusable as _, Font, IntoElement, ParentElement as _,
-    Pixels, Styled as _, TextRun, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, ClipboardItem, Context, Entity, Focusable as _, Font, Hsla, IntoElement,
+    Pixels, SharedString, Styled as _, TextAlign, TextRun, Window, canvas, fill, point, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, RopeExt as _,
@@ -25,6 +25,27 @@ use crate::{
 const LINE_NUMBER_HORIZONTAL_INSET: Pixels = px(4.0);
 const CODE_EDITOR_LINE_NUMBER_MARGIN: Pixels = px(10.0);
 const CODE_EDITOR_FOLDING_MARGIN: Pixels = px(18.0);
+
+pub(crate) struct GutterLayoutCache {
+    label: SharedString,
+    font: Font,
+    font_size: Pixels,
+    folding_enabled: bool,
+    layout: (Pixels, Pixels),
+}
+
+struct BlockBackground {
+    top: Pixels,
+    height: Pixels,
+    color: Hsla,
+    border_color: Option<Hsla>,
+}
+
+struct BlockLineNumber {
+    top: Pixels,
+    height: Pixels,
+    label: SharedString,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BlockBoundaryDirection {
@@ -495,16 +516,28 @@ impl Scratchpad {
         &self,
         gutter_width: Pixels,
         cx: &App,
-    ) -> (Vec<gpui::AnyElement>, Vec<gpui::AnyElement>) {
+    ) -> (AnyElement, AnyElement) {
         let editor = self.editor.read(cx);
         let Some(visible_rows) = editor.visible_row_range() else {
-            return (Vec::new(), Vec::new());
+            return block_chrome_canvases(
+                Vec::new(),
+                Vec::new(),
+                gutter_width,
+                cx.theme().mono_font_family.clone(),
+                cx.theme().mono_font_size,
+                cx.theme().muted_foreground,
+            );
         };
 
         let mut backgrounds = Vec::new();
         let mut line_numbers = Vec::new();
 
-        for (block_index, block) in self.block_layouts.iter().enumerate() {
+        let visible_blocks = visible_block_layout_range(&self.block_layouts, visible_rows.clone());
+        for (relative_index, block) in self.block_layouts[visible_blocks.clone()]
+            .iter()
+            .enumerate()
+        {
+            let block_index = visible_blocks.start + relative_index;
             if self
                 .blocks
                 .get(block_index)
@@ -527,62 +560,62 @@ impl Scratchpad {
                 let line_number_height = editor.line_height().unwrap_or(height);
                 let is_last_row = row + 1 == block_rows.end;
 
-                backgrounds.push(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(top)
-                        .h(height)
-                        .bg(if block_index % 2 == 0 {
-                            cx.theme().background
-                        } else {
-                            cx.theme().muted.opacity(0.28)
-                        })
-                        .when(is_last_row, |row| row.border_b_1())
-                        .border_color(cx.theme().border.opacity(0.55))
-                        .into_any_element(),
-                );
+                backgrounds.push(BlockBackground {
+                    top,
+                    height,
+                    color: if block_index.is_multiple_of(2) {
+                        cx.theme().background
+                    } else {
+                        cx.theme().muted.opacity(0.28)
+                    },
+                    border_color: is_last_row.then(|| cx.theme().border.opacity(0.55)),
+                });
 
-                line_numbers.push(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(top)
-                        .w(gutter_width)
-                        .h(line_number_height)
-                        .pr(LINE_NUMBER_HORIZONTAL_INSET)
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(cx.theme().mono_font_size)
-                        .text_color(cx.theme().muted_foreground)
-                        .child((row - block.start_row + 1).to_string())
-                        .into_any_element(),
-                );
+                line_numbers.push(BlockLineNumber {
+                    top,
+                    height: line_number_height,
+                    label: (row - block.start_row + 1).to_string().into(),
+                });
             }
         }
 
-        (backgrounds, line_numbers)
+        block_chrome_canvases(
+            backgrounds,
+            line_numbers,
+            gutter_width,
+            cx.theme().mono_font_family.clone(),
+            cx.theme().mono_font_size,
+            cx.theme().muted_foreground,
+        )
     }
 
     pub(crate) fn line_number_gutter_layout(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &App,
     ) -> (Pixels, Pixels) {
-        let label = largest_line_number(&self.block_layouts).to_string();
+        let label: SharedString = largest_line_number(&self.block_layouts).to_string().into();
         let font = Font {
             family: cx.theme().mono_font_family.clone(),
             ..window.text_style().font()
         };
+        let font_size = cx.theme().mono_font_size;
+        let folding_enabled = self.folding_enabled.get();
+        if let Some(cache) = &self.gutter_layout_cache
+            && cache.label == label
+            && cache.font == font
+            && cache.font_size == font_size
+            && cache.folding_enabled == folding_enabled
+        {
+            return cache.layout;
+        }
+
         let shaped = window.text_system().shape_line(
-            label.clone().into(),
-            cx.theme().mono_font_size,
+            label.clone(),
+            font_size,
             &[TextRun {
                 len: label.len(),
-                font,
+                font: font.clone(),
                 color: cx.theme().muted_foreground,
                 background_color: None,
                 underline: None,
@@ -591,7 +624,15 @@ impl Scratchpad {
             None,
         );
 
-        gutter_layout(shaped.width, self.folding_enabled.get())
+        let layout = gutter_layout(shaped.width, folding_enabled);
+        self.gutter_layout_cache = Some(GutterLayoutCache {
+            label,
+            font,
+            font_size,
+            folding_enabled,
+            layout,
+        });
+        layout
     }
 
     pub(crate) fn whiteboard_rows_for_viewport(
@@ -689,6 +730,83 @@ impl Scratchpad {
 
         decorations
     }
+}
+
+fn block_chrome_canvases(
+    backgrounds: Vec<BlockBackground>,
+    line_numbers: Vec<BlockLineNumber>,
+    gutter_width: Pixels,
+    font_family: SharedString,
+    font_size: Pixels,
+    text_color: Hsla,
+) -> (AnyElement, AnyElement) {
+    let backgrounds = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            for row in backgrounds {
+                let row_bounds = gpui::Bounds::new(
+                    point(bounds.origin.x, bounds.origin.y + row.top),
+                    size(bounds.size.width, row.height),
+                );
+                window.paint_quad(fill(row_bounds, row.color));
+                if let Some(border_color) = row.border_color {
+                    let border_bounds = gpui::Bounds::new(
+                        point(
+                            row_bounds.origin.x,
+                            row_bounds.origin.y + row_bounds.size.height - px(1.0),
+                        ),
+                        size(row_bounds.size.width, px(1.0)),
+                    );
+                    window.paint_quad(fill(border_bounds, border_color));
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+    .into_any_element();
+
+    let line_numbers = canvas(
+        move |_, window, _| {
+            let font = Font {
+                family: font_family,
+                ..window.text_style().font()
+            };
+            line_numbers
+                .into_iter()
+                .map(|row| {
+                    let shaped = window.text_system().shape_line(
+                        row.label.clone(),
+                        font_size,
+                        &[TextRun {
+                            len: row.label.len(),
+                            font: font.clone(),
+                            color: text_color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    );
+                    (row, shaped)
+                })
+                .collect::<Vec<_>>()
+        },
+        move |bounds, rows, window, cx| {
+            for (row, shaped) in rows {
+                let origin = point(
+                    bounds.origin.x + gutter_width - LINE_NUMBER_HORIZONTAL_INSET - shaped.width(),
+                    bounds.origin.y + row.top,
+                );
+                let _ = shaped.paint(origin, row.height, TextAlign::Left, None, window, cx);
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+    .into_any_element();
+
+    (backgrounds, line_numbers)
 }
 
 fn map_selection_between_layouts(
@@ -872,6 +990,21 @@ fn largest_line_number(block_layouts: &[BlockLayout]) -> usize {
         .max(1)
 }
 
+fn visible_block_layout_range(
+    block_layouts: &[BlockLayout],
+    visible_rows: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    if visible_rows.is_empty() {
+        return 0..0;
+    }
+    let start = block_layouts.partition_point(|block| {
+        block.start_row.saturating_add(block.row_count) <= visible_rows.start
+    });
+    let end =
+        start + block_layouts[start..].partition_point(|block| block.start_row < visible_rows.end);
+    start..end
+}
+
 fn gutter_layout(label_width: Pixels, folding_enabled: bool) -> (Pixels, Pixels) {
     let component_margin = CODE_EDITOR_LINE_NUMBER_MARGIN
         + if folding_enabled {
@@ -948,6 +1081,26 @@ mod tests {
         layouts[1].row_count = 12;
 
         assert_eq!(largest_line_number(&layouts), 12);
+    }
+
+    #[test]
+    fn visible_block_layout_range_should_skip_blocks_outside_the_viewport() {
+        assert_eq!(visible_block_layout_range(&layouts(), 2..3), 1..2);
+        assert_eq!(visible_block_layout_range(&layouts(), 3..5), 2..3);
+    }
+
+    #[test]
+    fn visible_block_layout_range_should_include_partially_visible_blocks() {
+        let mut layouts = layouts();
+        layouts[1].row_count = 3;
+
+        assert_eq!(visible_block_layout_range(&layouts, 3..4), 1..2);
+    }
+
+    #[test]
+    fn visible_block_layout_range_should_handle_empty_or_distant_viewports() {
+        assert_eq!(visible_block_layout_range(&layouts(), 2..2), 0..0);
+        assert_eq!(visible_block_layout_range(&layouts(), 20..30), 3..3);
     }
 
     #[test]

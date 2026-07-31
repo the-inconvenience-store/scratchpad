@@ -71,7 +71,7 @@ impl PhaseSamples {
 
 thread_local! {
     static AGGREGATE_SAMPLES: RefCell<BTreeMap<(&'static str, usize), PhaseSamples>> =
-        RefCell::new(BTreeMap::new());
+        const { RefCell::new(BTreeMap::new()) };
 }
 
 fn aggregate_samples(mode: &'static str, block_count: usize, samples: PhaseSamples) {
@@ -439,4 +439,9 @@ gpui::bench_group! {
         document_scroll_frame,
         document_gpu_completion
 }
+
+#[cfg(not(debug_assertions))]
 gpui::bench_main!(benches);
+
+#[cfg(debug_assertions)]
+fn main() {}
