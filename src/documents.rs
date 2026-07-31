@@ -60,7 +60,7 @@ impl Scratchpad {
             Ok(document) => {
                 self.documents.push(document.clone());
                 self.active_document_id = document.id;
-                self.replace_active_document(vec![empty_block()], window, cx);
+                self.replace_active_document(vec![Block::empty_text()], window, cx);
             }
             Err(error) => eprintln!("Could not create document: {error}"),
         }
@@ -440,7 +440,7 @@ impl Scratchpad {
         cx: &mut Context<Self>,
     ) {
         if blocks.is_empty() {
-            blocks.push(empty_block());
+            blocks.push(Block::empty_text());
         }
         for block in &mut blocks {
             if block.kind == BlockKind::Text && !block.syntax_manually_selected {
@@ -505,15 +505,5 @@ impl Scratchpad {
             .collect::<Vec<_>>();
         documents.sort_by_key(|document| document.tab_position);
         documents
-    }
-}
-
-fn empty_block() -> Block {
-    Block {
-        id: None,
-        kind: Default::default(),
-        body: String::new(),
-        syntax: "text".to_owned(),
-        syntax_manually_selected: false,
     }
 }

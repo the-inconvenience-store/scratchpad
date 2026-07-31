@@ -13,8 +13,8 @@ use std::{
 use gpui::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EntityId, Focusable as _,
     Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-    MouseButton, ParentElement as _, PathPromptOptions, Pixels, StyleRefinement, Styled as _,
-    Window, div,
+    MouseButton, ParentElement as _, PathPromptOptions, Pixels, StatefulInteractiveElement as _,
+    StyleRefinement, Styled as _, Window, div,
 };
 use gpui_component::input::{Copy, Cut, InputState, Paste, Redo, Undo};
 use gpui_component::{
@@ -31,7 +31,10 @@ use crate::{
     calculation::{
         calculation_snapshot, whiteboard_calculation_completion, whiteboard_calculation_ranges,
     },
-    keybinds::{BindingId, WhiteboardAction, WhiteboardBinding},
+    keybinds::{
+        BindingId, OpenSelectedWhiteboard, WhiteboardAction, WhiteboardBinding,
+        binding_matches_keystroke,
+    },
     language::{PLAIN_TEXT_ID, detect_syntax},
     model::{Block, BlockKind, BlockLayout},
 };
@@ -64,6 +67,17 @@ fn whiteboard_overlay_geometry(
         bounds.origin.y - SCRATCHPAD_TITLE_BAR_HEIGHT - line_height * rows_above_anchor as f32;
     let height = line_height * layout.row_count as f32;
     Some((top, height))
+}
+
+fn remove_block_and_keep_document_nonempty(blocks: &mut Vec<Block>, index: usize) -> bool {
+    if index >= blocks.len() {
+        return false;
+    }
+    blocks.remove(index);
+    if blocks.is_empty() {
+        blocks.push(Block::empty_text());
+    }
+    true
 }
 
 fn whiteboard_text_features(content: &str, cx: &mut App) -> Vec<StyleSpan> {
@@ -307,6 +321,7 @@ pub(crate) fn style_from_theme(theme: &Theme) -> WhiteboardStyle {
 
 impl Scratchpad {
     pub(crate) fn rebuild_whiteboards(&mut self, cx: &mut Context<Self>) {
+        self.selected_whiteboard = None;
         let parent = cx.entity().downgrade();
         let style = self.whiteboard_style_fn();
         let preview_size = self.whiteboard_preview_size();
@@ -716,11 +731,12 @@ impl Scratchpad {
         let line_height = editor.line_height().unwrap_or(Pixels::from(18.0));
         let mut previews = Vec::new();
 
-        for ((block, layout), thumbnail) in self
+        for (index, ((block, layout), thumbnail)) in self
             .blocks
             .iter()
             .zip(&self.block_layouts)
             .zip(&self.whiteboard_thumbnails)
+            .enumerate()
         {
             if block.kind != BlockKind::Whiteboard {
                 continue;
@@ -732,17 +748,31 @@ impl Scratchpad {
             else {
                 continue;
             };
+            let selected = self
+                .whiteboards
+                .get(index)
+                .and_then(Option::as_ref)
+                .is_some_and(|board| Some(board.entity_id()) == self.selected_whiteboard);
+            let preview = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(top)
+                .h(height)
+                .overflow_hidden()
+                .border_color(if selected {
+                    cx.theme().primary
+                } else {
+                    cx.theme().border
+                })
+                .bg(cx.theme().background);
+            let preview = if selected {
+                preview.border_2()
+            } else {
+                preview.border_y_1()
+            };
             previews.push(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(top)
-                    .h(height)
-                    .overflow_hidden()
-                    .border_y_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
+                preview
                     .child(
                         thumbnail
                             .clone()
@@ -771,25 +801,77 @@ impl Scratchpad {
             else {
                 continue;
             };
-            let parent = parent.clone();
-            hit_areas.push(
-                div()
-                    .id(("whiteboard-preview-hit-area", index))
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(top)
-                    .h(height)
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        let _ = parent.update(cx, |scratchpad, cx| {
+            let selected = self
+                .whiteboards
+                .get(index)
+                .and_then(Option::as_ref)
+                .is_some_and(|board| Some(board.entity_id()) == self.selected_whiteboard);
+            let click_parent = parent.clone();
+            let mut hit_area = div()
+                .id(("whiteboard-preview-hit-area", index))
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(top)
+                .h(height)
+                .cursor_pointer()
+                .on_click(move |event, window, cx| {
+                    let _ = click_parent.update(cx, |scratchpad, cx| {
+                        if event.click_count() >= 2 {
                             scratchpad.enter_whiteboard_edit_mode(index, window, cx);
+                        } else {
+                            scratchpad.select_whiteboard(index, cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                });
+            if selected {
+                let outside_parent = parent.clone();
+                hit_area = hit_area.on_mouse_down_out(move |event, _, cx| {
+                    if event.button == MouseButton::Left {
+                        let _ = outside_parent.update(cx, |scratchpad, cx| {
+                            scratchpad.clear_selected_whiteboard(cx);
                         });
-                    })
-                    .into_any_element(),
-            );
+                    }
+                });
+            }
+            hit_areas.push(hit_area.into_any_element());
         }
         hit_areas
+    }
+
+    fn select_whiteboard(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(board) = self.whiteboards.get(index).and_then(Option::as_ref) else {
+            return;
+        };
+        self.selected_whiteboard = Some(board.entity_id());
+        cx.notify();
+    }
+
+    fn clear_selected_whiteboard(&mut self, cx: &mut Context<Self>) {
+        if self.selected_whiteboard.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_selected_whiteboard(
+        &mut self,
+        _: &OpenSelectedWhiteboard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selected) = self.selected_whiteboard else {
+            return;
+        };
+        let Some(index) = self.whiteboards.iter().position(|board| {
+            board
+                .as_ref()
+                .is_some_and(|board| board.entity_id() == selected)
+        }) else {
+            self.clear_selected_whiteboard(cx);
+            return;
+        };
+        self.enter_whiteboard_edit_mode(index, window, cx);
     }
 
     fn enter_whiteboard_edit_mode(
@@ -808,6 +890,7 @@ impl Scratchpad {
         let Some(board) = self.whiteboards.get(index).and_then(Option::as_ref) else {
             return;
         };
+        self.selected_whiteboard = None;
         self.editing_whiteboard = Some(board.entity_id());
         board.update(cx, |board, cx| board.focus(window, cx));
         let board = board.clone();
@@ -839,6 +922,40 @@ impl Scratchpad {
         cx.notify();
     }
 
+    pub(crate) fn capture_selected_whiteboard_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_whiteboard.is_none() {
+            return;
+        }
+        let (open, backspace, forward_delete) = {
+            let settings = self.settings.read(cx);
+            (
+                settings
+                    .keybinding(BindingId::OpenSelectedWhiteboard)
+                    .to_owned(),
+                settings
+                    .keybinding(BindingId::Whiteboard(WhiteboardBinding::DeleteSelection))
+                    .to_owned(),
+                settings
+                    .keybinding(BindingId::Whiteboard(WhiteboardBinding::DeleteBlock))
+                    .to_owned(),
+            )
+        };
+        if binding_matches_keystroke(&open, &event.keystroke) {
+            self.open_selected_whiteboard(&OpenSelectedWhiteboard, window, cx);
+            cx.stop_propagation();
+        } else if binding_matches_keystroke(&backspace, &event.keystroke)
+            || binding_matches_keystroke(&forward_delete, &event.keystroke)
+        {
+            self.confirm_delete_selected_whiteboard(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
     pub(crate) fn active_whiteboard(&self) -> Option<Entity<WhiteboardView>> {
         let editing = self.editing_whiteboard?;
         self.whiteboards
@@ -854,6 +971,16 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.selected_whiteboard.is_some()
+            && matches!(
+                action.0,
+                WhiteboardBinding::DeleteSelection | WhiteboardBinding::DeleteBlock
+            )
+        {
+            self.confirm_delete_selected_whiteboard(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let Some(board) = self.active_whiteboard() else {
             return;
         };
@@ -876,6 +1003,73 @@ impl Scratchpad {
         } else {
             cx.propagate();
         }
+    }
+
+    fn confirm_delete_selected_whiteboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected_whiteboard else {
+            return;
+        };
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let delete_view = view.clone();
+            dialog
+                .title("Delete Whiteboard Block?")
+                .description(
+                    "This Whiteboard Block and all of its contents will be permanently deleted. \
+                     This cannot be undone.",
+                )
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Delete")
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, window, cx| {
+                    delete_view.update(cx, |scratchpad, cx| {
+                        scratchpad.delete_whiteboard(selected, window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn delete_whiteboard(
+        &mut self,
+        board_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.whiteboards.iter().position(|board| {
+            board
+                .as_ref()
+                .is_some_and(|board| board.entity_id() == board_id)
+        }) else {
+            return;
+        };
+        if self
+            .blocks
+            .get(index)
+            .is_none_or(|block| block.kind != BlockKind::Whiteboard)
+        {
+            return;
+        }
+
+        self.serialize_dirty_whiteboards_now(cx);
+        if !remove_block_and_keep_document_nonempty(&mut self.blocks, index) {
+            return;
+        }
+        if index < self.syntax_styles.len() {
+            self.syntax_styles.remove(index);
+        }
+        if self.syntax_styles.is_empty() {
+            self.syntax_styles.push(Vec::new());
+        }
+        self.selected_whiteboard = None;
+        self.editing_whiteboard = None;
+        self.dirty_whiteboard_ids.clear();
+        self.rebuild_whiteboards(cx);
+        let target = index.min(self.blocks.len().saturating_sub(1));
+        self.apply_block_structure_change(target, 0, window, cx);
     }
 
     pub(crate) fn whiteboard_undo(
@@ -1025,7 +1219,15 @@ fn whiteboard_command(binding: WhiteboardBinding) -> Option<WhiteboardCommand> {
 
 #[cfg(test)]
 mod tests {
-    use super::visible_whiteboard_anchor;
+    use super::{remove_block_and_keep_document_nonempty, visible_whiteboard_anchor};
+    use crate::model::{Block, BlockKind};
+
+    fn text_block(body: &str) -> Block {
+        Block {
+            body: body.to_owned(),
+            ..Block::empty_text()
+        }
+    }
 
     #[test]
     fn visible_anchor_should_use_block_start_before_scrolling_past_it() {
@@ -1040,5 +1242,36 @@ mod tests {
     #[test]
     fn visible_anchor_should_hide_fully_scrolled_past_block() {
         assert_eq!(visible_whiteboard_anchor(10, 40, 50..60), None);
+    }
+
+    #[test]
+    fn removing_a_block_should_preserve_the_remaining_block_order() {
+        let mut blocks = vec![
+            text_block("before"),
+            text_block("remove"),
+            text_block("after"),
+        ];
+
+        remove_block_and_keep_document_nonempty(&mut blocks, 1);
+
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| block.body.as_str())
+                .collect::<Vec<_>>(),
+            ["before", "after"]
+        );
+    }
+
+    #[test]
+    fn removing_the_last_block_should_create_an_empty_text_block() {
+        let mut blocks = vec![Block {
+            kind: BlockKind::Whiteboard,
+            ..Block::empty_text()
+        }];
+
+        remove_block_and_keep_document_nonempty(&mut blocks, 0);
+
+        assert_eq!(blocks, [Block::empty_text()]);
     }
 }

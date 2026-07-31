@@ -29,7 +29,8 @@ use crate::{
     editor_preferences::EditorPreferences,
     keybinds::{
         BindingId, ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT, WHITEBOARD_CONTEXT,
-        WHITEBOARD_TEXT_EDITING_CONTEXT, WhiteboardBinding,
+        WHITEBOARD_PREVIEW_SELECTED_KEY_CONTEXT, WHITEBOARD_TEXT_EDITING_CONTEXT,
+        WhiteboardBinding,
     },
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
     model::{Block, BlockLayout, block_index_at, encode_for_editor, layouts},
@@ -83,6 +84,7 @@ pub struct Scratchpad {
     pub(crate) whiteboard_thumbnails: Vec<Option<Entity<BoardThumbnailView>>>,
     pub(crate) whiteboard_style: Rc<RefCell<WhiteboardStyle>>,
     pub(crate) editing_whiteboard: Option<EntityId>,
+    pub(crate) selected_whiteboard: Option<EntityId>,
     pub(crate) folding_enabled: Rc<Cell<bool>>,
     pub(crate) gutter_layout_cache: Option<GutterLayoutCache>,
     pub(crate) settings: Entity<SettingsView>,
@@ -295,6 +297,7 @@ impl Scratchpad {
             whiteboard_thumbnails: Vec::new(),
             whiteboard_style,
             editing_whiteboard: None,
+            selected_whiteboard: None,
             folding_enabled,
             gutter_layout_cache: None,
             settings,
@@ -622,12 +625,19 @@ impl Render for Scratchpad {
                 .into_any_element()
         };
 
+        let scratchpad_key_context = if self.selected_whiteboard.is_some() {
+            WHITEBOARD_PREVIEW_SELECTED_KEY_CONTEXT
+        } else {
+            SCRATCHPAD_CONTEXT
+        };
+
         v_flex()
             .id("scratchpad")
-            .key_context(SCRATCHPAD_CONTEXT)
+            .key_context(scratchpad_key_context)
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().background)
+            .capture_key_down(cx.listener(Self::capture_selected_whiteboard_key))
             .capture_key_down(cx.listener(Self::capture_whiteboard_escape))
             .capture_action(cx.listener(Self::create_block_after))
             .capture_action(cx.listener(Self::create_block_before))
@@ -647,6 +657,7 @@ impl Render for Scratchpad {
             .capture_action(cx.listener(Self::move_down_over_whiteboard))
             .capture_action(cx.listener(Self::select_block_or_all))
             .capture_action(cx.listener(Self::copy_text_selection))
+            .capture_action(cx.listener(Self::open_selected_whiteboard))
             .capture_action(cx.listener(Self::run_whiteboard_action))
             .capture_action(cx.listener(Self::whiteboard_undo))
             .capture_action(cx.listener(Self::whiteboard_redo))

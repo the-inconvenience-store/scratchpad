@@ -12,6 +12,18 @@ pub struct Block {
     pub syntax_manually_selected: bool,
 }
 
+impl Block {
+    pub fn empty_text() -> Self {
+        Self {
+            id: None,
+            kind: BlockKind::Text,
+            body: String::new(),
+            syntax: "text".to_owned(),
+            syntax_manually_selected: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlockKind {
     #[default]

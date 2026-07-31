@@ -12,11 +12,15 @@ use thiserror::Error;
 use crate::store::{Store, StoreError};
 
 pub const SCRATCHPAD_CONTEXT: &str = "Scratchpad";
+pub const WHITEBOARD_PREVIEW_SELECTED_KEY_CONTEXT: &str = "Scratchpad whiteboard_preview_selected";
 const INPUT_CONTEXT: &str = "Input";
 pub const WHITEBOARD_CONTEXT: &str = "Whiteboard";
 pub const WHITEBOARD_TEXT_EDITING_CONTEXT: &str = "Whiteboard whiteboard_text_editing";
 const WHITEBOARD_TOOL_CONTEXT: &str = "Whiteboard && !whiteboard_text_editing";
 const WHITEBOARD_TEXT_COMMAND_CONTEXT: &str = "Whiteboard && whiteboard_text_editing";
+const WHITEBOARD_PREVIEW_SELECTED_CONTEXT: &str = "Input && whiteboard_preview_selected";
+const WHITEBOARD_OR_PREVIEW_SELECTED_CONTEXT: &str =
+    "Whiteboard || (Input && whiteboard_preview_selected)";
 
 actions!(
     scratchpad,
@@ -31,6 +35,7 @@ actions!(
         CreateBlockAtEnd,
         CreateBlockAtStart,
         CreateWhiteboardBlock,
+        OpenSelectedWhiteboard,
         SplitBlock,
         ChangeSyntax,
         MoveToBlockStart,
@@ -65,6 +70,7 @@ pub enum WhiteboardBinding {
     Image,
     AcceptInlineCompletion,
     DeleteSelection,
+    DeleteBlock,
     BringForward,
     BringToFront,
     SendBackward,
@@ -88,6 +94,7 @@ pub enum BindingId {
     CreateBlockAtEnd,
     CreateBlockAtStart,
     CreateWhiteboardBlock,
+    OpenSelectedWhiteboard,
     SplitBlock,
     ChangeSyntax,
     OpenSettings,
@@ -210,6 +217,13 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
         title: "New Whiteboard Block",
         description: "Create a Whiteboard Block below the active Block.",
         native_menu_section: NativeMenuSection::FileNewBlock,
+    },
+    BindingDefinition {
+        id: BindingId::OpenSelectedWhiteboard,
+        category: "Blocks",
+        title: "Open Selected Whiteboard Block",
+        description: "Open the selected Whiteboard Block in edit mode.",
+        native_menu_section: NativeMenuSection::FileBlocks,
     },
     BindingDefinition {
         id: BindingId::SplitBlock,
@@ -343,7 +357,12 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
     whiteboard_definition!(
         DeleteSelection,
         "Whiteboard: Delete Selection",
-        "Delete selected Whiteboard elements."
+        "Delete selected Whiteboard elements or a selected Whiteboard Block."
+    ),
+    whiteboard_definition!(
+        DeleteBlock,
+        "Whiteboard: Delete Selected Block",
+        "Delete the selected Whiteboard Block using the forward-delete key."
     ),
     whiteboard_definition!(
         BringForward,
@@ -458,6 +477,7 @@ impl BindingId {
             Self::CreateBlockAtEnd => "create_block_at_end",
             Self::CreateBlockAtStart => "create_block_at_start",
             Self::CreateWhiteboardBlock => "create_whiteboard_block",
+            Self::OpenSelectedWhiteboard => "open_selected_whiteboard",
             Self::SplitBlock => "split_block",
             Self::ChangeSyntax => "change_syntax",
             Self::OpenSettings => "open_settings",
@@ -525,6 +545,7 @@ impl WhiteboardBinding {
             Self::Image => "whiteboard_image",
             Self::AcceptInlineCompletion => "whiteboard_accept_inline_completion",
             Self::DeleteSelection => "whiteboard_delete_selection",
+            Self::DeleteBlock => "whiteboard_delete_block",
             Self::BringForward => "whiteboard_bring_forward",
             Self::BringToFront => "whiteboard_bring_to_front",
             Self::SendBackward => "whiteboard_send_backward",
@@ -558,6 +579,7 @@ impl WhiteboardBinding {
             Self::Image => "i",
             Self::AcceptInlineCompletion => "tab",
             Self::DeleteSelection => "backspace",
+            Self::DeleteBlock => "delete",
             Self::BringForward => "secondary-]",
             Self::BringToFront => "secondary-shift-]",
             Self::SendBackward => "secondary-[",
@@ -673,6 +695,7 @@ fn default_binding(id: BindingId) -> &'static str {
         BindingId::CreateBlockAtEnd => "secondary-shift-enter",
         BindingId::CreateBlockAtStart => "alt-shift-enter",
         BindingId::CreateWhiteboardBlock => "secondary-shift-w",
+        BindingId::OpenSelectedWhiteboard => "enter",
         BindingId::SplitBlock => "secondary-alt-enter",
         BindingId::ChangeSyntax => "secondary-l",
         BindingId::OpenSettings => "secondary-,",
@@ -694,7 +717,15 @@ fn default_binding(id: BindingId) -> &'static str {
 }
 
 fn uses_gpui_key_binding(id: BindingId) -> bool {
-    id != BindingId::Whiteboard(WhiteboardBinding::Pan)
+    !matches!(
+        id,
+        BindingId::OpenSelectedWhiteboard
+            | BindingId::Whiteboard(WhiteboardBinding::Pan | WhiteboardBinding::DeleteBlock)
+    )
+}
+
+pub(crate) fn binding_matches_keystroke(binding: &str, keystroke: &Keystroke) -> bool {
+    Keystroke::parse(binding).is_ok_and(|configured| configured == *keystroke)
 }
 
 fn action_name(id: BindingId) -> &'static str {
@@ -713,6 +744,7 @@ fn boxed_action(id: BindingId) -> Box<dyn Action> {
         BindingId::CreateBlockAtEnd => Box::new(CreateBlockAtEnd),
         BindingId::CreateBlockAtStart => Box::new(CreateBlockAtStart),
         BindingId::CreateWhiteboardBlock => Box::new(CreateWhiteboardBlock),
+        BindingId::OpenSelectedWhiteboard => Box::new(OpenSelectedWhiteboard),
         BindingId::SplitBlock => Box::new(SplitBlock),
         BindingId::ChangeSyntax => Box::new(ChangeSyntax),
         BindingId::OpenSettings => Box::new(OpenSettings),
@@ -746,6 +778,7 @@ fn context(id: BindingId) -> Option<&'static str> {
         | BindingId::ChangeSyntax
         | BindingId::OpenSettings
         | BindingId::QuitScratchpad => None,
+        BindingId::OpenSelectedWhiteboard => Some(WHITEBOARD_PREVIEW_SELECTED_CONTEXT),
         BindingId::MoveToBlockStart
         | BindingId::MoveToBlockEnd
         | BindingId::SelectAll
@@ -757,6 +790,12 @@ fn context(id: BindingId) -> Option<&'static str> {
         | BindingId::Paste => Some(INPUT_CONTEXT),
         BindingId::Whiteboard(WhiteboardBinding::AcceptInlineCompletion) => {
             Some(WHITEBOARD_TEXT_COMMAND_CONTEXT)
+        }
+        BindingId::Whiteboard(WhiteboardBinding::DeleteSelection) => {
+            Some(WHITEBOARD_OR_PREVIEW_SELECTED_CONTEXT)
+        }
+        BindingId::Whiteboard(WhiteboardBinding::DeleteBlock) => {
+            Some(WHITEBOARD_PREVIEW_SELECTED_CONTEXT)
         }
         BindingId::Whiteboard(binding) if binding.is_tool() => Some(WHITEBOARD_TOOL_CONTEXT),
         BindingId::Whiteboard(_) => Some(WHITEBOARD_CONTEXT),
@@ -820,6 +859,9 @@ fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
         BindingId::CreateBlockAtStart => KeyBinding::new(binding, CreateBlockAtStart, context(id)),
         BindingId::CreateWhiteboardBlock => {
             KeyBinding::new(binding, CreateWhiteboardBlock, context(id))
+        }
+        BindingId::OpenSelectedWhiteboard => {
+            KeyBinding::new(binding, OpenSelectedWhiteboard, context(id))
         }
         BindingId::SplitBlock => KeyBinding::new(binding, SplitBlock, context(id)),
         BindingId::ChangeSyntax => KeyBinding::new(binding, ChangeSyntax, context(id)),
@@ -1147,6 +1189,16 @@ mod tests {
     }
 
     #[test]
+    fn selected_whiteboard_enter_should_match_the_capture_handler() {
+        let shortcut = default_binding(BindingId::OpenSelectedWhiteboard);
+        let Ok(keystroke) = Keystroke::parse(shortcut) else {
+            panic!("invalid open Whiteboard shortcut");
+        };
+
+        assert!(binding_matches_keystroke(shortcut, &keystroke));
+    }
+
+    #[test]
     fn default_shortcuts_should_not_conflict() {
         let shortcuts = BINDING_DEFINITIONS
             .iter()
@@ -1357,6 +1409,28 @@ mod tests {
                 .action()
                 .partial_eq(&WhiteboardAction(WhiteboardBinding::DeleteSelection))
         }));
+    }
+
+    #[test]
+    fn whiteboard_backspace_should_match_the_selected_preview_capture_handler() {
+        let binding = BindingId::Whiteboard(WhiteboardBinding::DeleteSelection);
+        let shortcut = default_binding(binding);
+        let Ok(keystroke) = Keystroke::parse(shortcut) else {
+            panic!("invalid Whiteboard delete shortcut");
+        };
+
+        assert!(binding_matches_keystroke(shortcut, &keystroke));
+    }
+
+    #[test]
+    fn forward_delete_should_match_the_selected_preview_capture_handler() {
+        let binding = BindingId::Whiteboard(WhiteboardBinding::DeleteBlock);
+        let shortcut = default_binding(binding);
+        let Ok(keystroke) = Keystroke::parse(shortcut) else {
+            panic!("invalid forward-delete shortcut");
+        };
+
+        assert!(binding_matches_keystroke(shortcut, &keystroke));
     }
 
     #[test]
