@@ -5,6 +5,7 @@ mod documents;
 mod editor;
 mod editor_preferences;
 mod footer;
+mod global_capture;
 mod keybinds;
 mod language;
 mod model;
@@ -25,6 +26,7 @@ use crate::{
     app::{Scratchpad, ScratchpadInit},
     calculation::{install_calculations, load_currency_rates},
     editor_preferences::EditorPreferences,
+    global_capture::GlobalCaptureService,
     keybinds::{KeybindingConfig, QuitScratchpad},
     settings::install_settings_action,
     spellcheck::install_spellcheck_preference,
@@ -68,6 +70,10 @@ fn run_app() -> Result<()> {
             install_settings_action(cx);
             keybinds::install(&keybindings, cx);
             cx.on_action(|_: &QuitScratchpad, cx| cx.quit());
+            let global_capture = GlobalCaptureService::start(
+                editor_preferences.capture_selected_text,
+                keybindings.binding(keybinds::BindingId::CaptureSelectedText),
+            );
 
             let window_options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -86,6 +92,7 @@ fn run_app() -> Result<()> {
             let keybindings_for_window = keybindings.clone();
             let editor_preferences_for_window = editor_preferences.clone();
             let theme_preference_for_window = theme_preference.clone();
+            let global_capture_for_window = global_capture.clone();
             if let Err(error) = cx.open_window(window_options, move |window, cx| {
                 let view = cx.new(|cx| {
                     Scratchpad::new(
@@ -97,6 +104,7 @@ fn run_app() -> Result<()> {
                             keybindings: keybindings_for_window,
                             editor_preferences: editor_preferences_for_window,
                             theme_preference: theme_preference_for_window,
+                            global_capture: global_capture_for_window,
                             focus_editor: true,
                         },
                         window,

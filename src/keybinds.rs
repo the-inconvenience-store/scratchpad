@@ -39,6 +39,7 @@ actions!(
         OpenSelectedWhiteboard,
         SplitBlock,
         ChangeSyntax,
+        CaptureSelectedText,
         MoveToBlockStart,
         MoveToBlockEnd,
         OpenSettings,
@@ -98,6 +99,7 @@ pub enum BindingId {
     OpenSelectedWhiteboard,
     SplitBlock,
     ChangeSyntax,
+    CaptureSelectedText,
     OpenSettings,
     QuitScratchpad,
     MoveToBlockStart,
@@ -134,6 +136,7 @@ enum NativeMenuSection {
     EditNavigation,
     EditSearch,
     Whiteboard,
+    Hidden,
 }
 
 macro_rules! whiteboard_definition {
@@ -239,6 +242,13 @@ pub const BINDING_DEFINITIONS: &[BindingDefinition] = &[
         title: "Change Language/Syntax",
         description: "Open the language and syntax selector for the active block.",
         native_menu_section: NativeMenuSection::EditNavigation,
+    },
+    BindingDefinition {
+        id: BindingId::CaptureSelectedText,
+        category: "Global Capture",
+        title: "Capture Selected Text",
+        description: "Double-tap this modifier in any app to append the selected text as a new Block.",
+        native_menu_section: NativeMenuSection::Hidden,
     },
     BindingDefinition {
         id: BindingId::OpenSettings,
@@ -425,7 +435,7 @@ impl KeybindingConfig {
             let default = default_binding(definition.id);
             let binding = overrides
                 .get(definition.id.storage_key())
-                .filter(|binding| validate_binding(binding).is_ok())
+                .filter(|binding| validate_binding_for(definition.id, binding).is_ok())
                 .cloned()
                 .unwrap_or_else(|| default.to_owned());
             bindings.insert(definition.id, binding);
@@ -481,6 +491,7 @@ impl BindingId {
             Self::OpenSelectedWhiteboard => "open_selected_whiteboard",
             Self::SplitBlock => "split_block",
             Self::ChangeSyntax => "change_syntax",
+            Self::CaptureSelectedText => "capture_selected_text",
             Self::OpenSettings => "open_settings",
             Self::QuitScratchpad => "quit_scratchpad",
             Self::MoveToBlockStart => "move_to_block_start",
@@ -628,7 +639,7 @@ pub fn replace(
     binding: &str,
     cx: &mut App,
 ) -> Result<(), KeybindingError> {
-    validate_binding(binding)?;
+    validate_binding_for(id, binding)?;
     if let Some(conflict) = config.conflict(id, binding) {
         return Err(KeybindingError::Conflict(conflict.title()));
     }
@@ -657,6 +668,9 @@ pub fn reset(
 }
 
 pub fn display_binding(binding: &str) -> String {
+    if let Some(display) = crate::global_capture::display_capture_binding(binding) {
+        return display.to_owned();
+    }
     binding
         .split_whitespace()
         .filter_map(|part| Keystroke::parse(part).ok())
@@ -675,6 +689,19 @@ pub fn validate_binding(binding: &str) -> Result<(), KeybindingError> {
         Keystroke::parse(part).map_err(|error| KeybindingError::Invalid(error.to_string()))?;
     }
     Ok(())
+}
+
+fn validate_binding_for(id: BindingId, binding: &str) -> Result<(), KeybindingError> {
+    if id == BindingId::CaptureSelectedText {
+        return crate::global_capture::is_capture_binding(binding)
+            .then_some(())
+            .ok_or_else(|| {
+                KeybindingError::Invalid(
+                    "choose a double-tap of Shift, Control, Option, or Command".to_owned(),
+                )
+            });
+    }
+    validate_binding(binding)
 }
 
 fn definition(id: BindingId) -> &'static BindingDefinition {
@@ -699,6 +726,7 @@ fn default_binding(id: BindingId) -> &'static str {
         BindingId::OpenSelectedWhiteboard => "enter",
         BindingId::SplitBlock => "secondary-alt-enter",
         BindingId::ChangeSyntax => "secondary-l",
+        BindingId::CaptureSelectedText => "double-shift",
         BindingId::OpenSettings => "secondary-,",
         BindingId::QuitScratchpad => "secondary-q",
         BindingId::MoveToBlockStart => "secondary-up",
@@ -720,7 +748,8 @@ fn default_binding(id: BindingId) -> &'static str {
 fn uses_gpui_key_binding(id: BindingId) -> bool {
     !matches!(
         id,
-        BindingId::OpenSelectedWhiteboard
+        BindingId::CaptureSelectedText
+            | BindingId::OpenSelectedWhiteboard
             | BindingId::Whiteboard(WhiteboardBinding::Pan | WhiteboardBinding::DeleteBlock)
     )
 }
@@ -750,6 +779,7 @@ fn boxed_action(id: BindingId) -> Box<dyn Action> {
         BindingId::OpenSelectedWhiteboard => Box::new(OpenSelectedWhiteboard),
         BindingId::SplitBlock => Box::new(SplitBlock),
         BindingId::ChangeSyntax => Box::new(ChangeSyntax),
+        BindingId::CaptureSelectedText => Box::new(CaptureSelectedText),
         BindingId::OpenSettings => Box::new(OpenSettings),
         BindingId::QuitScratchpad => Box::new(QuitScratchpad),
         BindingId::MoveToBlockStart => Box::new(MoveToBlockStart),
@@ -779,6 +809,7 @@ fn context(id: BindingId) -> Option<&'static str> {
         | BindingId::CreateWhiteboardBlock
         | BindingId::SplitBlock
         | BindingId::ChangeSyntax
+        | BindingId::CaptureSelectedText
         | BindingId::OpenSettings
         | BindingId::QuitScratchpad => None,
         BindingId::OpenSelectedWhiteboard => Some(WHITEBOARD_PREVIEW_SELECTED_CONTEXT),
@@ -868,6 +899,9 @@ fn key_binding(id: BindingId, binding: &str) -> KeyBinding {
         }
         BindingId::SplitBlock => KeyBinding::new(binding, SplitBlock, context(id)),
         BindingId::ChangeSyntax => KeyBinding::new(binding, ChangeSyntax, context(id)),
+        BindingId::CaptureSelectedText => {
+            KeyBinding::new(binding, CaptureSelectedText, context(id))
+        }
         BindingId::OpenSettings => KeyBinding::new(binding, OpenSettings, context(id)),
         BindingId::QuitScratchpad => KeyBinding::new(binding, QuitScratchpad, context(id)),
         BindingId::MoveToBlockStart => KeyBinding::new(binding, MoveToBlockStart, context(id)),
@@ -1140,6 +1174,26 @@ mod tests {
     }
 
     #[test]
+    fn global_capture_config_should_validate_its_double_modifier_binding() {
+        let valid = KeybindingConfig::from_overrides(BTreeMap::from([(
+            BindingId::CaptureSelectedText.storage_key().to_owned(),
+            "double-option".to_owned(),
+        )]));
+        let invalid = KeybindingConfig::from_overrides(BTreeMap::from([(
+            BindingId::CaptureSelectedText.storage_key().to_owned(),
+            "secondary-space".to_owned(),
+        )]));
+
+        assert_eq!(
+            (
+                valid.binding(BindingId::CaptureSelectedText),
+                invalid.binding(BindingId::CaptureSelectedText),
+            ),
+            ("double-option", "double-shift")
+        );
+    }
+
+    #[test]
     fn config_should_detect_conflicting_shortcuts() {
         let config = KeybindingConfig {
             bindings: BINDING_DEFINITIONS
@@ -1216,7 +1270,9 @@ mod tests {
     fn default_shortcuts_should_all_be_valid() {
         let invalid = BINDING_DEFINITIONS
             .iter()
-            .filter(|definition| validate_binding(default_binding(definition.id)).is_err())
+            .filter(|definition| {
+                validate_binding_for(definition.id, default_binding(definition.id)).is_err()
+            })
             .map(|definition| definition.id)
             .collect::<Vec<_>>();
 
@@ -1241,7 +1297,7 @@ mod tests {
     }
 
     #[test]
-    fn native_menus_should_include_every_configurable_action_once() {
+    fn native_menus_should_include_every_menu_eligible_action_once() {
         fn collect_action_names(items: Vec<MenuItem>, names: &mut Vec<&'static str>) {
             for item in items {
                 match item {
@@ -1259,11 +1315,35 @@ mod tests {
         actual.sort_unstable();
         let mut expected = BINDING_DEFINITIONS
             .iter()
+            .filter(|definition| definition.native_menu_section != NativeMenuSection::Hidden)
             .map(|definition| action_name(definition.id))
             .collect::<Vec<_>>();
         expected.sort_unstable();
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn global_capture_should_be_configurable_without_an_in_app_menu_action() {
+        let id = BindingId::CaptureSelectedText;
+        let definition = BINDING_DEFINITIONS
+            .iter()
+            .find(|definition| definition.id == id);
+
+        assert_eq!(
+            (
+                definition.map(|definition| definition.category),
+                definition.map(|definition| definition.native_menu_section),
+                default_binding(id),
+                uses_gpui_key_binding(id),
+            ),
+            (
+                Some("Global Capture"),
+                Some(NativeMenuSection::Hidden),
+                "double-shift",
+                false,
+            )
+        );
     }
 
     #[test]

@@ -2,8 +2,8 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement as _,
+    Render, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
@@ -19,6 +19,7 @@ use gpui_component::{
 use crate::{
     calculation::set_calculations_enabled,
     editor_preferences::{EditorPreferenceId, EditorPreferences},
+    global_capture::{GlobalCaptureService, capture_binding_for_key},
     keybinds::{
         self, BINDING_DEFINITIONS, BindingDefinition, BindingId, KeybindingConfig, OpenSettings,
         definition_categories, display_binding,
@@ -80,6 +81,13 @@ const TAB_WIDTHS: &[usize] = &[2, 4, 8];
 const SCROLL_MARGINS: &[usize] = &[0, 2, 4, 8, 12];
 const CURSOR_MARGINS: &[usize] = &[0, 1, 2, 4, 8];
 const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
+    EditorSettingDefinition {
+        id: EditorPreferenceId::CaptureSelectedText,
+        group: "Writing",
+        title: "Capture selected text globally",
+        description: "When Scratchpad is open, use the global capture shortcut in any app to append its selected text as a new Block. macOS requires Input Monitoring and Accessibility permission.",
+        control: EditorControl::Toggle,
+    },
     EditorSettingDefinition {
         id: EditorPreferenceId::Calculations,
         group: "Writing",
@@ -166,11 +174,17 @@ pub struct SettingsView {
     theme_preference: ThemePreference,
     editor: Entity<InputState>,
     folding_enabled: Rc<Cell<bool>>,
+    global_capture: GlobalCaptureService,
     recording: Option<BindingId>,
     error: Option<(BindingId, String)>,
     editor_error: Option<(EditorPreferenceId, String)>,
     theme_error: Option<String>,
     focus_handle: FocusHandle,
+}
+
+pub(crate) struct SettingsLiveState {
+    pub(crate) folding_enabled: Rc<Cell<bool>>,
+    pub(crate) global_capture: GlobalCaptureService,
 }
 
 #[derive(Clone)]
@@ -196,7 +210,7 @@ impl SettingsView {
         editor_preferences: EditorPreferences,
         theme_preference: ThemePreference,
         editor: Entity<InputState>,
-        folding_enabled: Rc<Cell<bool>>,
+        live_state: SettingsLiveState,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -205,7 +219,8 @@ impl SettingsView {
             editor_preferences,
             theme_preference,
             editor,
-            folding_enabled,
+            folding_enabled: live_state.folding_enabled,
+            global_capture: live_state.global_capture,
             recording: None,
             error: None,
             editor_error: None,
@@ -233,13 +248,64 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        if is_modifier_key(&event.keystroke.key) {
+        let binding = if id == BindingId::CaptureSelectedText {
+            let Some(binding) = capture_binding_for_key(&event.keystroke.key) else {
+                self.error = Some((
+                    id,
+                    "Double-tap Shift, Control, Option, or Command to choose it.".to_owned(),
+                ));
+                cx.notify();
+                return;
+            };
+            binding.to_owned()
+        } else if is_modifier_key(&event.keystroke.key) {
+            return;
+        } else {
+            event.keystroke.unparse()
+        };
+        self.save_recorded_binding(id, binding, cx);
+    }
+
+    fn capture_modifier_shortcut(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording != Some(BindingId::CaptureSelectedText) {
             return;
         }
+        let modifier_count = [
+            event.modifiers.shift,
+            event.modifiers.control,
+            event.modifiers.alt,
+            event.modifiers.platform,
+        ]
+        .into_iter()
+        .filter(|pressed| *pressed)
+        .count();
+        if modifier_count != 1 {
+            return;
+        }
+        let binding = if event.modifiers.shift {
+            "double-shift"
+        } else if event.modifiers.control {
+            "double-control"
+        } else if event.modifiers.alt {
+            "double-option"
+        } else {
+            "double-command"
+        };
+        cx.stop_propagation();
+        self.save_recorded_binding(BindingId::CaptureSelectedText, binding.to_owned(), cx);
+    }
 
-        let binding = event.keystroke.unparse();
+    fn save_recorded_binding(&mut self, id: BindingId, binding: String, cx: &mut Context<Self>) {
         match keybinds::replace(&self.store, &mut self.config, id, &binding, cx) {
             Ok(()) => {
+                if id == BindingId::CaptureSelectedText {
+                    self.global_capture.set_binding(&binding);
+                }
                 self.recording = None;
                 self.error = None;
                 cx.emit(KeybindingChanged { id, binding });
@@ -252,6 +318,9 @@ impl SettingsView {
     fn reset_binding(&mut self, id: BindingId, cx: &mut Context<Self>) {
         match keybinds::reset(&self.store, &mut self.config, id, cx) {
             Ok(()) => {
+                if id == BindingId::CaptureSelectedText {
+                    self.global_capture.set_binding(self.config.binding(id));
+                }
                 self.error = None;
                 cx.emit(KeybindingChanged {
                     id,
@@ -318,7 +387,7 @@ impl SettingsView {
             SettingPage::new("Keybinds")
                 .icon(Icon::new(IconName::Settings2))
                 .description(
-                    "Click a shortcut, then press the replacement. Press Escape to cancel.",
+                    "Click a shortcut, then press the replacement. Global Capture records a double-tapped modifier. Press Escape to cancel.",
                 )
                 .default_open(false)
                 .resettable(false)
@@ -429,6 +498,10 @@ impl SettingsView {
                 if id == EditorPreferenceId::Calculations {
                     set_calculations_enabled(self.editor_preferences.calculations, cx);
                 }
+                if id == EditorPreferenceId::CaptureSelectedText {
+                    self.global_capture
+                        .set_enabled(self.editor_preferences.capture_selected_text);
+                }
                 self.folding_enabled.set(self.editor_preferences.folding);
                 let preferences = self.editor_preferences.clone();
                 self.editor.update(cx, |state, cx| {
@@ -469,6 +542,7 @@ impl Render for SettingsView {
             .id("scratchpad-settings")
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::capture_shortcut))
+            .on_modifiers_changed(cx.listener(Self::capture_modifier_shortcut))
             .size_full()
             .child(
                 Settings::new("scratchpad-settings-pages")

@@ -8,6 +8,7 @@ mod documents;
 mod editor;
 mod editor_preferences;
 mod footer;
+mod global_capture;
 mod keybinds;
 mod language;
 mod model;
@@ -29,6 +30,7 @@ use app::{Scratchpad, ScratchpadInit};
 use calculation::install_calculations;
 use documents::Document;
 use editor_preferences::EditorPreferences;
+use global_capture::GlobalCaptureService;
 use gpui::{
     AnyElement, App, AppContext as _, BenchAppContext, Bounds, Context, Element as GpuiElement,
     ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _,
@@ -351,6 +353,7 @@ fn mount_document(
                     keybindings,
                     editor_preferences: preferences,
                     theme_preference: ThemePreference::default(),
+                    global_capture: GlobalCaptureService::disabled(),
                     focus_editor: false,
                 },
                 window,

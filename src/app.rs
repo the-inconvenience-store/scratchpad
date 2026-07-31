@@ -27,6 +27,7 @@ use crate::{
     documents::Document,
     editor::{GutterLayoutCache, PendingBlockBoundaryMove},
     editor_preferences::EditorPreferences,
+    global_capture::GlobalCaptureService,
     keybinds::{
         BindingId, ChangeSyntax, KeybindingConfig, SCRATCHPAD_CONTEXT, WHITEBOARD_CONTEXT,
         WHITEBOARD_PREVIEW_SELECTED_KEY_CONTEXT, WHITEBOARD_TEXT_EDITING_CONTEXT,
@@ -34,7 +35,7 @@ use crate::{
     },
     language::{PLAIN_TEXT_ID, SYNTAXES, syntax_by_id},
     model::{Block, BlockLayout, block_index_at, encode_for_editor, layouts},
-    settings::{KeybindingChanged, SettingsView, register_settings_launcher},
+    settings::{KeybindingChanged, SettingsLiveState, SettingsView, register_settings_launcher},
     spellcheck::SpellcheckPreference,
     store::Store,
     theme_preferences::ThemePreference,
@@ -94,6 +95,7 @@ pub struct Scratchpad {
     pub(crate) footer_timestamp: String,
     pub(crate) footer_clock_task: Option<Task<()>>,
     hover_repaint_task: Option<Task<()>>,
+    pub(crate) global_capture_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -105,6 +107,7 @@ pub struct ScratchpadInit {
     pub keybindings: KeybindingConfig,
     pub editor_preferences: EditorPreferences,
     pub theme_preference: ThemePreference,
+    pub global_capture: GlobalCaptureService,
     pub focus_editor: bool,
 }
 
@@ -118,6 +121,7 @@ impl Scratchpad {
             keybindings,
             editor_preferences,
             theme_preference,
+            global_capture,
             focus_editor,
         } = init;
         Self::detect_automatic_syntaxes(&mut blocks);
@@ -173,7 +177,10 @@ impl Scratchpad {
                 editor_preferences,
                 theme_preference,
                 editor_for_settings,
-                folding_enabled.clone(),
+                SettingsLiveState {
+                    folding_enabled: folding_enabled.clone(),
+                    global_capture: global_capture.clone(),
+                },
                 cx,
             )
         });
@@ -308,9 +315,11 @@ impl Scratchpad {
             footer_timestamp: crate::footer::formatted_local_time(),
             footer_clock_task: None,
             hover_repaint_task: None,
+            global_capture_task: None,
             _subscriptions,
         };
         scratchpad.start_footer_clock(cx);
+        scratchpad.start_global_capture_task(global_capture, window, cx);
         scratchpad.rebuild_whiteboards(cx);
         scratchpad.schedule_spellcheck(cx);
         scratchpad.schedule_calculations(window, cx);
