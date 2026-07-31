@@ -13,8 +13,8 @@ use std::{
 use gpui::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EntityId, Focusable as _,
     Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-    MouseButton, ParentElement as _, PathPromptOptions, Pixels, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, Window, div,
+    MouseButton, ParentElement as _, PathPromptOptions, Pixels, StyleRefinement, Styled as _,
+    Window, div,
 };
 use gpui_component::input::{Copy, Cut, InputState, Paste, Redo, Undo};
 use gpui_component::{
@@ -806,7 +806,7 @@ impl Scratchpad {
                 .get(index)
                 .and_then(Option::as_ref)
                 .is_some_and(|board| Some(board.entity_id()) == self.selected_whiteboard);
-            let click_parent = parent.clone();
+            let select_parent = parent.clone();
             let mut hit_area = div()
                 .id(("whiteboard-preview-hit-area", index))
                 .absolute()
@@ -815,9 +815,9 @@ impl Scratchpad {
                 .top(top)
                 .h(height)
                 .cursor_pointer()
-                .on_click(move |event, window, cx| {
-                    let _ = click_parent.update(cx, |scratchpad, cx| {
-                        if event.click_count() >= 2 {
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    let _ = select_parent.update(cx, |scratchpad, cx| {
+                        if event.click_count >= 2 {
                             scratchpad.enter_whiteboard_edit_mode(index, window, cx);
                         } else {
                             scratchpad.select_whiteboard(index, window, cx);

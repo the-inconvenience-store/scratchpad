@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use gpui::{
-    Action, App, KeyBinding, Keystroke, Menu, MenuItem, OsAction, SystemMenuType, Unbind, actions,
+    Action, App, KeyBinding, KeybindingKeystroke, Keystroke, Menu, MenuItem, OsAction,
+    SystemMenuType, Unbind, actions,
 };
 use gpui_component::input::{
     Copy, Cut, MoveToEnd, MoveToStart, Paste, Redo, Search, SelectAll, Undo,
@@ -725,7 +726,9 @@ fn uses_gpui_key_binding(id: BindingId) -> bool {
 }
 
 pub(crate) fn binding_matches_keystroke(binding: &str, keystroke: &Keystroke) -> bool {
-    Keystroke::parse(binding).is_ok_and(|configured| configured == *keystroke)
+    Keystroke::parse(binding).is_ok_and(|configured| {
+        keystroke.should_match(&KeybindingKeystroke::from_keystroke(configured))
+    })
 }
 
 fn action_name(id: BindingId) -> &'static str {
@@ -1191,9 +1194,10 @@ mod tests {
     #[test]
     fn selected_whiteboard_enter_should_match_the_capture_handler() {
         let shortcut = default_binding(BindingId::OpenSelectedWhiteboard);
-        let Ok(keystroke) = Keystroke::parse(shortcut) else {
+        let Ok(mut keystroke) = Keystroke::parse(shortcut) else {
             panic!("invalid open Whiteboard shortcut");
         };
+        keystroke.key_char = Some("\n".to_owned());
 
         assert!(binding_matches_keystroke(shortcut, &keystroke));
     }
