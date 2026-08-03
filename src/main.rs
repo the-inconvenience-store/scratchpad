@@ -1,6 +1,7 @@
 mod app;
 mod benchmark;
 mod calculation;
+mod cli;
 mod documents;
 mod editor;
 mod editor_preferences;
@@ -54,69 +55,77 @@ fn run_app() -> Result<()> {
     let theme_preference =
         ThemePreference::load(&store).context("failed to load theme preference")?;
 
-    gpui_platform::application()
-        .with_assets(Assets)
-        .run(move |cx: &mut App| {
-            gpui_component::init(cx);
-            install_calculations(editor_preferences.calculations, cx);
-            load_currency_rates(cx);
-            install_spellcheck_preference(editor_preferences.spellcheck, cx);
-            if let Err(error) = install_bundled_themes(cx) {
-                eprintln!("failed to load bundled themes: {error:#}");
-            }
-            let mut theme_preference = theme_preference.clone();
-            theme_preference.validate(cx);
-            theme_preference.apply(cx);
-            install_settings_action(cx);
-            keybinds::install(&keybindings, cx);
-            cx.on_action(|_: &QuitScratchpad, cx| cx.quit());
-            let global_capture = GlobalCaptureService::start(
-                editor_preferences.capture_selected_text,
-                keybindings.binding(keybinds::BindingId::CaptureSelectedText),
-            );
+    let (open_tx, open_rx) = async_channel::unbounded();
+    let application = gpui_platform::application().with_assets(Assets);
+    application.on_open_urls(move |urls| {
+        if let Err(error) = open_tx.try_send(urls) {
+            eprintln!("Scratchpad could not queue files to import: {error}");
+        }
+    });
+    application.run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        install_calculations(editor_preferences.calculations, cx);
+        load_currency_rates(cx);
+        install_spellcheck_preference(editor_preferences.spellcheck, cx);
+        if let Err(error) = install_bundled_themes(cx) {
+            eprintln!("failed to load bundled themes: {error:#}");
+        }
+        let mut theme_preference = theme_preference.clone();
+        theme_preference.validate(cx);
+        theme_preference.apply(cx);
+        install_settings_action(cx);
+        keybinds::install(&keybindings, cx);
+        cx.on_action(|_: &QuitScratchpad, cx| cx.quit());
+        let global_capture = GlobalCaptureService::start(
+            editor_preferences.capture_selected_text,
+            keybindings.binding(keybinds::BindingId::CaptureSelectedText),
+        );
 
-            let window_options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(860.0), px(680.0)),
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(860.0), px(680.0)),
+                cx,
+            ))),
+            app_id: Some("dev.scratchpad.Scratchpad".to_owned()),
+            titlebar: Some(TitleBar::title_bar_options()),
+            ..Default::default()
+        };
+
+        let blocks_for_window = blocks.clone();
+        let documents_for_window = documents.clone();
+        let store_for_window = store.clone();
+        let keybindings_for_window = keybindings.clone();
+        let editor_preferences_for_window = editor_preferences.clone();
+        let theme_preference_for_window = theme_preference.clone();
+        let global_capture_for_window = global_capture.clone();
+        let open_rx_for_window = open_rx.clone();
+        if let Err(error) = cx.open_window(window_options, move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut scratchpad = Scratchpad::new(
+                    ScratchpadInit {
+                        blocks: blocks_for_window,
+                        documents: documents_for_window,
+                        active_document_id,
+                        store: store_for_window,
+                        keybindings: keybindings_for_window,
+                        editor_preferences: editor_preferences_for_window,
+                        theme_preference: theme_preference_for_window,
+                        global_capture: global_capture_for_window,
+                        focus_editor: true,
+                    },
+                    window,
                     cx,
-                ))),
-                app_id: Some("dev.scratchpad.Scratchpad".to_owned()),
-                titlebar: Some(TitleBar::title_bar_options()),
-                ..Default::default()
-            };
-
-            let blocks_for_window = blocks.clone();
-            let documents_for_window = documents.clone();
-            let store_for_window = store.clone();
-            let keybindings_for_window = keybindings.clone();
-            let editor_preferences_for_window = editor_preferences.clone();
-            let theme_preference_for_window = theme_preference.clone();
-            let global_capture_for_window = global_capture.clone();
-            if let Err(error) = cx.open_window(window_options, move |window, cx| {
-                let view = cx.new(|cx| {
-                    Scratchpad::new(
-                        ScratchpadInit {
-                            blocks: blocks_for_window,
-                            documents: documents_for_window,
-                            active_document_id,
-                            store: store_for_window,
-                            keybindings: keybindings_for_window,
-                            editor_preferences: editor_preferences_for_window,
-                            theme_preference: theme_preference_for_window,
-                            global_capture: global_capture_for_window,
-                            focus_editor: true,
-                        },
-                        window,
-                        cx,
-                    )
-                });
-                cx.new(|cx| Root::new(view, window, cx))
-            }) {
-                eprintln!("failed to open Scratchpad window: {error}");
-                cx.quit();
-            }
-        });
+                );
+                scratchpad.start_cli_open_task(open_rx_for_window, window, cx);
+                scratchpad
+            });
+            cx.new(|cx| Root::new(view, window, cx))
+        }) {
+            eprintln!("failed to open Scratchpad window: {error}");
+            cx.quit();
+        }
+    });
 
     Ok(())
 }

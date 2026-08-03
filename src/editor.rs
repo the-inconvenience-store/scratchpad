@@ -70,6 +70,53 @@ enum WhiteboardMoveDirection {
 }
 
 impl Scratchpad {
+    pub(crate) fn append_text_block(
+        &mut self,
+        text: String,
+        syntax: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_block_boundary_move = None;
+        self.dirty_block_ids
+            .extend(self.blocks.iter().filter_map(|block| block.id));
+
+        let mut block = Block::empty_text();
+        block.body = text;
+        if let Some(syntax) = syntax {
+            block.syntax = syntax;
+            block.syntax_manually_selected = true;
+        } else {
+            block.syntax = detect_syntax(&block.body).id.to_owned();
+        }
+        self.syntax_styles
+            .push(Self::build_block_syntax_styles(&block, cx));
+        self.blocks.push(block);
+        self.whiteboards.push(None);
+        self.whiteboard_thumbnails.push(None);
+
+        let document: gpui::SharedString =
+            encode_for_editor(&self.blocks, self.whiteboard_rows).into();
+        self.block_layouts = layouts(&document);
+        self.editor_document = document.clone();
+        self.editor.update(cx, |editor, cx| {
+            let selection = editor.selected_range();
+            let scroll_offset = editor.scroll_offset();
+            editor.set_value(document, window, cx);
+            let start = selection.start.min(editor.value().len());
+            let end = selection.end.min(editor.value().len());
+            editor.set_selected_range(start..end, cx);
+            editor.set_scroll_offset(scroll_offset, cx);
+        });
+
+        self.refresh_syntax_decorations(cx);
+        self.schedule_spellcheck(cx);
+        self.schedule_calculations(window, cx);
+        self.mark_dirty_and_schedule_save(cx);
+        self.request_editor_layout_refresh();
+        cx.notify();
+    }
+
     pub(crate) fn editor_changed(
         &mut self,
         editor: &Entity<InputState>,

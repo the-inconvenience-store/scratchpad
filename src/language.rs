@@ -124,6 +124,40 @@ pub fn syntax_by_id(id: &str) -> SyntaxDefinition {
         .unwrap_or(SYNTAXES[0])
 }
 
+pub fn syntax_for_path(path: &std::path::Path) -> Option<SyntaxDefinition> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let id = match extension.as_str() {
+        "md" | "markdown" => "markdown",
+        "rs" => "rust",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "ts" | "tsx" | "mts" | "cts" => "typescript",
+        "py" | "pyw" => "python",
+        "go" => "go",
+        "java" => "java",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" => "cpp",
+        "cs" => "csharp",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "json" => "json",
+        "sh" | "bash" | "zsh" => "bash",
+        "sql" => "sql",
+        "swift" => "swift",
+        "kt" | "kts" => "kotlin",
+        "rb" => "ruby",
+        "php" => "php",
+        "lua" => "lua",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "ex" | "exs" => "elixir",
+        "scala" | "sc" => "scala",
+        "zig" => "zig",
+        "txt" => PLAIN_TEXT_ID,
+        _ => return None,
+    };
+    Some(syntax_by_id(id))
+}
+
 pub fn detect_syntax(source: &str) -> SyntaxDefinition {
     if source.trim().is_empty() {
         return syntax_by_id(PLAIN_TEXT_ID);
@@ -188,6 +222,14 @@ mod tests {
         assert_eq!(
             detect_syntax("def greet(name):\n    print(f\"Hello, {name}\")\n\ngreet(\"world\")"),
             syntax_by_id("python")
+        );
+    }
+
+    #[test]
+    fn syntax_for_path_should_use_the_file_extension() {
+        assert_eq!(
+            syntax_for_path(std::path::Path::new("script.py")),
+            Some(syntax_by_id("python"))
         );
     }
 }

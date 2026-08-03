@@ -4,6 +4,7 @@
 
 mod app;
 mod calculation;
+mod cli;
 mod documents;
 mod editor;
 mod editor_preferences;

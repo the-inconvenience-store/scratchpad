@@ -96,6 +96,7 @@ pub struct Scratchpad {
     pub(crate) footer_clock_task: Option<Task<()>>,
     hover_repaint_task: Option<Task<()>>,
     pub(crate) global_capture_task: Option<Task<()>>,
+    pub(crate) cli_open_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -316,6 +317,7 @@ impl Scratchpad {
             footer_clock_task: None,
             hover_repaint_task: None,
             global_capture_task: None,
+            cli_open_task: None,
             _subscriptions,
         };
         scratchpad.start_footer_clock(cx);

@@ -18,6 +18,7 @@ use gpui_component::{
 
 use crate::{
     calculation::set_calculations_enabled,
+    cli,
     editor_preferences::{EditorPreferenceId, EditorPreferences},
     global_capture::{GlobalCaptureService, capture_binding_for_key},
     keybinds::{
@@ -179,6 +180,7 @@ pub struct SettingsView {
     error: Option<(BindingId, String)>,
     editor_error: Option<(EditorPreferenceId, String)>,
     theme_error: Option<String>,
+    cli_error: Option<String>,
     focus_handle: FocusHandle,
 }
 
@@ -225,6 +227,7 @@ impl SettingsView {
             error: None,
             editor_error: None,
             theme_error: None,
+            cli_error: None,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -368,6 +371,10 @@ impl SettingsView {
                 )
             })
             .collect::<Vec<_>>();
+        let cli_path = cli::installed_path();
+        let integration_groups = vec![SettingGroup::new().title("Command line").items([
+            cli_setting_item(cli_path.is_some(), cli_path, self.cli_error.clone(), &view),
+        ])];
 
         vec![
             SettingPage::new("Appearance")
@@ -392,6 +399,12 @@ impl SettingsView {
                 .default_open(false)
                 .resettable(false)
                 .groups(keybinding_groups),
+            SettingPage::new("Integrations")
+                .icon(Icon::new(IconName::Settings2))
+                .description("Optional ways to send content into Scratchpad.")
+                .default_open(false)
+                .resettable(false)
+                .groups(integration_groups),
         ]
     }
 
@@ -528,6 +541,18 @@ impl SettingsView {
     fn reset_theme(&mut self, cx: &mut Context<Self>) {
         self.select_theme(DEFAULT_THEME_NAME, cx);
     }
+
+    fn set_cli_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let result = if enabled {
+            cli::install().map(|_| ())
+        } else {
+            cli::uninstall()
+        };
+        self.cli_error = result
+            .err()
+            .map(|error| format!("Could not update the command: {error:#}"));
+        cx.notify();
+    }
 }
 
 impl Focusable for SettingsView {
@@ -606,6 +631,64 @@ fn theme_setting_item(snapshot: ThemeRowSnapshot, view: &Entity<SettingsView>) -
     let item_view = view.clone();
     SettingItem::render(move |options, _, cx| render_theme_row(&snapshot, options, &item_view, cx))
         .keywords(["theme", "appearance", "color", "syntax"])
+}
+
+fn cli_setting_item(
+    enabled: bool,
+    path: Option<std::path::PathBuf>,
+    error: Option<String>,
+    view: &Entity<SettingsView>,
+) -> SettingItem {
+    let item_view = view.clone();
+    SettingItem::render(move |options, _, cx| {
+        let description = path.as_ref().map_or_else(
+            || "Install sp in a standard command directory. Run sp to open Scratchpad or sp <file> to copy a file into a new Block.".to_owned(),
+            |path| format!("Installed at {}. Run sp to open Scratchpad or sp <file> to copy a file into a new Block.", path.display()),
+        );
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_sm().child("sp command"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(description),
+                            ),
+                    )
+                    .child(
+                        Switch::new("cli-sp")
+                            .checked(enabled)
+                            .with_size(options.size)
+                            .disabled(options.disabled)
+                            .on_click({
+                                let view = item_view.clone();
+                                move |enabled, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.set_cli_enabled(*enabled, cx);
+                                    });
+                                }
+                            }),
+                    ),
+            )
+            .when_some(error.clone(), |row, error| {
+                row.child(div().text_xs().text_color(cx.theme().danger).child(error))
+            })
+            .into_any_element()
+    })
+    .keywords(["sp", "command", "CLI", "terminal", "import"])
 }
 
 fn render_theme_row(
