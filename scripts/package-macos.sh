@@ -4,6 +4,8 @@ set -euo pipefail
 readonly PACKAGER_VERSION="0.11.8"
 readonly PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
+: "${SCRATCHPAD_SIGNING_IDENTITY:?Set SCRATCHPAD_SIGNING_IDENTITY to your macOS code-signing identity}"
+
 cd "$PROJECT_ROOT"
 
 if ! command -v cargo-packager >/dev/null 2>&1; then
@@ -19,7 +21,7 @@ if [[ "$installed_version" != *"$PACKAGER_VERSION"* ]]; then
     exit 1
 fi
 
-cargo packager --release
+cargo packager --release --formats app
 
 bundle=""
 for candidate in \
@@ -41,6 +43,10 @@ if [[ -z "$bundle" || ! -d "$bundle/Contents/MacOS" ]]; then
     echo "cargo-packager completed, but Scratchpad.app was not found under target/release." >&2
     exit 1
 fi
+
+codesign --force --options runtime --timestamp \
+    --sign "$SCRATCHPAD_SIGNING_IDENTITY" "$bundle"
+codesign --verify --deep --strict "$bundle"
 
 echo
 echo "Built ${bundle}"

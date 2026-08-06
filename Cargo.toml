@@ -70,7 +70,6 @@ icons = ["resources/icons/icon.icns", "resources/icons/icon.png"]
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
-signing-identity = "-"
 
 [lints.rust]
 unsafe_code = "forbid"
