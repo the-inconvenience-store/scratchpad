@@ -262,11 +262,11 @@ fn text_block_response(
     revision: Option<String>,
 ) -> DocumentResponse {
     match body {
-        Some(body) => DocumentResponse::new(DocumentResult::Text {
+        Some(body) => DocumentResponse::new(DocumentResult::Text(TextBlockRead {
             block,
             body,
             revision,
-        }),
+        })),
         None => {
             DocumentResponse::error("not_found", "text Block not found in the selected document")
         }
@@ -616,12 +616,7 @@ pub(crate) enum DocumentResult {
     One {
         document: DocumentSummary,
     },
-    Text {
-        block: String,
-        body: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        revision: Option<String>,
-    },
+    Text(TextBlockRead),
     BlockUpdated(BlockUpdateReceipt),
     BlockCreated {
         block: String,
@@ -674,6 +669,14 @@ pub(crate) enum DocumentResult {
         session: SessionReport,
     },
     Error(QueryFailure),
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+pub(crate) struct TextBlockRead {
+    pub block: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]

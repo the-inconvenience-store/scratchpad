@@ -208,6 +208,7 @@ fn installed_help_leads_to_an_offline_revision_checked_update() -> anyhow::Resul
     let sp = |args: &[&str]| -> anyhow::Result<String> {
         let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
             .env("HOME", home.path())
+            .current_dir(home.path())
             .arg("--scratchpad-cli")
             .args(args)
             .output()?;
@@ -230,6 +231,18 @@ fn installed_help_leads_to_an_offline_revision_checked_update() -> anyhow::Resul
         .ok_or_else(|| anyhow::anyhow!("missing Block update contract"))?;
     let response: serde_json::Value =
         serde_json::from_str(&sp(&["docs", "block", "update", "--schema", "response"])?)?;
+    let request: serde_json::Value =
+        serde_json::from_str(&sp(&["docs", "block", "update", "--schema"])?)?;
+    assert_eq!(request["$id"], update["schemas"]["request"]);
+    assert_eq!(request["type"], "string");
+    let watch_error: serde_json::Value =
+        serde_json::from_str(&sp(&["docs", "whiteboard", "watch", "--schema", "error"])?)?;
+    assert!(watch_error["properties"].get("error").is_some());
+    let update_help = sp(&["block", "update", "--help"])?;
+    assert!(update_help.contains("Example: sp block update"));
+    assert!(!update_help.contains("Usage: sp block create"));
+    std::fs::write(home.path().join("docs"), "existing positional file")?;
+    assert!(sp(&["docs", "start"])?.contains("sp docs block update"));
     assert_eq!(update["schemas"]["response"], response["$id"]);
     assert_eq!(response["properties"]["revision"]["type"], "string");
     assert!(
@@ -286,7 +299,15 @@ fn installed_help_leads_to_an_offline_revision_checked_update() -> anyhow::Resul
         file,
         "--json",
     ])?)?;
-    assert_ne!(write["revision"], revision);
+    let read: serde_json::Value =
+        serde_json::from_str(&sp(&["block", "get", "--doc", doc, block, "--json"])?)?;
+    assert_eq!(write["block"], block);
+    assert_eq!(write["revision"], read["revision"]);
+    assert!(
+        write["revision"]
+            .as_str()
+            .is_some_and(|updated| updated != revision)
+    );
     assert_eq!(
         sp(&["block", "get", "--doc", doc, block, "--raw"])?,
         "corrected"

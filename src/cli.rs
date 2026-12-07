@@ -80,7 +80,7 @@ Options:
 pub(crate) const ENTRY_ARG: &str = "--scratchpad-cli";
 
 pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
-    run_with_help(&args, &mut io::stdout())
+    run_with_help(&args, &mut io::stdout(), false)
 }
 
 pub(crate) fn capture_help(path: &str) -> Result<String> {
@@ -91,19 +91,23 @@ pub(crate) fn capture_help(path: &str) -> Result<String> {
         .collect::<Vec<_>>();
     let mut bytes = Vec::new();
     anyhow::ensure!(
-        run_with_help(&args, &mut bytes)? == ExitCode::SUCCESS,
+        run_with_help(&args, &mut bytes, true)? == ExitCode::SUCCESS,
         "no help for {path}"
     );
     Ok(String::from_utf8(bytes)?)
 }
 
-fn run_with_help(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
-    let files_only = || {
-        !args
-            .last()
-            .is_some_and(|arg| arg == "--help" || arg == "-h")
-            && args.iter().all(|path| Path::new(path).is_file())
-    };
+fn run_with_help(args: &[OsString], help: &mut dyn Write, capture: bool) -> Result<ExitCode> {
+    let files_only = || !capture && args.iter().all(|path| Path::new(path).is_file());
+    if !capture
+        && let Some((flag, path)) = args.split_last()
+        && (flag == "--help" || flag == "-h")
+        && !files_only()
+        && let Some(text) = crate::cli_docs::leaf_help(path)?
+    {
+        write!(help, "{text}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let paths = match args {
         [arg] if arg == "--help" || arg == "-h" => {
             writeln!(help, "{HELP}")?;
@@ -113,7 +117,9 @@ fn run_with_help(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
             writeln!(io::stdout().lock(), "sp {}", env!("CARGO_PKG_VERSION"))?;
             return Ok(ExitCode::SUCCESS);
         }
-        [arg, rest @ ..] if arg == "docs" => return crate::cli_docs::run(rest, help),
+        [arg, rest @ ..] if arg == "docs" && !files_only() => {
+            return crate::cli_docs::run(rest, help);
+        }
         [arg, rest @ ..] if arg == "doc" && !rest.is_empty() => return run_documents(rest, help),
         [arg, command, ..] if arg == "block" && crate::cli_docs::accepts(arg, command) => {
             return run_blocks(&args[1..], help);
@@ -154,7 +160,11 @@ fn run_with_help(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
         [arg, rest @ ..] if arg == "keybind" && !files_only() => {
             return run_keybindings(rest, help);
         }
-        [arg, flag] if arg == "open" && (flag == "--help" || flag == "-h") => {
+        [arg, flag]
+            if arg == "open"
+                && (flag == "--help" || flag == "-h")
+                && (capture || !Path::new(flag).is_file()) =>
+        {
             writeln!(
                 help,
                 "Usage: sp open [--] <file>...\n\nOpen Scratchpad and import the named files into its active document.\n\nExample: sp open -- ./draft.md"
@@ -174,6 +184,7 @@ fn run_with_help(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
         }
         paths => paths,
     };
+    anyhow::ensure!(!capture, "unregistered help path");
 
     let mut open = Command::new("/usr/bin/open");
     let executable = executable_path()?;
@@ -554,6 +565,7 @@ Example: sp spellcheck --doc doc_2 blk_3 --json";
 fn run_search(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp search <query> [--doc <id>] [--limit <n>] [--json]
+       sp search [--doc <id>] [--limit <n>] [--json] -- <query>
 
 Find literal, case-sensitive text across open and closed documents. Returns at most one match per text Block.
 Use --doc to search only one document. Limit: 1–100 (default 25). Use -- before a query starting with a dash.
@@ -1133,7 +1145,7 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
                 }
             }
             DocumentResult::One { document } => write_document(&mut stdout, &document)?,
-            DocumentResult::Text { body, .. } => stdout.write_all(body.as_bytes())?,
+            DocumentResult::Text(text) => stdout.write_all(text.body.as_bytes())?,
             DocumentResult::BlockCreated { block } => writeln!(stdout, "{block}")?,
             DocumentResult::BlockUpdated(receipt) => {
                 writeln!(stdout, "{}\t{}", receipt.block, receipt.revision)?
