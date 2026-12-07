@@ -42,9 +42,16 @@ pub(crate) const SCHEMA: &str = "
     CREATE TRIGGER IF NOT EXISTS purge_whiteboard_change_log AFTER DELETE ON block_identities BEGIN
         DELETE FROM whiteboard_change_log WHERE board = OLD.public_id;
     END;
-    CREATE TRIGGER IF NOT EXISTS advance_whiteboard_change_floor AFTER DELETE ON whiteboard_change_log BEGIN
-        UPDATE whiteboard_change_floor SET discarded_through = OLD.sequence
-        WHERE singleton = 1 AND discarded_through < OLD.sequence;
+    CREATE TABLE IF NOT EXISTS workspace_journal_purge_floor (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        discarded_through INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO workspace_journal_purge_floor (singleton) VALUES (1);
+    CREATE TRIGGER IF NOT EXISTS advance_workspace_purge_floor BEFORE DELETE ON block_identities BEGIN
+        UPDATE workspace_journal_purge_floor
+        SET discarded_through = max(discarded_through, coalesce(
+            (SELECT max(sequence) FROM whiteboard_change_log WHERE board = OLD.public_id), 0
+        )) WHERE singleton = 1;
     END;
 ";
 
@@ -80,6 +87,22 @@ pub(crate) struct BoardChange {
     pub(crate) affected: Affected,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) committed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<JournalSession>,
+}
+
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub(crate) struct JournalSession {
+    pub id: String,
+    pub author: String,
+}
+
+#[derive(Deserialize)]
+struct JournalMetadata {
+    #[serde(flatten)]
+    affected: Affected,
+    committed_at_ms: Option<i64>,
+    session: Option<JournalSession>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -323,26 +346,30 @@ pub(crate) fn record_changes(
     transaction: &Transaction<'_>,
     changes: &[JournalChange],
     origin: &'static str,
+    session: Option<&JournalSession>,
 ) -> Result<Option<i64>, StoreError> {
     if changes.is_empty() {
         return Ok(None);
     }
     let mut append = transaction.prepare(
         "INSERT INTO whiteboard_change_log (board, document, revision, origin, affected_json)
-         SELECT bi.public_id, di.id, v.revision, ?4, json_set(?2, '$.committed_at_ms', ?3)
+         SELECT bi.public_id, di.id, v.revision, ?4,
+                json_set(?2, '$.committed_at_ms', ?3, '$.session', json(?5))
          FROM blocks b JOIN block_identities bi ON bi.block_id = b.id
          JOIN document_identities di ON di.document_id = b.document_id
          JOIN document_content_versions v ON v.document_id = b.document_id
          WHERE b.id = ?1 AND b.kind = 'whiteboard'",
     )?;
     let committed_at_ms = chrono::Utc::now().timestamp_millis();
+    let session = session.map(serde_json::to_string).transpose()?;
     let mut last = None;
     for change in changes {
         if append.execute(params![
             change.row,
             serde_json::to_string(&change.affected)?,
             committed_at_ms,
-            origin
+            origin,
+            session,
         ])? != 0
         {
             last = Some(transaction.last_insert_rowid());
@@ -364,6 +391,10 @@ pub(crate) fn record_changes(
     if let Some(cutoff) = cutoff {
         transaction.execute(
             "DELETE FROM whiteboard_change_log WHERE sequence <= ?1",
+            [cutoff],
+        )?;
+        transaction.execute(
+            "UPDATE whiteboard_change_floor SET discarded_through = ?1 WHERE singleton = 1",
             [cutoff],
         )?;
     }
@@ -426,7 +457,7 @@ pub(crate) fn read(
             return Ok(Err(WatchError::Future));
         }
         let mut statement = snapshot.prepare(
-            "SELECT sequence, document, board, revision, origin, affected_json, json_extract(affected_json, '$.committed_at_ms') FROM whiteboard_change_log
+            "SELECT sequence, document, board, revision, origin, affected_json FROM whiteboard_change_log
              WHERE board = ?1 AND document = ?2 AND sequence > ?3 ORDER BY sequence LIMIT ?4",
         )?;
         let mut rows = statement.query(params![board, document, after, PAGE])?;
@@ -463,6 +494,7 @@ impl BoardChange {
         let sequence = row.get(0)?;
         let document: i64 = row.get(1)?;
         let board: i64 = row.get(2)?;
+        let metadata: JournalMetadata = serde_json::from_str(&row.get::<_, String>(5)?)?;
         Ok(Self {
             cursor: cursor(sequence),
             change_id: change_id(sequence),
@@ -470,8 +502,9 @@ impl BoardChange {
             board: format!("blk_{board}"),
             revision: format_revision(document, row.get(3)?),
             origin: row.get(4)?,
-            affected: serde_json::from_str(&row.get::<_, String>(5)?)?,
-            committed_at_ms: row.get(6)?,
+            affected: metadata.affected,
+            committed_at_ms: metadata.committed_at_ms,
+            session: metadata.session,
         })
     }
 }

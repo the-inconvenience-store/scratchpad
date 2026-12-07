@@ -10,11 +10,13 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme as _, Sizable as _, button::Button, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     app::Scratchpad,
     store::Store,
     whiteboard_cli::{WhiteboardRequest, valid_region},
+    whiteboard_watch::JournalSession,
     whiteboard_watch::WatchRequest,
     workspace::{DocumentResponse, DocumentResult, parse_id},
 };
@@ -166,6 +168,17 @@ struct Grant {
 }
 
 impl Grant {
+    fn journal_session(&self) -> JournalSession {
+        let digest = Sha256::digest(self.token.as_bytes());
+        JournalSession {
+            id: format!(
+                "session_{:032x}",
+                u128::from_be_bytes(std::array::from_fn(|index| digest[index]))
+            ),
+            author: self.agent.clone(),
+        }
+    }
+
     fn authorize_active(&self) -> Result<(), AccessError> {
         match self.state {
             State::Pending => Err(AccessError::Pending),
@@ -177,7 +190,7 @@ impl Grant {
     fn response(&self, include_token: bool) -> DocumentResponse {
         DocumentResponse::new(DocumentResult::Session {
             session: SessionReport {
-                id: format!("session_{}", self.serial),
+                id: self.journal_session().id,
                 token: include_token.then(|| self.token.clone()),
                 state: self.state,
                 agent: self.agent.clone(),

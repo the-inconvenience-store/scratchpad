@@ -445,7 +445,8 @@ Follow committed Whiteboard edits across all documents. Without --since, start
 at the current head. The first line is ready; each change line has a workspace
 cursor. Save the last processed cursor to resume without replaying it. Whiteboard
 cursors are not interchangeable with workspace cursors. If the cursor expired,
-inspect current state with sp history list and start a new watch.
+start a new watch, save its ready cursor, then reconcile with current Whiteboard
+snapshots. Buffer events during reconciliation and resume from that checkpoint.
 Only the last 2,048 changes are retained. Deleting a Whiteboard removes its history.
 
 Example: sp watch --since \"$cursor\" --ndjson";
@@ -462,7 +463,15 @@ Example: sp watch --since \"$cursor\" --ndjson";
         }
         _ => return output_response(DocumentResponse::error("invalid_input", USAGE), true),
     };
-    let workspace = Workspace::discover()?;
+    let workspace = match Workspace::discover() {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            return output_response(
+                DocumentResponse::error("workspace_error", format!("{error:#}")),
+                true,
+            );
+        }
+    };
     let mut stdout = io::stdout().lock();
     let mut started = false;
     loop {

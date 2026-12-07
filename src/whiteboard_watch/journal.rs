@@ -29,8 +29,11 @@ pub(crate) const DEFAULT_HISTORY_PAGE: usize = 25;
 
 macro_rules! changes {
     ($query:literal) => {
-        concat!("SELECT sequence, document, board, revision, origin, affected_json,
-                   json_extract(affected_json, '$.committed_at_ms') FROM whiteboard_change_log ", $query)
+        concat!(
+            "SELECT sequence, document, board, revision, origin, affected_json
+                  FROM whiteboard_change_log ",
+            $query
+        )
     };
 }
 
@@ -90,7 +93,13 @@ impl JournalRequest {
 
     pub(crate) fn read(self, connection: &mut Connection) -> Result<DocumentResponse, StoreError> {
         let snapshot = connection.transaction()?;
-        if !change_log_ready(&snapshot)? {
+        let ready: bool = snapshot.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                           WHERE type = 'trigger' AND name = 'advance_workspace_purge_floor')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !ready || !change_log_ready(&snapshot)? {
             return Ok(DocumentResponse::error(
                 "workspace_upgrade_required",
                 "open Scratchpad to upgrade the workspace before reading its history",
@@ -167,10 +176,14 @@ impl JournalRequest {
                                 "use a workspace cursor from sp watch, not a Whiteboard cursor",
                             ));
                         };
-                        if sequence < retained_floor(&snapshot)? {
+                        let purge_floor: i64 = snapshot.query_row(
+                            "SELECT discarded_through FROM workspace_journal_purge_floor WHERE singleton = 1",
+                            [], |row| row.get(0),
+                        )?;
+                        if sequence < retained_floor(&snapshot)?.max(purge_floor) {
                             return Ok(DocumentResponse::error(
                                 "cursor_expired",
-                                "review current state with sp history list and restart sp watch without --since",
+                                "restart sp watch without --since, save its ready cursor, then reconcile with current Whiteboard snapshots",
                             ));
                         }
                         if sequence > latest {

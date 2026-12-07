@@ -1346,7 +1346,10 @@ impl Store {
                 document_row,
                 &mut scene,
                 &change,
-                "agent",
+                request
+                    .scope
+                    .as_ref()
+                    .and_then(|scope| scope.attribution.as_ref()),
             )?;
             let body = serde_json::to_string(&scene)?;
             publish = Some(PublishedBoard {
@@ -1548,13 +1551,8 @@ impl Store {
                 affected: delta,
                 recovery,
             };
-            (revision, change_id) = persist_whiteboard_change(
-                &transaction,
-                document_row,
-                &mut scene,
-                &change,
-                "agent",
-            )?;
+            (revision, change_id) =
+                persist_whiteboard_change(&transaction, document_row, &mut scene, &change, None)?;
             publish = Some(PublishedBoard {
                 row,
                 body: serde_json::to_string(&scene)?,
@@ -1890,6 +1888,7 @@ impl Store {
             &transaction,
             &pending_whiteboard_elements.changed,
             "human",
+            None,
         )?;
 
         transaction.commit()?;
@@ -2490,7 +2489,7 @@ fn persist_whiteboard_change(
     document_row: i64,
     scene: &mut Scene,
     change: &JournalChange,
-    origin: &'static str,
+    session: Option<&whiteboard_watch::JournalSession>,
 ) -> Result<(i64, Option<String>), StoreError> {
     let elements = std::mem::take(&mut scene.elements);
     let metadata = serde_json::to_string(&scene)?;
@@ -2509,9 +2508,13 @@ fn persist_whiteboard_change(
         [document_row],
         |row| row.get(0),
     )?;
-    let change =
-        whiteboard_watch::record_changes(transaction, std::slice::from_ref(change), origin)?
-            .map(whiteboard_watch::change_id);
+    let change = whiteboard_watch::record_changes(
+        transaction,
+        std::slice::from_ref(change),
+        "agent",
+        session,
+    )?
+    .map(whiteboard_watch::change_id);
     Ok((revision, change))
 }
 

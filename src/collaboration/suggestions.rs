@@ -171,6 +171,7 @@ impl Scratchpad {
             region: grant.region,
             deadline: grant.deadline,
             font: self.suggestion_font(grant.board_row, cx),
+            attribution: None,
         };
         let digest = Sha256::digest(grant.token.as_bytes());
         let mut stamp = [0; 16];
@@ -229,7 +230,7 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let (region, deadline, board_row, command) = {
+        let (region, deadline, board_row, command, attribution) = {
             let Some(grant) = self.collaboration.grants.iter_mut().find(|grant| {
                 grant.serial == serial
                     && Instant::now() < grant.deadline
@@ -260,12 +261,14 @@ impl Scratchpad {
                 grant.deadline,
                 grant.board_row,
                 command.clone(),
+                grant.journal_session(),
             )
         };
         let scope = ScopeFence {
             region,
             deadline,
             font: self.suggestion_font(board_row, cx),
+            attribution: Some(attribution),
         };
         let response = self.execute_scoped_whiteboard_apply(command, Some(scope), window, cx);
         match response.result {

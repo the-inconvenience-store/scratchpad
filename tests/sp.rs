@@ -31,9 +31,9 @@ fn workspace_watch_resumes_across_documents_and_resolves_recorded_changes() -> a
     };
     let docs = sp(&["docs", "history", "list"])?;
     assert_eq!(docs["commands"][0]["path"], "history list");
-    let watch = |since: Option<&str>, take: usize| -> anyhow::Result<Vec<Value>> {
+    let watch = |prefix: &[&str], since: Option<&str>, take: usize| -> anyhow::Result<Vec<Value>> {
         let mut cmd = command();
-        cmd.args(["watch", "--ndjson"]).stdout(Stdio::piped());
+        cmd.args(prefix).arg("--ndjson").stdout(Stdio::piped());
         if let Some(since) = since {
             cmd.args(["--since", since]);
         }
@@ -86,7 +86,11 @@ fn workspace_watch_resumes_across_documents_and_resolves_recorded_changes() -> a
     };
     let (alpha, first) = setup("alpha")?;
     let (beta, second) = setup("beta")?;
-    let ready = watch(None, 1)?;
+    let workspace = ["watch"];
+    let scoped = ["whiteboard", "watch", "--doc", &beta, &second];
+    let scope_baseline = watch(&scoped, None, 1)?;
+    let scoped_cursor = value(&scope_baseline[0], "cursor")?;
+    let ready = watch(&workspace, None, 1)?;
     let cursor = value(&ready[0], "cursor")?;
     let patch = home.path().join("change.json");
     let filename = patch
@@ -117,11 +121,11 @@ fn workspace_watch_resumes_across_documents_and_resolves_recorded_changes() -> a
     };
     let alpha_change = apply(&alpha, &first, "edit-alpha", 30)?;
     let beta_change = apply(&beta, &second, "edit-beta", 180)?;
-    let resumed = watch(Some(&cursor), 3)?;
+    let resumed = watch(&workspace, Some(&cursor), 3)?;
     assert_eq!(resumed[1]["document"], alpha);
     assert_eq!(resumed[2]["document"], beta);
     let checkpoint = value(&resumed[1], "cursor")?;
-    assert_eq!(watch(Some(&checkpoint), 2)?[1], resumed[2]);
+    assert_eq!(watch(&workspace, Some(&checkpoint), 2)?[1], resumed[2]);
     for (receipt, event) in [(alpha_change, &resumed[1]), (beta_change, &resumed[2])] {
         let change_id = value(&receipt["apply"], "change_id")?;
         let shown = sp(&["history", "show", &change_id])?;
@@ -167,7 +171,36 @@ fn workspace_watch_resumes_across_documents_and_resolves_recorded_changes() -> a
     assert!(!expired.status.success());
     let expired: Value = serde_json::from_slice(&expired.stderr)?;
     assert_eq!(expired["error"]["code"], "cursor_expired");
-    assert_eq!(watch(Some(&checkpoint), 2)?[1], resumed[2]);
+    assert_eq!(watch(&workspace, Some(&checkpoint), 2)?[1], resumed[2]);
+    assert_eq!(
+        watch(&scoped, Some(&scoped_cursor), 2)?[1]["change_id"],
+        resumed[2]["change_id"]
+    );
+
+    let database = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
+    rusqlite::Connection::open(database)?.execute_batch(
+        "DROP TRIGGER advance_workspace_purge_floor; DROP TABLE workspace_journal_purge_floor;",
+    )?;
+    let legacy = command().args(["watch", "--ndjson"]).output()?;
+    assert!(!legacy.status.success());
+    let legacy: Value = serde_json::from_slice(&legacy.stderr)?;
+    assert_eq!(legacy["error"]["code"], "workspace_upgrade_required");
+    apply(&beta, &second, "upgrade-beta", 350)?;
+    assert_eq!(
+        watch(&workspace, Some(&checkpoint), 3)?[2]["document"],
+        beta
+    );
+
+    let inaccessible = tempfile::NamedTempFile::new()?;
+    let failed = command()
+        .env("HOME", inaccessible.path())
+        .args(["watch", "--ndjson"])
+        .output()?;
+    assert!(!failed.status.success());
+    let failed: Value = serde_json::from_slice(&failed.stderr)?;
+    assert_eq!(failed["error"]["code"], "workspace_error");
     Ok(())
 }
 

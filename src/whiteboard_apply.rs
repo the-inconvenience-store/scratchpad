@@ -300,6 +300,7 @@ pub(crate) struct ScopeFence {
     pub region: Region,
     pub deadline: Instant,
     pub font: gpui_whiteboard::Font,
+    pub attribution: Option<crate::whiteboard_watch::JournalSession>,
 }
 
 impl ScopeFence {
