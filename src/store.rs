@@ -757,8 +757,8 @@ impl Store {
             .iter()
             .map(|element| element.as_ref().clone())
             .collect();
-        let references = match request.patch.apply(&mut scene) {
-            Ok(references) => references,
+        let applied = match request.patch.apply(&mut scene) {
+            Ok(applied) => applied,
             Err(message) => return Ok((DocumentResponse::error("invalid_input", message), None)),
         };
         let after = scene
@@ -797,7 +797,12 @@ impl Store {
             )?
             .map(whiteboard_watch::change_id);
             let body = serde_json::to_string(&scene)?;
-            publish = Some(PublishedBoard { row, scene, body });
+            publish = Some(PublishedBoard {
+                row,
+                scene,
+                body,
+                placements: applied.placements,
+            });
             affected = Some(change.1);
         }
         let report = ApplyReply {
@@ -807,8 +812,9 @@ impl Store {
                 revision: format_revision(request.document, revision),
                 dry_run: preview,
                 change_id,
-                references,
-                affected: affected.unwrap_or_default(),
+                references: applied.references,
+                affected: affected.unwrap_or_default().into(),
+                plan: preview.then(|| request.patch.clone()),
             },
         };
         if let Some(key) = request.key {

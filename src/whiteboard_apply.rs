@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gpui_whiteboard::{
-    BoxGeom, Element, ElementKind, RunStyle, Scene, SegGeom, SegmentAnchor, SegmentStyle,
-    StyleSpan, TextGeom,
+    BoxGeom, Element, ElementKind, RelativePlacement, RunStyle, Scene, SegGeom, SegmentAnchor,
+    SegmentStyle, StyleSpan, TextGeom,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ const MAX_OPS: usize = 128;
 const MAX_COORDINATE: f32 = 1_000_000.;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WhiteboardPatch {
     #[schemars(range(min = 1, max = 1))]
@@ -25,7 +25,7 @@ pub(crate) struct WhiteboardPatch {
     ops: Vec<Operation>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     Create {
@@ -56,14 +56,14 @@ enum Operation {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 enum Reorder {
     Before { before: String },
     After { after: String },
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum NewElement {
     Rect {
@@ -110,18 +110,17 @@ enum NewElement {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Rect {
     x: f32,
     y: f32,
     width: f32,
     height: f32,
-    #[serde(default)]
-    rotation: f32,
+    rotation: Option<f32>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 enum Endpoint {
     Existing {
@@ -144,7 +143,7 @@ enum Side {
     Left,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Update {
     bounds: Option<Rect>,
@@ -155,7 +154,7 @@ struct Update {
     styles: Option<Vec<StyleRun>>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StyleRun {
     start: usize,
@@ -188,7 +187,7 @@ impl From<TextStyle> for RunStyle {
 }
 
 // Omission preserves the value. An explicit clear is distinct from a set.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Change<T> {
     Set(T),
@@ -213,7 +212,39 @@ pub(crate) struct ApplyReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_id: Option<String>,
     pub references: BTreeMap<String, String>,
-    pub affected: Affected,
+    pub affected: PublicAffected,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<WhiteboardPatch>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub(crate) struct PublicAffected {
+    elements: Vec<PublicElement>,
+    truncated: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct PublicElement {
+    element: String,
+    before: Option<[f32; 4]>,
+    after: Option<[f32; 4]>,
+}
+
+impl From<Affected> for PublicAffected {
+    fn from(affected: Affected) -> Self {
+        Self {
+            elements: affected
+                .elements
+                .into_iter()
+                .map(|element| PublicElement {
+                    element: element.element,
+                    before: element.before,
+                    after: element.after,
+                })
+                .collect(),
+            truncated: affected.truncated,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -248,6 +279,7 @@ pub(crate) struct GuardedApply<'a> {
 pub(crate) struct PublishedBoard {
     pub row: i64,
     pub scene: Scene,
+    pub placements: Vec<RelativePlacement>,
     pub body: String,
 }
 
@@ -280,14 +312,21 @@ impl ApplyRequest {
     }
 }
 
+pub(crate) struct AppliedPatch {
+    pub references: BTreeMap<String, String>,
+    pub placements: Vec<RelativePlacement>,
+}
+
 impl WhiteboardPatch {
-    pub(crate) fn apply(&self, scene: &mut Scene) -> Result<BTreeMap<String, String>, String> {
+    pub(crate) fn apply(&self, scene: &mut Scene) -> Result<AppliedPatch, String> {
         if self.version != 1 || self.ops.is_empty() || self.ops.len() > MAX_OPS {
             return Err(format!("use patch version 1 with 1–{MAX_OPS} operations"));
         }
         let mut references: HashMap<String, u64> = HashMap::new();
         let mut deleted = Vec::new();
         let mut updated = Vec::new();
+        let mut detached = std::collections::HashSet::new();
+        let mut placements = Vec::new();
         // The argument is the transaction's private candidate, not a published scene.
         for (index, operation) in self.ops.iter().enumerate() {
             let result = match operation {
@@ -314,8 +353,12 @@ impl WhiteboardPatch {
                     }
                     Ok(())
                 }),
-                Operation::Delete { id, detach } => delete(scene, id, *detach, &mut deleted),
-                Operation::Reorder { id, position } => reorder(scene, id, position),
+                Operation::Delete { id, detach } => {
+                    delete(scene, id, *detach, &mut deleted, &mut detached)
+                }
+                Operation::Reorder { id, position } => {
+                    reorder(scene, id, position).map(|placement| placements.push(placement))
+                }
             };
             result.map_err(|message| format!("operation {}: {message}", index + 1))?;
         }
@@ -342,6 +385,7 @@ impl WhiteboardPatch {
                 ElementKind::Line(segment) | ElementKind::Arrow(segment) => segment,
                 _ => continue,
             };
+            let mut touched = detached.contains(&element.id);
             if let Some(anchor) = segment.start_anchor {
                 if deleted.contains(&anchor.element_id) {
                     return Err("delete attached edges explicitly or pass detach: true".into());
@@ -350,6 +394,7 @@ impl WhiteboardPatch {
                     .get(&anchor.element_id)
                     .and_then(|sides| sides.get(anchor.connector))
                 {
+                    touched = true;
                     [segment.x1, segment.y1] = *p;
                 }
             }
@@ -361,15 +406,30 @@ impl WhiteboardPatch {
                     .get(&anchor.element_id)
                     .and_then(|sides| sides.get(anchor.connector))
                 {
+                    touched = true;
                     [segment.x2, segment.y2] = *p;
                 }
             }
+            if touched && !valid_segment([segment.x1, segment.y1], [segment.x2, segment.y2]) {
+                return Err(format!(
+                    "connector el_{} needs distinct, bounded endpoints",
+                    element.id
+                ));
+            }
         }
-        Ok(references
-            .into_iter()
-            .filter(|(_, id)| !deleted.contains(id))
-            .map(|(key, id)| (key, format!("el_{id}")))
-            .collect())
+        Ok(AppliedPatch {
+            references: references
+                .into_iter()
+                .filter(|(_, id)| !deleted.contains(id))
+                .map(|(key, id)| (key, format!("el_{id}")))
+                .collect(),
+            placements: placements
+                .into_iter()
+                .filter(|placement| {
+                    !deleted.contains(&placement.element) && !deleted.contains(&placement.neighbor)
+                })
+                .collect(),
+        })
     }
 }
 
@@ -381,11 +441,12 @@ fn valid_text(text: &str) -> bool {
 }
 
 impl Rect {
-    fn apply(&self, width: f32) -> Result<BoxGeom, &'static str> {
+    fn apply(&self, width: f32, old_rotation: f32) -> Result<BoxGeom, &'static str> {
+        let rotation = self.rotation.unwrap_or(old_rotation);
         if ![self.x, self.y, self.x + self.width, self.y + self.height]
             .into_iter()
             .all(valid_coordinate)
-            || !self.rotation.is_finite()
+            || !rotation.is_finite()
             || self.width <= 0.
             || self.height <= 0.
             || self.x + self.width <= self.x
@@ -399,7 +460,7 @@ impl Rect {
             w: self.width,
             h: self.height,
             width,
-            rotation: self.rotation,
+            rotation,
         })
     }
 }
@@ -463,7 +524,7 @@ impl NewElement {
         if label.as_deref().is_some_and(|label| !valid_text(label)) {
             return Err("labels must be at most 16 KiB");
         }
-        Ok(element(make_box(bounds.apply(2.)?), label.clone()))
+        Ok(element(make_box(bounds.apply(2., 0.)?), label.clone()))
     }
 }
 
@@ -601,21 +662,35 @@ fn find_mut<'a>(scene: &'a mut Scene, id: &str) -> Result<&'a mut Element, &'sta
     Ok(&mut scene.elements[index])
 }
 
+fn valid_segment(from: [f32; 2], to: [f32; 2]) -> bool {
+    from != to && from.into_iter().chain(to).all(valid_coordinate)
+}
+
 fn delete(
     scene: &mut Scene,
     id: &str,
     detach: bool,
     deleted: &mut Vec<u64>,
+    detached: &mut std::collections::HashSet<u64>,
 ) -> Result<(), &'static str> {
     let index = position(scene, id)?;
-    let id = scene.elements.remove(index).id;
+    let removed = scene.elements.remove(index);
+    let id = removed.id;
     deleted.push(id);
     if detach {
         for element in &mut scene.elements {
             if let ElementKind::Line(line) | ElementKind::Arrow(line) = &mut element.kind {
-                for end in [&mut line.start_anchor, &mut line.end_anchor] {
-                    if end.is_some_and(|anchor| anchor.element_id == id) {
-                        *end = None;
+                for (anchor, x, y) in [
+                    (&mut line.start_anchor, &mut line.x1, &mut line.y1),
+                    (&mut line.end_anchor, &mut line.x2, &mut line.y2),
+                ] {
+                    if let Some(existing) = anchor.filter(|anchor| anchor.element_id == id) {
+                        if let Some([new_x, new_y]) = removed.connector_position(existing.connector)
+                        {
+                            (*x, *y) = (new_x, new_y);
+                        }
+                        *anchor = None;
+                        detached.insert(element.id);
                     }
                 }
             }
@@ -624,19 +699,25 @@ fn delete(
     Ok(())
 }
 
-fn reorder(scene: &mut Scene, id: &str, target: &Reorder) -> Result<(), &'static str> {
-    let from = position(scene, id)?;
+fn reorder(
+    scene: &mut Scene,
+    id: &str,
+    target: &Reorder,
+) -> Result<RelativePlacement, &'static str> {
+    let element = parse_element_id(id)?;
     let (before, to) = match target {
-        Reorder::Before { before } => (true, position(scene, before)?),
-        Reorder::After { after } => (false, position(scene, after)?),
+        Reorder::Before { before } => (true, parse_element_id(before)?),
+        Reorder::After { after } => (false, parse_element_id(after)?),
     };
-    if from == to {
-        return Err("an element cannot be placed relative to itself");
-    }
-    let element = scene.elements.remove(from);
-    let to = to - usize::from(from < to) + usize::from(!before);
-    scene.elements.insert(to, element);
-    Ok(())
+    let placement = RelativePlacement {
+        element,
+        neighbor: to,
+        before,
+    };
+    placement
+        .apply(&mut scene.elements)
+        .then_some(placement)
+        .ok_or("relative placement requires two distinct existing elements")
 }
 
 impl Update {
@@ -656,7 +737,7 @@ impl Update {
         };
         if let Some(bounds) = &self.bounds {
             let geometry = geometry.ok_or("bounds can only be set on a native box shape")?;
-            *geometry = bounds.apply(geometry.width)?;
+            *geometry = bounds.apply(geometry.width, geometry.rotation)?;
         } else if (self.fill.is_some() || self.label.is_some()) && geometry.is_none() {
             return Err("fill and label can only be edited on a native box shape");
         }

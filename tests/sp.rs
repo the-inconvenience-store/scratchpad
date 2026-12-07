@@ -792,6 +792,16 @@ fn whiteboard_apply_previews_atomically_and_persists_native_anchor_ids() -> anyh
         json(&[prefix.as_slice(), options, &["--json"]].concat())
     };
     assert_eq!(run(&["--dry-run"])?["apply"]["dry_run"], true);
+    let malformed = sp(&[
+        prefix.as_slice(),
+        &["--idempotency-key", "--dry-run", "--json"],
+    ]
+    .concat())?;
+    assert!(!malformed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&malformed.stderr)?["error"]["code"],
+        "invalid_input"
+    );
     assert_eq!(overview()?, before);
     data["ops"][2]["to"]["ref"] = "absent".into();
     std::fs::write(&patch, data.to_string())?;
@@ -841,6 +851,7 @@ fn whiteboard_apply_previews_atomically_and_persists_native_anchor_ids() -> anyh
         .ok_or_else(|| anyhow::anyhow!("missing applied revision"))?;
     let current = overview()?;
     for invalid_ops in [
+        serde_json::json!([{"op":"update", "id": source["id"], "changes":{"bounds":{"x":140,"y":30,"width":100,"height":55}}}]),
         serde_json::json!([{"op":"delete", "id": source["id"]}]),
         serde_json::json!([{"op":"update", "id": source["id"], "changes": {
             "label":{"set":"é"}, "styles":[{"start":1,"end":2,"style":{"bold":true}}]
@@ -870,6 +881,96 @@ fn whiteboard_apply_previews_atomically_and_persists_native_anchor_ids() -> anyh
             "invalid_input"
         );
         assert_eq!(overview()?, current);
+    }
+    std::fs::write(
+        &patch,
+        serde_json::json!({"version":1,"ops":[
+            {"op":"update", "id":source["id"],"changes":{"label":{"set":"renamed"}}}
+        ]})
+        .to_string(),
+    )?;
+    let plan = json(&[
+        "whiteboard",
+        "apply",
+        "--doc",
+        doc,
+        board,
+        "--if-revision",
+        applied_revision,
+        "--file",
+        file,
+        "--dry-run",
+        "--json",
+    ])?;
+    assert_eq!(
+        plan["apply"]["plan"]["ops"][0]["changes"]["label"]["set"],
+        "renamed"
+    );
+    assert_eq!(overview()?, current);
+
+    std::fs::write(&patch, serde_json::json!({"version":1,"ops":[
+        {"op":"update", "id": source["id"], "changes":{"bounds":{"x":40,"y":50,"width":100,"height":55}}},
+        {"op":"delete", "id":source["id"], "detach":true}
+    ]}).to_string())?;
+    json(&[
+        "whiteboard",
+        "apply",
+        "--doc",
+        doc,
+        board,
+        "--if-revision",
+        applied_revision,
+        "--file",
+        file,
+        "--idempotency-key",
+        "detach-moved-edge",
+        "--json",
+    ])?;
+    let edge = arrow["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("expected connector ID"))?;
+    let detached = json(&[
+        "whiteboard",
+        "inspect",
+        "--doc",
+        doc,
+        board,
+        "--element",
+        edge,
+        "--json",
+    ])?;
+    let detached = &detached["whiteboard"]["element"];
+    assert!(detached["start_anchor"].is_null());
+    assert_eq!(
+        detached["geometry"]["start"],
+        serde_json::json!([140.0, 77.5])
+    );
+
+    let untouched = tempfile::tempdir()?;
+    let fresh = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+        .env("HOME", untouched.path())
+        .arg("--scratchpad-cli")
+        .args([
+            "whiteboard",
+            "apply",
+            "--doc",
+            "doc_1",
+            "blk_1",
+            "--if-revision",
+            "rev_1_1",
+            "--file",
+            file,
+            "--dry-run",
+            "--json",
+        ])
+        .output()?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fresh.stderr)?["error"]["code"],
+        "not_found"
+    );
+    let directories = std::fs::read_dir(untouched.path().join("Library/Application Support"))?;
+    for directory in directories {
+        assert!(!directory?.path().join("blocks.sqlite3").exists());
     }
     Ok(())
 }

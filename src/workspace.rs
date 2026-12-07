@@ -943,12 +943,13 @@ impl Workspace {
                     ));
                 }
                 let store = if matches!(
-                    command,
+                    &command,
                     DocumentCommand::Deletion(DocumentDeletion::PreviewDocumentDeletion { .. })
                         | DocumentCommand::Watch(_)
                         | DocumentCommand::Diagnostics(DiagnosticsRequest::SpellcheckBlock { .. })
                         | DocumentCommand::Whiteboard(WhiteboardRequest::WhiteboardRender { .. })
-                ) {
+                ) || matches!(&command, DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(request)) if request.key.is_none())
+                {
                     match Store::open_existing_workspace(&owner.directory) {
                         Ok(Some(store)) => store,
                         Ok(None) => {
@@ -1101,6 +1102,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         | DocumentCommand::TextBlock(
             TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. },
         ) => Some("retry with the original idempotency key"),
+        DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(request)) if request.key.is_some() => {
+            Some("retry with the original idempotency key")
+        }
         DocumentCommand::Whiteboard(command) if command.is_write() => {
             Some("retry with the original idempotency key")
         }

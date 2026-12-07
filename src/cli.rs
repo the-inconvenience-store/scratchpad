@@ -691,7 +691,14 @@ fn parse_whiteboard_apply(args: &[OsString]) -> Result<Option<ApplyRequest>> {
             }
             Some("--file") if file.is_none() => file = options.next(),
             Some("--idempotency-key") if key.is_none() && !dry_run => {
-                key = options.next().and_then(|value| value.to_str())
+                let Some(value) = options
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .filter(|value| !value.starts_with("--"))
+                else {
+                    return Ok(None);
+                };
+                key = Some(value);
             }
             Some("--dry-run") if !dry_run && key.is_none() => dry_run = true,
             _ => return Ok(None),

@@ -2985,7 +2985,12 @@ impl WhiteboardView {
 
     /// Publish an already persisted scene without emitting another change event.
     /// Older snapshots retain the external change until they overlap its edits.
-    pub fn publish_external_scene(&mut self, mut scene: Scene, cx: &mut Context<Self>) {
+    pub fn publish_external_scene(
+        &mut self,
+        mut scene: Scene,
+        placements: &[RelativePlacement],
+        cx: &mut Context<Self>,
+    ) {
         let old = self
             .scene
             .elements
@@ -3005,25 +3010,6 @@ impl WhiteboardView {
                     .then_some(id)
             })
             .collect();
-        let old_order = self
-            .scene
-            .elements
-            .iter()
-            .map(|element| element.id)
-            .filter(|id| new.contains_key(id));
-        let order_changed = old_order.ne(scene
-            .elements
-            .iter()
-            .map(|element| element.id)
-            .filter(|id| old.contains_key(id)));
-        let ranks = order_changed.then(|| {
-            scene
-                .elements
-                .iter()
-                .enumerate()
-                .map(|(rank, element)| (element.id, rank))
-                .collect::<HashMap<_, _>>()
-        });
         let added: Vec<_> = scene
             .elements
             .iter()
@@ -3058,25 +3044,12 @@ impl WhiteboardView {
                 snapshot
                     .elements
                     .extend(added.iter().map(|&element| element.clone()));
-                if let Some(ranks) = &ranks {
-                    // Preserve slots occupied by unrelated elements already deleted in the live
-                    // scene. Reorder only the records that still participate in the current board.
-                    let targets = snapshot
-                        .elements
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, element)| {
-                            ranks.contains_key(&element.id).then_some(index)
-                        })
-                        .collect::<Vec<_>>();
-                    let mut ordered = targets
-                        .iter()
-                        .map(|&index| snapshot.elements[index].clone())
-                        .collect::<Vec<_>>();
-                    ordered.sort_unstable_by_key(|element| ranks.get(&element.id).copied());
-                    for (target, element) in targets.into_iter().zip(ordered) {
-                        snapshot.elements[target] = element;
-                    }
+                if placements
+                    .iter()
+                    .any(|placement| !placement.apply(&mut snapshot.elements))
+                {
+                    retain_from = index + 1;
+                    break;
                 }
                 let updates: Option<Vec<_>> = snapshot
                     .elements
@@ -3132,6 +3105,12 @@ impl WhiteboardView {
             stack.drain(..retain_from);
         }
         self.selected.retain(|id| new.contains_key(id));
+        if self.editing.is_some_and(|id| changed.contains(&id)) {
+            self.editing = None;
+            self.caret = 0;
+            self.sel_anchor = 0;
+            self.marked_range = None;
+        }
         scene.camera = self.scene.camera;
         self.next_id = self.next_id.max(scene.next_element_id);
         self.scene = scene;
@@ -6378,7 +6357,7 @@ impl Render for WhiteboardView {
         let mut layers: Vec<Layer> = Vec::new();
         let mut band: Vec<ElemPaint> = Vec::new();
         let transient_text_styles = &self.scene.transient_text_styles;
-        let mut measured_geometry_changed = false;
+        let mut measured_text = Vec::new();
         for element_index in visible_element_indices {
             let Some(e) = self.scene.elements.get_mut(element_index) else {
                 continue;
@@ -6525,7 +6504,7 @@ impl Render for WhiteboardView {
                         if t.measured_w != layout.width || t.measured_h != layout.height {
                             t.measured_w = layout.width;
                             t.measured_h = layout.height;
-                            measured_geometry_changed = true;
+                            measured_text.push(id);
                         }
                         // While editing: the caret at its byte offset and the
                         // selection rects (both text-local).
@@ -6637,8 +6616,11 @@ impl Render for WhiteboardView {
         if !band.is_empty() {
             layers.push(Layer::Band(band));
         }
-        if measured_geometry_changed {
+        if !measured_text.is_empty() {
+            self.sync_segment_anchors_for(&measured_text);
             self.geometry_changed();
+            // Earlier paint bands predate the measurements made in this frame.
+            cx.notify();
         }
 
         // The in-progress element previews in the current active color / fill.

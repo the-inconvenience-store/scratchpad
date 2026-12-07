@@ -28,6 +28,40 @@ pub struct Scene {
     pub transient_text_styles: HashMap<u64, Vec<StyleSpan>>,
 }
 
+/// Place one element immediately before or after another in the paint order.
+#[derive(Clone, Copy)]
+pub struct RelativePlacement {
+    pub element: u64,
+    pub neighbor: u64,
+    pub before: bool,
+}
+
+impl RelativePlacement {
+    pub fn apply(self, elements: &mut Vec<Element>) -> bool {
+        let Some(from) = elements
+            .iter()
+            .position(|element| element.id == self.element)
+        else {
+            return false;
+        };
+        let Some(to) = elements
+            .iter()
+            .position(|element| element.id == self.neighbor)
+        else {
+            return false;
+        };
+        if from == to {
+            return false;
+        }
+        let element = elements.remove(from);
+        elements.insert(
+            to - usize::from(from < to) + usize::from(!self.before),
+            element,
+        );
+        true
+    }
+}
+
 impl Scene {
     /// Parse a board from its stored JSON, falling back to an empty board on
     /// empty or malformed input — a corrupt row never blocks opening the tab.

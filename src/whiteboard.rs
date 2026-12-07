@@ -718,11 +718,21 @@ impl Scratchpad {
             return error;
         }
         match self.store.apply_whiteboard(request) {
-            Ok((response, Some(PublishedBoard { row, scene, body }))) => {
+            Ok((
+                response,
+                Some(PublishedBoard {
+                    row,
+                    scene,
+                    body,
+                    placements,
+                }),
+            )) => {
                 if let Some(index) = self.blocks.iter().position(|block| block.id == Some(row)) {
                     self.blocks[index].body = body;
                     if let Some(board) = &self.whiteboards[index] {
-                        board.update(cx, |board, cx| board.publish_external_scene(scene, cx));
+                        board.update(cx, |board, cx| {
+                            board.publish_external_scene(scene, &placements, cx)
+                        });
                     }
                     self.refresh_whiteboard_thumbnails(cx);
                     cx.notify();
