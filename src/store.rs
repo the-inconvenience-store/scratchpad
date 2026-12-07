@@ -582,6 +582,25 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn get_whiteboard_revision(
+        &self,
+        document: i64,
+        board: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .connect_read_only()?
+            .query_row(
+                "SELECT v.revision FROM blocks b
+             JOIN block_identities bi ON bi.block_id = b.id
+             JOIN document_identities di ON di.document_id = b.document_id
+             JOIN document_content_versions v ON v.document_id = b.document_id
+             WHERE di.id = ?1 AND bi.public_id = ?2 AND b.kind = 'whiteboard'",
+                params![document, board],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn get_whiteboard(
         &self,
         document: i64,

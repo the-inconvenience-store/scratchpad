@@ -117,23 +117,24 @@ pub(crate) fn paint_board(
     let oy = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
-    let (left, top) = (cam.x, cam.y);
-    let mut wx = (left / step).ceil() * step;
-    while (wx - left) * z <= w {
-        let sx = ox + (wx - left) * z;
-        let mut wy = (top / step).ceil() * step;
-        while (wy - top) * z <= h {
-            let sy = oy + (wy - top) * z;
+    // Step in viewport coordinates so a large world origin cannot swallow
+    // the increment when it exceeds f32's granularity.
+    let spacing = step * z;
+    let mut x = (-cam.x).rem_euclid(step) * z;
+    let first_y = (-cam.y).rem_euclid(step) * z;
+    while x <= w {
+        let mut y = first_y;
+        while y <= h {
             window.paint_quad(fill(
                 Bounds {
-                    origin: point(px(sx - DOT / 2.0), px(sy - DOT / 2.0)),
+                    origin: point(px(ox + x - DOT / 2.0), px(oy + y - DOT / 2.0)),
                     size: size(px(DOT), px(DOT)),
                 },
                 grid,
             ));
-            wy += step;
+            y += spacing;
         }
-        wx += step;
+        x += spacing;
     }
 }
 

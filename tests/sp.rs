@@ -466,7 +466,7 @@ fn whiteboard_render_captures_known_world_coordinates_and_refuses_stale_output()
     let svg_path = images.join("square.svg");
     std::fs::write(
         &svg_path,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#2364dc"/></svg>"##,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="20"><image width="20" height="20" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQTrnzHwAEdAJj+R/YVwAAAABJRU5ErkJggg=="/></svg>"#,
     )?;
     for element in [
         serde_json::json!({"id":1, "kind":{"image":{"src":bitmap_path, "x":5060, "y":7008, "w":20, "h":20, "rotation":std::f32::consts::FRAC_PI_2}}}),
@@ -537,6 +537,42 @@ fn whiteboard_render_captures_known_world_coordinates_and_refuses_stale_output()
         before
     );
     assert_eq!(run(&["doc", "get", doc])?["document"]["open"], false);
+    let edge = home.path().join("far-origin.png");
+    let edge_path = edge
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("expected UTF-8 fixture path"))?;
+    let far = run(&[
+        "whiteboard",
+        "render",
+        "--doc",
+        doc,
+        board,
+        "--at",
+        revision,
+        "--bounds",
+        "4294967296,0,1024,100",
+        "--output",
+        edge_path,
+    ])?;
+    assert_eq!(far["render"]["width_px"], image::open(&edge)?.width());
+    let tiny = sp(&[
+        "whiteboard",
+        "render",
+        "--doc",
+        doc,
+        board,
+        "--at",
+        revision,
+        "--bounds",
+        "0,0,0.1,100",
+        "--output",
+        edge_path,
+    ])?;
+    assert!(!tiny.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&tiny.stderr)?["error"]["code"],
+        "invalid_input"
+    );
     connection.execute("DELETE FROM whiteboard_elements WHERE block_id = ?1", [row])?;
     let stale_path = home.path().join("stale.png");
     let stale_path = stale_path

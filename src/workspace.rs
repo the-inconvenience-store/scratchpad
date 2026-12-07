@@ -33,7 +33,7 @@ use crate::{
     },
     theme_preferences::{ThemeReport, ThemeRequest},
     whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
-    whiteboard_render::{WhiteboardRenderInput, WhiteboardRenderReport},
+    whiteboard_render::{WhiteboardRenderReady, WhiteboardRenderReport},
     whiteboard_watch::{WatchBatch, WatchRequest},
 };
 
@@ -632,8 +632,8 @@ pub(crate) enum DocumentResult {
     Whiteboard {
         whiteboard: WhiteboardReport,
     },
-    WhiteboardRenderInput {
-        render_input: WhiteboardRenderInput,
+    WhiteboardRenderReady {
+        render_ready: WhiteboardRenderReady,
     },
     WhiteboardRender {
         render: WhiteboardRenderReport,
@@ -857,6 +857,10 @@ impl Workspace {
         let directory = directories.data_dir().to_owned();
         fs::create_dir_all(&directory).context("could not create the Scratchpad workspace")?;
         Ok(Self { directory })
+    }
+
+    pub(crate) fn open_read_only_store(&self) -> Result<Option<Store>, StoreError> {
+        Store::open_existing_workspace(&self.directory)
     }
 
     fn lock(&self) -> Result<WorkspaceAccess> {

@@ -7,8 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     collaboration::Region,
     store::{ClosedBlockInput, Store},
-    theme_preferences::ThemePreference,
-    whiteboard_render::{WhiteboardRenderInput, supported_region},
+    whiteboard_render::{WhiteboardRenderReady, supported_region},
     workspace::{
         DocumentResponse, DocumentResult, create_closed_block, format_revision, parse_id,
         parse_revision,
@@ -378,13 +377,6 @@ impl WhiteboardRequest {
                 "provide a document ID and Whiteboard Block ID",
             ));
         };
-        let Some(snapshot) = store.get_whiteboard(document_id, board_id)? else {
-            return Ok(DocumentResponse::error(
-                "not_found",
-                "Whiteboard Block not found in the selected document",
-            ));
-        };
-        let revision = format_revision(document_id, snapshot.revision);
         if let Self::WhiteboardRender { bounds, at, .. } = &self {
             if scoped.is_some() {
                 return Ok(DocumentResponse::error(
@@ -395,7 +387,7 @@ impl WhiteboardRequest {
             if !supported_region(*bounds) {
                 return Ok(DocumentResponse::error(
                     "invalid_input",
-                    "use finite positive bounds no larger than 10240 world units on either side",
+                    "bounds must fit 10240 world units per side and render at least one logical pixel in both dimensions",
                 ));
             }
             let Some(expected) = parse_revision(at, document_id) else {
@@ -404,7 +396,14 @@ impl WhiteboardRequest {
                     "use a revision from sp whiteboard overview on this document",
                 ));
             };
-            if expected != snapshot.revision {
+            let Some(actual) = store.get_whiteboard_revision(document_id, board_id)? else {
+                return Ok(DocumentResponse::error(
+                    "not_found",
+                    "Whiteboard Block not found in the selected document",
+                ));
+            };
+            let revision = format_revision(document_id, actual);
+            if expected != actual {
                 return Ok(DocumentResponse::revision_conflict(
                     document.clone(),
                     board.clone(),
@@ -413,19 +412,23 @@ impl WhiteboardRequest {
                 ));
             }
             return Ok(DocumentResponse::new(
-                DocumentResult::WhiteboardRenderInput {
-                    render_input: WhiteboardRenderInput {
+                DocumentResult::WhiteboardRenderReady {
+                    render_ready: WhiteboardRenderReady {
                         document: document.clone(),
                         board: board.clone(),
                         revision,
                         bounds: *bounds,
-                        scene: snapshot.scene,
-                        assets: store.whiteboard_assets_path(),
-                        theme: ThemePreference::load(store)?,
                     },
                 },
             ));
         }
+        let Some(snapshot) = store.get_whiteboard(document_id, board_id)? else {
+            return Ok(DocumentResponse::error(
+                "not_found",
+                "Whiteboard Block not found in the selected document",
+            ));
+        };
+        let revision = format_revision(document_id, snapshot.revision);
         let mut scene = snapshot.scene;
         if let Some(scope) = scoped {
             scene

@@ -2,12 +2,12 @@ use std::{
     cell::Cell,
     collections::HashMap,
     fs::File,
-    io::{BufReader, Read},
-    path::{Path, PathBuf},
+    io::{BufReader, Cursor, Read},
+    path::Path,
     rc::Rc,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -19,15 +19,17 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use gpui_component_assets::Assets;
 use gpui_whiteboard::{
-    BoardThumbnailView, Camera, ElementKind, LocalThumbnailSnapshot, LocalThumbnailSpec, Scene,
+    BoardThumbnailView, Camera, Element, ElementKind, LocalThumbnailSnapshot, LocalThumbnailSpec,
+    Scene,
 };
-use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, Limits, RgbaImage};
 use resvg::{tiny_skia, usvg};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     theme_preferences::{ThemePreference, install_bundled_themes},
     whiteboard::style_from_theme,
+    workspace::{DocumentResponse, DocumentResult, Workspace, format_revision, parse_id},
 };
 
 const MAX_POINTS: f32 = 1024.0;
@@ -37,14 +39,11 @@ const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
 const ASSET_PIXEL_BUDGET: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct WhiteboardRenderInput {
+pub(crate) struct WhiteboardRenderReady {
     pub document: String,
     pub board: String,
     pub revision: String,
     pub bounds: [f32; 4],
-    pub scene: Scene,
-    pub assets: PathBuf,
-    pub theme: ThemePreference,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,10 +59,16 @@ pub(crate) struct WhiteboardRenderReport {
 }
 
 pub(crate) fn supported_region([x, y, w, h]: [f32; 4]) -> bool {
+    let zoom = region_zoom(w, h);
     crate::whiteboard_cli::valid_region([x, y, w, h])
         && x + w > x
         && y + h > y
         && w.max(h) <= MAX_WORLD_SPAN
+        && w.min(h) * zoom >= 1.0
+}
+
+fn region_zoom(w: f32, h: f32) -> f32 {
+    (MAX_POINTS / w.max(h)).min(1.0)
 }
 
 struct RegionView {
@@ -82,19 +87,71 @@ impl Render for RegionView {
     }
 }
 
-impl WhiteboardRenderInput {
-    pub(crate) fn render(mut self, output: &Path) -> Result<WhiteboardRenderReport> {
+impl WhiteboardRenderReady {
+    pub(crate) fn render(self, workspace: &Workspace, output: &Path) -> Result<DocumentResponse> {
+        // The owner settled the target document and validated its revision.
+        // Recheck inside the reader's SQLite snapshot; don't send the entire
+        // board, unrelated content, or asset paths over the owner socket.
+        let document = parse_id(&self.document, "doc_").context("invalid render document")?;
+        let board = parse_id(&self.board, "blk_").context("invalid render Whiteboard")?;
+        let Some(store) = workspace.open_read_only_store()? else {
+            return Ok(DocumentResponse::error(
+                "not_found",
+                "no Scratchpad workspace exists",
+            ));
+        };
+        let Some(snapshot) = store.get_whiteboard(document, board)? else {
+            return Ok(DocumentResponse::error(
+                "not_found",
+                "Whiteboard Block not found in the selected document",
+            ));
+        };
+        let actual = format_revision(document, snapshot.revision);
+        if actual != self.revision {
+            return Ok(DocumentResponse::revision_conflict(
+                self.document,
+                self.board,
+                actual,
+                "the document changed; read its current Whiteboard revision before rendering",
+            ));
+        }
+        let theme = ThemePreference::load(&store)?;
+        let render = self.render_snapshot(
+            snapshot.scene,
+            &store.whiteboard_assets_path(),
+            theme,
+            output,
+        )?;
+        Ok(DocumentResponse::new(DocumentResult::WhiteboardRender {
+            render,
+        }))
+    }
+
+    fn render_snapshot(
+        self,
+        mut scene: Scene,
+        assets: &Path,
+        mut theme: ThemePreference,
+        output: &Path,
+    ) -> Result<WhiteboardRenderReport> {
         anyhow::ensure!(
             supported_region(self.bounds),
             "invalid Whiteboard render bounds"
         );
+        anyhow::ensure!(
+            !output.try_exists()?,
+            "output already exists; choose a new PNG path"
+        );
         let [x, y, w, h] = self.bounds;
-        let zoom = (MAX_POINTS / w.max(h)).min(1.0);
+        let zoom = region_zoom(w, h);
         let points = [w * zoom, h * zoom];
         let region = [x, y, x + w, y + h];
-        let images = load_images(&self.scene, region, &self.assets)?;
+        scene
+            .elements
+            .retain(|element| intersects_region(element, region));
+        let images = load_images(&scene, assets)?;
         let snapshot = LocalThumbnailSnapshot {
-            scene: self.scene,
+            scene,
             spec: LocalThumbnailSpec {
                 anchor_element_id: None,
                 focus_bounds: region,
@@ -113,8 +170,8 @@ impl WhiteboardRenderInput {
         let style = cx.update(|cx| -> Result<_> {
             gpui_component::init(cx);
             install_bundled_themes(cx)?;
-            self.theme.validate(cx);
-            self.theme.apply(cx);
+            theme.validate(cx);
+            theme.apply(cx);
             Ok(style_from_theme(cx.theme()))
         })?;
         let factor = Cell::new(1.0);
@@ -166,15 +223,25 @@ impl WhiteboardRenderInput {
     }
 }
 
+fn intersects_region(element: &Element, [left, top, right, bottom]: [f32; 4]) -> bool {
+    let (x0, y0, x1, y1) = element.world_bounds();
+    // Saved Text lacks measured extents. Keep a conservative margin for
+    // overhang and rotation until the renderer can shape its actual glyphs.
+    let text_margin = match &element.kind {
+        ElementKind::Text(text) => text.size * text.content.len() as f32 * 4.0,
+        _ => 0.0,
+    };
+    x1 + text_margin >= left
+        && x0 - text_margin <= right
+        && y1 + text_margin >= top
+        && y0 - text_margin <= bottom
+}
+
 fn quarter_turn(rotation: f32) -> usize {
     ((rotation / std::f32::consts::FRAC_PI_2).round() as i32).rem_euclid(4) as usize
 }
 
-fn load_images(
-    scene: &Scene,
-    [left, top, right, bottom]: [f32; 4],
-    root: &Path,
-) -> Result<HashMap<String, [Option<ImageSource>; 4]>> {
+fn load_images(scene: &Scene, root: &Path) -> Result<HashMap<String, [Option<ImageSource>; 4]>> {
     let mut images = HashMap::<String, [Option<ImageSource>; 4]>::new();
     let mut root_path = None;
     let mut remaining_pixels = ASSET_PIXEL_BUDGET;
@@ -182,10 +249,6 @@ fn load_images(
         let ElementKind::Image(geometry) = &element.kind else {
             continue;
         };
-        let (x0, y0, x1, y1) = element.world_bounds();
-        if x1 < left || x0 > right || y1 < top || y0 > bottom {
-            continue;
-        }
         let turns = images.entry(geometry.src.clone()).or_default();
         let turn = quarter_turn(geometry.rotation);
         if turns[turn].is_some() {
@@ -247,11 +310,15 @@ fn decode_raster(file: File, remaining_pixels: u64) -> Result<DynamicImage> {
     limits.max_image_height = Some(MAX_ASSET_EDGE);
     limits.max_alloc = Some(remaining_pixels * 4);
     reader.limits(limits);
-    let image = reader.decode()?;
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let (width, height) = decoder.dimensions();
     anyhow::ensure!(
-        u64::from(image.width()) * u64::from(image.height()) <= remaining_pixels,
+        u64::from(width) * u64::from(height) <= remaining_pixels,
         "Whiteboard image pixel budget exceeded"
     );
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
     Ok(image)
 }
 
@@ -268,10 +335,28 @@ fn decode_svg(file: File, remaining_pixels: u64) -> Result<DynamicImage> {
         Arc::new(fonts)
     });
     let referenced_resource = AtomicBool::new(false);
+    let embedded_budget = AtomicU64::new(remaining_pixels);
+    let inline_raster = usvg::ImageHrefResolver::default_data_resolver();
     let options = usvg::Options {
         fontdb: Arc::clone(&FONTS),
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| {
+            resolve_data: Box::new(|mime, data, options| {
+                if matches!(
+                    mime,
+                    "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+                ) && let Ok(reader) =
+                    ImageReader::new(Cursor::new(data.as_slice())).with_guessed_format()
+                    && let Ok((width, height)) = reader.into_dimensions()
+                    && width <= MAX_ASSET_EDGE
+                    && height <= MAX_ASSET_EDGE
+                    && embedded_budget
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                            left.checked_sub(u64::from(width) * u64::from(height))
+                        })
+                        .is_ok()
+                {
+                    return inline_raster(mime, data, options);
+                }
                 referenced_resource.store(true, Ordering::Relaxed);
                 None
             }),
@@ -285,7 +370,7 @@ fn decode_svg(file: File, remaining_pixels: u64) -> Result<DynamicImage> {
     let tree = usvg::Tree::from_str(&text, &options)?;
     anyhow::ensure!(
         !referenced_resource.load(Ordering::Relaxed),
-        "SVG assets must be self-contained vector graphics without embedded or external bitmaps"
+        "SVG assets may only reference bounded inline raster images",
     );
     let source = tree.size();
     let scale = (MAX_ASSET_EDGE as f32 / source.width().max(source.height())).min(2.0);
@@ -314,4 +399,24 @@ fn decode_svg(file: File, remaining_pixels: u64) -> Result<DynamicImage> {
     Ok(RgbaImage::from_raw(width, height, pixels)
         .context("invalid SVG image buffer")?
         .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageEncoder as _, codecs::jpeg::JpegEncoder};
+
+    #[test]
+    fn saved_photo_decodes_in_its_exif_orientation() -> anyhow::Result<()> {
+        let mut fixture = tempfile::NamedTempFile::new()?;
+        let mut jpeg = JpegEncoder::new(fixture.as_file_mut());
+        jpeg.set_exif_metadata(vec![
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0,
+            0,
+        ])?;
+        jpeg.write_image(&[0; 3 * 7 * 3], 3, 7, image::ExtendedColorType::Rgb8)?;
+        let actual = decode_raster(File::open(fixture.path())?, 100)?;
+        assert_eq!((actual.width(), actual.height()), (7, 3));
+        Ok(())
+    }
 }

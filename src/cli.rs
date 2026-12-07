@@ -626,13 +626,22 @@ Example: sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,54
     let Some((command, output)) = parse_whiteboard_render(args) else {
         return output_response(DocumentResponse::error("invalid_input", USAGE), json);
     };
-    let response = execute_command(Some(DocumentCommand::Whiteboard(command)), USAGE);
+    let workspace = match Workspace::discover() {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            return output_response(
+                DocumentResponse::error("workspace_error", format!("{error:#}")),
+                json,
+            );
+        }
+    };
+    let response = workspace
+        .execute(DocumentCommand::Whiteboard(command))
+        .unwrap_or_else(|error| DocumentResponse::error("workspace_error", format!("{error:#}")));
     let response = match response.result {
-        DocumentResult::WhiteboardRenderInput { render_input } => match render_input.render(output)
-        {
-            Ok(render) => DocumentResponse::new(DocumentResult::WhiteboardRender { render }),
-            Err(error) => DocumentResponse::error("render_error", format!("{error:#}")),
-        },
+        DocumentResult::WhiteboardRenderReady { render_ready } => render_ready
+            .render(&workspace, output)
+            .unwrap_or_else(|error| DocumentResponse::error("render_error", format!("{error:#}"))),
         DocumentResult::Error { .. } => response,
         _ => DocumentResponse::error(
             "unsupported_version",
@@ -1082,7 +1091,7 @@ Example: sp keybind set create-block-after secondary-alt-j --json";
 fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
     if matches!(
         response.result,
-        DocumentResult::SpellingInput { .. } | DocumentResult::WhiteboardRenderInput { .. }
+        DocumentResult::SpellingInput { .. } | DocumentResult::WhiteboardRenderReady { .. }
     ) {
         bail!("unexpected internal input");
     }
@@ -1174,7 +1183,7 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
                 writeln!(stdout)?;
             }
             DocumentResult::Watch { .. } => bail!("Whiteboard watch requires --ndjson"),
-            DocumentResult::SpellingInput { .. } | DocumentResult::WhiteboardRenderInput { .. } => {
+            DocumentResult::SpellingInput { .. } | DocumentResult::WhiteboardRenderReady { .. } => {
                 bail!("unexpected internal input")
             }
             DocumentResult::WhiteboardRender { render } => {
