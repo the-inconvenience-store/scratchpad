@@ -107,7 +107,8 @@ pub(crate) enum PublishedStructure {
     },
     Move {
         row: i64,
-        destination: usize,
+        neighbor_row: i64,
+        after: bool,
     },
 }
 

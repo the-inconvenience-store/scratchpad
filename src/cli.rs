@@ -127,7 +127,9 @@ fn run_with_help(args: &[OsString], help: &mut dyn Write, capture: bool) -> Resu
             return crate::skills_cli::run(rest, help);
         }
         [arg, rest @ ..] if arg == "doc" && !rest.is_empty() => return run_documents(rest, help),
-        [arg, command, ..] if arg == "block" && crate::cli_docs::accepts(arg, command) => {
+        [arg, command, ..]
+            if arg == "block" && crate::cli_docs::accepts(arg, command) && !files_only() =>
+        {
             return run_blocks(&args[1..], help);
         }
         [arg, command, ..]

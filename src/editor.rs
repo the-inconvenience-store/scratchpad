@@ -179,7 +179,7 @@ impl Scratchpad {
             .iter()
             .map(|layout| layout.range.clone())
             .collect::<Vec<_>>();
-        let reordered = match change {
+        let (reordered, original, first, last) = match change {
             PublishedStructure::Split {
                 new_row, offset, ..
             } => {
@@ -196,21 +196,41 @@ impl Scratchpad {
                 let source = &mut sources[index];
                 let right = source.start + offset..source.end;
                 source.end = right.start;
+                let gap = right.start;
                 sources.insert(new, right);
-                false
+                (false, gap..gap, index, new)
             }
-            PublishedStructure::Move { destination, .. } => {
+            PublishedStructure::Move {
+                neighbor_row,
+                after,
+                ..
+            } => {
+                let Some(neighbor) = self
+                    .blocks
+                    .iter()
+                    .position(|block| block.id == Some(neighbor_row))
+                else {
+                    return;
+                };
+                let destination = neighbor + usize::from(after) - usize::from(index < neighbor);
+                let (first, last) = (index.min(destination), index.max(destination));
+                let original = sources[first].start..sources[last].end;
                 relocate_block(&mut self.blocks, index, destination);
                 relocate_block(&mut self.syntax_styles, index, destination);
                 relocate_block(&mut self.whiteboards, index, destination);
                 relocate_block(&mut self.whiteboard_thumbnails, index, destination);
                 relocate_block(&mut sources, index, destination);
-                true
+                (true, original, first, last)
             }
             PublishedStructure::Delete { .. } => unreachable!("deletion published above"),
         };
         let text = encode_for_editor(&self.blocks, self.whiteboard_rows);
         let new_layouts = layouts(&text);
+        let replacement = if reordered {
+            new_layouts[first].range.start..new_layouts[last].range.end
+        } else {
+            new_layouts[first].range.end..new_layouts[last].range.start
+        };
         let mut pieces = sources
             .into_iter()
             .zip(&new_layouts)
@@ -224,7 +244,11 @@ impl Scratchpad {
             let cursor = editor.cursor();
             let (start_piece, start) = relocate_offset(&pieces, selected.start);
             let (end_piece, end) = relocate_offset(&pieces, selected.end);
-            let selection = if reordered && start_piece != end_piece {
+            let (base_source, base_target) = &pieces[start_piece];
+            let contiguous = pieces[start_piece..=end_piece]
+                .iter()
+                .all(|(source, target)| target + base_source.start == base_target + source.start);
+            let selection = if reordered && !contiguous {
                 let (_, at) = relocate_offset(&pieces, cursor);
                 at..at
             } else if cursor == selected.start {
@@ -233,7 +257,13 @@ impl Scratchpad {
                 start..end
             };
             let scroll = editor.scroll_offset();
-            editor.replace_layout_outside_history(&text, &pieces, window, cx);
+            editor.replace_layout_outside_history(
+                original,
+                &text[replacement],
+                &pieces,
+                window,
+                cx,
+            );
             editor.set_selected_range(selection, cx);
             editor.set_scroll_offset(scroll, cx);
             editor.value()

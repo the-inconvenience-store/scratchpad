@@ -21,9 +21,9 @@ getrandom = "0.4"
 gpui = { git = "https://github.com/zed-industries/zed" }
 # The pinned GPUI exposes its no-window Metal renderer under test-support.
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "runtime_shaders", "test-support"] }
-# Keep CLI edits and deletions from erasing unrelated editor Undo.
-gpui-component = { git = "https://github.com/the-inconvenience-store/gpui-kit", rev = "119f3bbdace02a2acd48d162d1b585d787233b84", features = ["tree-sitter-languages"] }
-gpui-component-assets = { git = "https://github.com/the-inconvenience-store/gpui-kit", rev = "119f3bbdace02a2acd48d162d1b585d787233b84" }
+# Keep structural CLI edits from erasing unrelated editor Undo.
+gpui-component = { git = "https://github.com/the-inconvenience-store/gpui-kit", rev = "6076b99dbe6e3c883f2640c33aff6f3db8d39bb1", features = ["tree-sitter-languages"] }
+gpui-component-assets = { git = "https://github.com/the-inconvenience-store/gpui-kit", rev = "6076b99dbe6e3c883f2640c33aff6f3db8d39bb1" }
 gpui-whiteboard = { path = "crates/gpui-whiteboard" }
 image = "0.25"
 lsp-types = "0.97"

@@ -343,6 +343,48 @@ fn split_and_move_blocks_preserve_exact_text_and_identity_after_reopen() -> anyh
         let read = sp(&["block", "get", "--doc", doc, id], None)?;
         assert_eq!(read["body"], body);
     }
+    let reopened_revision = reopened["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing moved revision"))?;
+    let noop = sp(
+        &[
+            "block",
+            "move",
+            "--doc",
+            doc,
+            &neighbor,
+            "--before",
+            new,
+            "--if-revision",
+            reopened_revision,
+            "--idempotency-key",
+            "already-before",
+        ],
+        None,
+    )?;
+    assert_eq!(noop["revision"], reopened_revision);
+    sp(
+        &[
+            "block",
+            "move",
+            "--doc",
+            doc,
+            new,
+            "--before",
+            &split,
+            "--if-revision",
+            reopened_revision,
+            "--idempotency-key",
+            "move-to-front",
+        ],
+        None,
+    )?;
+    assert_eq!(
+        list()?["blocks"],
+        json!([
+            {"id":new,"kind":"text"},{"id":split,"kind":"text"},{"id":neighbor,"kind":"text"}
+        ])
+    );
     Ok(())
 }
 

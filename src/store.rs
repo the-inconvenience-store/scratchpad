@@ -834,38 +834,46 @@ impl Store {
                 )
             }
             Arrangement::Before(neighbor) | Arrangement::After(neighbor) => {
-                let mut query = transaction.prepare(
-                    "SELECT b.id, b.position, bi.public_id FROM blocks b
+                let beside = transaction
+                    .query_row(
+                        "SELECT b.id, b.position FROM blocks b
                      JOIN block_identities bi ON bi.block_id = b.id
-                     WHERE b.document_id = ?1 ORDER BY b.position",
-                )?;
-                let ordered = query
-                    .query_map([document_row], |record| {
-                        Ok((
-                            record.get::<_, i64>(0)?,
-                            record.get::<_, i64>(1)?,
-                            record.get::<_, i64>(2)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let locate = |id| ordered.iter().position(|&(_, _, public)| public == id);
-                let Some((from, beside)) = locate(block).zip(locate(neighbor)) else {
+                     WHERE b.document_id = ?1 AND bi.public_id = ?2",
+                        params![document_row, neighbor],
+                        |record| Ok((record.get::<_, i64>(0)?, record.get::<_, i64>(1)?)),
+                    )
+                    .optional()?;
+                let Some((neighbor_row, beside)) = beside else {
                     return Ok((missing_block(), None));
                 };
-                let to = beside + usize::from(matches!(action, Arrangement::After(_)))
-                    - usize::from(from < beside);
-                if from == to {
+                let after = matches!(action, Arrangement::After(_));
+                let forward = position < beside;
+                // Exclude the neighboring row if it stays on the same side
+                // of the final position. Positions can have gaps after deletion.
+                let (low, high) = if forward {
+                    (position, beside - i64::from(!after))
+                } else {
+                    (beside + i64::from(after), position)
+                };
+                let mut query = transaction.prepare(
+                    "SELECT id, position FROM blocks WHERE document_id = ?1 AND position BETWEEN ?2 AND ?3 ORDER BY position",
+                )?;
+                let span = query
+                    .query_map(params![document_row, low, high], |record| {
+                        Ok((record.get::<_, i64>(0)?, record.get::<_, i64>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if span.len() == 1 {
                     (None, None)
                 } else {
-                    let span = &ordered[from.min(to)..=from.max(to)];
                     transaction.execute(
                         "UPDATE blocks SET position = -position - 1 WHERE document_id = ?1 AND position BETWEEN ?2 AND ?3",
-                        params![document_row, ordered[from.min(to)].1, ordered[from.max(to)].1],
+                        params![document_row, low, high],
                     )?;
-                    let offset = if from < to { 1 } else { span.len() - 1 };
+                    let offset = if forward { 1 } else { span.len() - 1 };
                     let mut assign = transaction
                         .prepare_cached("UPDATE blocks SET position = ?1 WHERE id = ?2")?;
-                    for (&(_, position, _), &(id, _, _)) in
+                    for (&(_, position), &(id, _)) in
                         span.iter().zip(span.iter().cycle().skip(offset))
                     {
                         assign.execute(params![position, id])?;
@@ -874,7 +882,8 @@ impl Store {
                         None,
                         Some(PublishedStructure::Move {
                             row,
-                            destination: to,
+                            neighbor_row,
+                            after,
                         }),
                     )
                 }
