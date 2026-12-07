@@ -26,7 +26,7 @@ use crate::{
     theme_preferences::ThemeRequest,
     whiteboard_apply::{ApplyCommand, ApplyRequest, MAX_PATCH_BYTES},
     whiteboard_cli::{WhiteboardRequest, parse_inspection, parse_region},
-    whiteboard_digest::DigestBuffer,
+    whiteboard_digest::{DigestBuffer, DigestTrigger},
     whiteboard_watch::{BoardChange, WatchRequest},
     workspace::{
         DocumentCommand, DocumentDeletion, DocumentQuery, DocumentResponse, DocumentResult,
@@ -55,7 +55,7 @@ const HELP: &str = "\
 Usage: sp
        sp <file>...
        sp open [--] <file>...
-       sp docs [<topic>...] [--json | --schema [request|response|error]]
+       sp docs [<topic>...] [--json | --schema [request|response|error|digest]]
        sp doc list [--json]
        sp doc get <id> [--json]
        sp doc create --idempotency-key <key> [--title <title>] [--json]
@@ -922,12 +922,13 @@ Example: sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --
 
 fn run_whiteboard_watch(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
-Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] [--session <token>] --ndjson [--monitor]
+Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] [--session <token>] --ndjson [--monitor [--trigger <any|added|moved|removed>]]
 
 Stream committed edits without moving the viewport or invoking an agent. Stop with Ctrl-C.
 Session watches emit digests of settled human edits after 1.5 s of quiet, or 8 s during continuous edits.
 The ready line provides a baseline; checkpoint a line's cursor only after handling that line.
-For Claude Code Monitor, add --monitor with --session and --since to suppress the ready line. The feed emits settled human digests; errors end the watch. See sp docs whiteboard watch --schema event.
+For Claude Code Monitor, use --monitor with --session and --since. It emits only settled human digests matching --trigger (default: any). Added and removed refer to entry into or exit from the approved region; moved means changed bounds inside the region.
+While paused it emits nothing. On resume it uses the new approval baseline. See sp docs whiteboard watch --schema digest.
 If a cursor expires, inspect the Whiteboard again and resume from that result's watch_cursor.
 
 Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
@@ -946,11 +947,15 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
         let mut since = None;
         let mut session = None;
         let mut monitor = false;
+        let mut trigger = None;
         let mut options = options.iter();
         while let Some(option) = options.next() {
             match option.to_str()? {
                 "--ndjson" if !ndjson => ndjson = true,
                 "--monitor" if !monitor => monitor = true,
+                "--trigger" if trigger.is_none() => {
+                    trigger = Some(DigestTrigger::parse(options.next()?.to_str()?)?);
+                }
                 "--since" if since.is_none() => since = Some(options.next()?.to_str()?.to_owned()),
                 "--session" if session.is_none() => {
                     session = Some(options.next()?.to_str()?.to_owned())
@@ -958,15 +963,22 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 _ => return None,
             }
         }
-        (ndjson && (!monitor || (since.is_some() && session.is_some()))).then_some((
+        (ndjson
+            && if monitor {
+                since.is_some() && session.is_some()
+            } else {
+                trigger.is_none()
+            })
+        .then_some((
             document.to_str()?.to_owned(),
             board.to_str()?.to_owned(),
             since,
             session,
             monitor,
+            trigger.unwrap_or_default(),
         ))
     };
-    let Some((document, board, mut since, session, monitor)) = parse() else {
+    let Some((document, board, mut since, session, monitor, trigger)) = parse() else {
         return output_response(DocumentResponse::error("invalid_input", USAGE), true);
     };
     let workspace = match Workspace::discover() {
@@ -998,12 +1010,20 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
         let response = workspace.execute(command).unwrap_or_else(|error| {
             DocumentResponse::error("workspace_error", format!("{error:#}"))
         });
-        if started
-            && let DocumentResult::Error(failure) = &response.result
-            && failure.error.code == "busy"
-        {
-            thread::sleep(Duration::from_millis(250));
-            continue;
+        if let DocumentResult::Error(failure) = &response.result {
+            let code = failure.error.code.as_str();
+            if monitor && matches!(code, "session_paused" | "session_reset_required") {
+                // Never carry an unhandled digest or replay cursor across approval epochs.
+                since = None;
+                digest_epoch = None;
+                digest_buffer = Some(DigestBuffer::default());
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            if started && code == "busy" {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
         }
         let watch = match response.result {
             DocumentResult::Watch { watch } => watch,
@@ -1052,6 +1072,12 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 );
             };
             if digest_epoch.is_some_and(|previous| previous != epoch) {
+                if monitor {
+                    since = None;
+                    digest_epoch = None;
+                    *buffer = DigestBuffer::default();
+                    continue;
+                }
                 return output_response(
                     DocumentResponse::error(
                         "session_reset_required",
@@ -1071,6 +1097,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 let committed = change.committed_at_ms.unwrap_or(now).min(now);
                 if change.origin == "human"
                     && let Some(digest) = buffer.take_due(committed, watch.defer_digest)
+                    && trigger.matches(&digest)
                     && !write_ndjson(&mut stdout, &digest)?
                 {
                     return Ok(ExitCode::SUCCESS);
@@ -1079,6 +1106,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 from = next;
             }
             if let Some(digest) = buffer.take_due(now, watch.defer_digest || watch.has_more)
+                && trigger.matches(&digest)
                 && !write_ndjson(&mut stdout, &digest)?
             {
                 return Ok(ExitCode::SUCCESS);

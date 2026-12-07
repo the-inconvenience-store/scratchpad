@@ -23,6 +23,36 @@ pub(crate) struct WhiteboardDigest {
     affected: DigestEffects,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum DigestTrigger {
+    #[default]
+    Any,
+    Added,
+    Moved,
+    Removed,
+}
+
+impl DigestTrigger {
+    pub(crate) fn parse(flag: &str) -> Option<Self> {
+        Some(match flag {
+            "any" => Self::Any,
+            "added" => Self::Added,
+            "moved" => Self::Moved,
+            "removed" => Self::Removed,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn matches(self, digest: &WhiteboardDigest) -> bool {
+        digest.affected.elements.iter().any(|element| match self {
+            Self::Any => true,
+            Self::Added => element.before.is_none() && element.after.is_some(),
+            Self::Moved => matches!((element.before, element.after), (Some(before), Some(after)) if before != after),
+            Self::Removed => element.before.is_some() && element.after.is_none(),
+        }) || matches!(self, Self::Any)
+    }
+}
+
 #[derive(JsonSchema, Serialize)]
 struct DigestEffects {
     elements: Vec<DigestElement>,

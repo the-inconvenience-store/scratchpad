@@ -727,7 +727,7 @@ fn skill_install_is_offline_repeatable_and_preserves_local_edits() -> anyhow::Re
     };
     let listed = run(&["docs", "skills", "--json"])?;
     assert!(listed.status.success());
-    let action = |verb| {
+    let action = |verb, scope| {
         run(&[
             "skills",
             verb,
@@ -735,11 +735,11 @@ fn skill_install_is_offline_repeatable_and_preserves_local_edits() -> anyhow::Re
             "--client",
             "claude-code",
             "--scope",
-            "user",
+            scope,
             "--json",
         ])
     };
-    let installed = action("install")?;
+    let installed = action("install", "user")?;
     anyhow::ensure!(
         installed.status.success(),
         "{}",
@@ -751,7 +751,7 @@ fn skill_install_is_offline_repeatable_and_preserves_local_edits() -> anyhow::Re
     let original = std::fs::read_to_string(&entry)?;
     assert!(original.contains("disable-model-invocation: true"));
     assert!(original.contains("Monitor"));
-    let repeated = action("install")?;
+    let repeated = action("install", "user")?;
     assert!(repeated.status.success());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&repeated.stdout)?["skill"]["status"],
@@ -763,13 +763,43 @@ fn skill_install_is_offline_repeatable_and_preserves_local_edits() -> anyhow::Re
     );
     std::fs::write(&entry, "a locally edited skill")?;
     for verb in ["update", "uninstall"] {
-        let result = action(verb)?;
+        let result = action(verb, "user")?;
         assert!(!result.status.success());
         assert_eq!(std::fs::read_to_string(&entry)?, "a locally edited skill");
     }
     std::fs::write(&entry, original)?;
-    assert!(action("uninstall")?.status.success());
+    assert!(action("uninstall", "user")?.status.success());
     assert!(!entry.exists());
+    assert!(
+        action("install", "user")?.status.success(),
+        "reinstall failed"
+    );
+    let project = tempfile::tempdir()?;
+    std::os::unix::fs::symlink(home.path().join(".claude"), project.path().join(".claude"))?;
+    let rejected = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+        .current_dir(project.path())
+        .args([
+            "--scratchpad-cli",
+            "skills",
+            "uninstall",
+            "whiteboard-collab",
+            "--client",
+            "claude-code",
+            "--scope",
+            "project",
+            "--json",
+        ])
+        .output()?;
+    assert!(!rejected.status.success());
+    assert!(
+        entry.is_file(),
+        "project scope removed the user installation"
+    );
+    let schema = run(&["docs", "whiteboard", "watch", "--schema", "digest"])?;
+    assert!(schema.status.success());
+    let schema: serde_json::Value = serde_json::from_slice(&schema.stdout)?;
+    assert!(schema["properties"]["from_cursor"].is_object());
+    assert!(schema["properties"]["affected"].is_object());
     Ok(())
 }
 

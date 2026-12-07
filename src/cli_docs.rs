@@ -17,7 +17,7 @@ use crate::{
     workspace::{BlockUpdateReceipt, QueryFailure, TextBlockRead, VERSION, WireResponse},
 };
 
-const USAGE: &str = "Usage: sp docs [<topic>...] [--json | --schema [request|response|error]]\n\nRead documentation for this installed version without opening Scratchpad.\nUse `sp docs start` if a file named docs exists in the current directory.\nBare --schema selects a request schema if available, otherwise the response schema.\n\nExample: sp docs block update";
+const USAGE: &str = "Usage: sp docs [<topic>...] [--json | --schema [request|response|error|digest]]\n\nRead documentation for this installed version without opening Scratchpad.\nUse `sp docs start` if a file named docs exists in the current directory.\nBare --schema selects a request schema if available, otherwise the response schema.\n\nExample: sp docs block update";
 
 const START: &str = "# Scratchpad CLI\n\n1. Run `sp doc list --json` to find a document. Use `sp search <known text> --doc <id> --json` to find a text Block in it.\n2. Run `sp block get --doc <id> <block> --json` to read the text and its current revision.\n3. Run `sp docs block update` to replace the text using that revision.\n\nUse `sp docs --json` for the installed command index, `sp docs whiteboard` for Whiteboards, or `sp docs recovery` for conflicts and timeouts.";
 
@@ -96,7 +96,7 @@ commands! {
     "whiteboard render": File, Json, "sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,540 --output review.png --json";
     "whiteboard session request": Approval, Json, "sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --agent 'Diagram reviewer' --mode suggest --minutes 30 --json";
     "whiteboard session status": Read, Json, "sp whiteboard session status \"$session\" --json";
-    "whiteboard watch": Stream, Ndjson, "sp whiteboard watch --doc doc_2 blk_1 --ndjson";
+    "whiteboard watch": Stream, Ndjson, "sp whiteboard watch --doc doc_2 blk_1 --session \"$session\" --since \"$cursor\" --ndjson --monitor --trigger moved";
     "skills list": Offline, Json, "sp skills list --json";
     "skills show": Offline, Json, "sp skills show whiteboard-collab";
     "skills install": File, Json, "sp skills install whiteboard-collab --client claude-code --scope user";
@@ -213,7 +213,7 @@ impl Command {
             schemas.insert("response", self.schema_id("response"));
         }
         if self.path == "whiteboard watch" {
-            schemas.insert("event", self.schema_id("event"));
+            schemas.insert("digest", self.schema_id("digest"));
         }
         if matches!(
             self.path,
@@ -327,8 +327,8 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                     Some(("request", schema_for!(WhiteboardPatch)))
                 }
                 Some("response") => command.response.map(|source| ("response", source())),
-                Some("event") if command.path == "whiteboard watch" => {
-                    Some(("event", schema_for!(WhiteboardDigest)))
+                Some("digest") if command.path == "whiteboard watch" => {
+                    Some(("digest", schema_for!(WhiteboardDigest)))
                 }
                 Some("error") if command.output.has_error_schema() => {
                     Some(("error", schema::<QueryFailure>()))

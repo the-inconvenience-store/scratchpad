@@ -1,8 +1,9 @@
 use std::{
     env,
     ffi::OsString,
-    fs,
+    fs::{self, OpenOptions},
     io::{self, Write},
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -18,6 +19,7 @@ const NAME: &str = "whiteboard-collab";
 const VERSION: u32 = 1;
 const SKILL: &str = include_str!("../resources/agent-skills/whiteboard-collab/SKILL.md");
 const CLIENT: &str = "claude-code";
+const RECEIPT_PREFIX: &str = "\n<!-- Scratchpad managed skill ";
 
 #[derive(Deserialize, Serialize)]
 struct InstallReceipt {
@@ -117,85 +119,123 @@ fn manage(command: &str, scope: &str) -> Result<(PathBuf, &'static str)> {
     } else {
         PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join(".claude")
     };
-    let dir = config.join("skills").join(NAME);
+    let skills = config.join("skills");
+    let dir = skills.join(NAME);
     let path = dir.join("SKILL.md");
-    let receipt = dir.join(".scratchpad-skill.json");
+    for directory in [&config, &skills, &dir] {
+        if !ensure_skill_dir(directory, command == "install")? {
+            return absent(command, path);
+        }
+    }
+    let lock_path = dir.join(".scratchpad-install.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_file(),
+            "not a regular skill lock at {}",
+            lock_path.display()
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    lock.lock()?;
     let existing = read_regular(&path)?;
-    let managed = read_regular(&receipt)?;
-    let fingerprint = |content: &[u8]| -> [u8; 32] { Sha256::digest(content).into() };
-    if let Some(old) = &existing {
-        let metadata: Option<InstallReceipt> = managed
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice(bytes).ok());
-        let digest = fingerprint(old);
-        anyhow::ensure!(
-            metadata.is_some_and(|entry| entry.skill == NAME
-                && entry.sha256 == digest
-                && entry.version <= VERSION),
-            "will not replace or remove unmanaged or modified {}",
-            path.display()
-        );
+    let status = if let Some(old) = &existing {
+        let body = managed_body(old).with_context(|| {
+            format!(
+                "will not replace or remove unmanaged or modified {}",
+                path.display()
+            )
+        })?;
         if command == "uninstall" {
             fs::remove_file(&path)?;
-            fs::remove_file(&receipt)?;
             return Ok((path, "removed"));
         }
-        if old == SKILL.as_bytes() {
+        if body == SKILL {
             return Ok((path, "unchanged"));
         }
         anyhow::ensure!(
             command == "update",
             "an older skill is installed; run sp skills update"
         );
+        "updated"
+    } else if command == "install" {
+        "installed"
     } else {
-        anyhow::ensure!(
-            managed.is_none(),
-            "incomplete prior installation at {}",
-            dir.display()
-        );
-        if command == "uninstall" {
-            return Ok((path, "absent"));
-        }
-        anyhow::ensure!(
-            command == "install",
-            "no managed skill installed at {}",
-            path.display()
-        );
-    }
-    fs::create_dir_all(&dir)?;
-    let mut new_skill = tempfile::NamedTempFile::new_in(&dir)?;
-    new_skill.write_all(SKILL.as_bytes())?;
-    let mut new_receipt = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer(
-        &mut new_receipt,
-        &InstallReceipt {
-            skill: NAME.to_owned(),
-            version: VERSION,
-            sha256: fingerprint(SKILL.as_bytes()),
-        },
+        return absent(command, path);
+    };
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    let receipt = InstallReceipt {
+        skill: NAME.to_owned(),
+        version: VERSION,
+        sha256: Sha256::digest(SKILL.as_bytes()).into(),
+    };
+    writeln!(
+        file,
+        "{SKILL}{RECEIPT_PREFIX}{} -->",
+        serde_json::to_string(&receipt)?
     )?;
     if existing.is_some() {
         anyhow::ensure!(
-            read_regular(&path)? == existing && read_regular(&receipt)? == managed,
+            read_regular(&path)? == existing,
             "skill changed while updating {}",
             path.display()
         );
-        new_skill.persist(&path)?;
-        new_receipt.persist(&receipt)?;
-        Ok((path, "updated"))
+        file.persist(&path)?;
     } else {
-        new_receipt.persist_noclobber(&receipt)?;
-        if let Err(error) = new_skill.persist_noclobber(&path) {
-            fs::remove_file(&receipt)?;
-            return Err(error.into());
+        file.persist_noclobber(&path)?;
+    }
+    Ok((path, status))
+}
+
+fn managed_body(text: &str) -> Option<&str> {
+    let (body, suffix) = text.rsplit_once(RECEIPT_PREFIX)?;
+    let receipt: InstallReceipt = serde_json::from_str(suffix.strip_suffix(" -->\n")?).ok()?;
+    (receipt.skill == NAME
+        && receipt.version <= VERSION
+        && receipt.sha256 == <[u8; 32]>::from(Sha256::digest(body.as_bytes())))
+    .then_some(body)
+}
+
+fn absent(command: &str, path: PathBuf) -> Result<(PathBuf, &'static str)> {
+    anyhow::ensure!(
+        command == "uninstall",
+        "no managed skill installed at {}",
+        path.display()
+    );
+    Ok((path, "absent"))
+}
+
+fn ensure_skill_dir(path: &Path, create: bool) -> Result<bool> {
+    if create {
+        match fs::create_dir(path) {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("could not create {}", path.display()));
+            }
         }
-        Ok((path, "installed"))
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => anyhow::bail!(
+            "will not follow a symlink or non-directory at {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
-fn read_regular(path: &Path) -> Result<Option<Vec<u8>>> {
+fn read_regular(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(Some(fs::read(path)?)),
+        Ok(metadata) if metadata.is_file() => Ok(Some(fs::read_to_string(path)?)),
         Ok(_) => anyhow::bail!("will not manage a non-regular file: {}", path.display()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
