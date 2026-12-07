@@ -15,6 +15,7 @@ use gpui::{Context, Window};
 
 use crate::{
     app::Scratchpad,
+    diagnostics_cli::DiagnosticsRequest,
     language::{detect_syntax, syntax_for_path},
     search_cli::parse_search,
     whiteboard_cli::{WhiteboardRequest, parse_inspection},
@@ -51,6 +52,8 @@ Usage: sp
        sp block --help
        sp whiteboard --help
        sp search <query> [--doc <id>] [--limit <n>] [--json]
+       sp syntax detect --doc <id> <block> [--json]
+       sp calculate --doc <id> <block> [--json]
 
 With no arguments, open Scratchpad. With files, import them into the active document.
 
@@ -94,6 +97,25 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
             if arg == "search" && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
             return run_search(rest);
+        }
+        [arg, rest @ ..]
+            if arg == "calculate" && !args.iter().all(|path| Path::new(path).is_file()) =>
+        {
+            return run_diagnostics(rest, true);
+        }
+        [arg, command, rest @ ..]
+            if arg == "syntax"
+                && matches!(command.to_str(), Some("detect" | "--help" | "-h"))
+                && !args.iter().all(|path| Path::new(path).is_file()) =>
+        {
+            return run_diagnostics(
+                if command == "detect" {
+                    rest
+                } else {
+                    &args[1..]
+                },
+                false,
+            );
         }
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
@@ -354,6 +376,54 @@ fn parse_block(args: &[OsString]) -> Result<Option<DocumentCommand>> {
     })
 }
 
+fn run_diagnostics(args: &[OsString], calculate: bool) -> Result<ExitCode> {
+    const SYNTAX_USAGE: &str = "\
+Usage: sp syntax detect --doc <id> <block> [--json]
+
+Report the effective syntax of a saved text Block without changing focus.
+
+Example: sp syntax detect --doc doc_2 blk_3 --json";
+    const CALCULATION_USAGE: &str = "\
+Usage: sp calculate --doc <id> <block> [--json]
+
+Evaluate inline formulas in a saved text Block without changing it or moving focus.
+Offsets are UTF-8 bytes in the saved body. Only a running app can supply cached exchange rates.
+
+Example: sp calculate --doc doc_2 blk_3 --json";
+    let usage = if calculate {
+        CALCULATION_USAGE
+    } else {
+        SYNTAX_USAGE
+    };
+    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
+        writeln!(io::stdout().lock(), "{usage}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    let command = match args {
+        [flag, document, block] if flag == "--doc" => document
+            .to_str()
+            .zip(block.to_str())
+            .map(|(document, block)| {
+                if calculate {
+                    DiagnosticsRequest::CalculateBlock {
+                        document: document.to_owned(),
+                        block: block.to_owned(),
+                    }
+                } else {
+                    DiagnosticsRequest::DetectSyntax {
+                        document: document.to_owned(),
+                        block: block.to_owned(),
+                    }
+                }
+            })
+            .map(DocumentCommand::Diagnostics),
+        _ => None,
+    };
+    output_response(execute_command(command, usage), json)
+}
+
 fn run_search(args: &[OsString]) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp search <query> [--doc <id>] [--limit <n>] [--json]
@@ -436,6 +506,10 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
             }
             DocumentResult::Whiteboard { whiteboard } => {
                 serde_json::to_writer_pretty(&mut stdout, &whiteboard)?;
+                writeln!(stdout)?;
+            }
+            DocumentResult::Diagnostics { diagnostics } => {
+                serde_json::to_writer_pretty(&mut stdout, &diagnostics)?;
                 writeln!(stdout)?;
             }
             DocumentResult::Error { .. } => {}

@@ -55,6 +55,7 @@ pub(crate) type TextBlockResult<T> = Result<Result<T, TextBlockError>, StoreErro
 pub(crate) struct TextBlockSnapshot {
     pub body: String,
     pub revision: i64,
+    pub manual_syntax: Option<crate::language::SyntaxDefinition>,
 }
 
 pub(crate) struct TextBlockUpdate<'a> {
@@ -445,7 +446,7 @@ impl Store {
         Ok(self
             .connect_read_only()?
             .query_row(
-                "SELECT b.body, v.revision FROM blocks b
+                "SELECT b.body, v.revision, b.syntax, b.syntax_manually_selected FROM blocks b
              JOIN block_identities bi ON bi.block_id = b.id
              JOIN document_identities di ON di.document_id = b.document_id
              JOIN document_content_versions v ON v.document_id = b.document_id
@@ -455,6 +456,11 @@ impl Store {
                     Ok(TextBlockSnapshot {
                         body: row.get(0)?,
                         revision: row.get(1)?,
+                        manual_syntax: if row.get::<_, bool>(3)? {
+                            Some(crate::language::syntax_by_id(&row.get::<_, String>(2)?))
+                        } else {
+                            None
+                        },
                     })
                 },
             )

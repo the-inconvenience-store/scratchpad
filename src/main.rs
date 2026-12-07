@@ -2,6 +2,7 @@ mod app;
 mod benchmark;
 mod calculation;
 mod cli;
+mod diagnostics_cli;
 mod documents;
 mod editor;
 mod editor_preferences;
@@ -198,6 +199,13 @@ fn run_app() -> Result<()> {
                             let store = query_store.clone();
                             cx.background_executor().spawn(async move {
                                 command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
+                            }).await
+                        }
+                        DocumentCommand::Diagnostics(command) => {
+                            let store = query_store.clone();
+                            let rates = document_view.update(cx, |_, cx| calculation::calculation_snapshot(cx).1).unwrap_or_default();
+                            cx.background_executor().spawn(async move {
+                                command.execute(&store, rates).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
                             }).await
                         }
                         DocumentCommand::Search(command) => {

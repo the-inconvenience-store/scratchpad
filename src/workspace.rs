@@ -21,6 +21,7 @@ use nix::unistd::{geteuid, getpeereid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
+    diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest},
     documents::Document,
     search_cli::{SearchHit, SearchRequest},
     store::{
@@ -361,6 +362,7 @@ pub(crate) enum DocumentCommand {
     Tab(DocumentTab),
     Whiteboard(WhiteboardRequest),
     Search(SearchRequest),
+    Diagnostics(DiagnosticsRequest),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -490,6 +492,9 @@ pub(crate) enum DocumentResult {
     Search {
         matches: Vec<SearchHit>,
         truncated: bool,
+    },
+    Diagnostics {
+        diagnostics: DiagnosticsReport,
     },
     Error {
         error: QueryError,
@@ -716,6 +721,9 @@ impl Workspace {
                     DocumentCommand::Tab(command) => command.execute_stored(&store),
                     DocumentCommand::Whiteboard(command) => command.execute(&store),
                     DocumentCommand::Search(command) => command.execute(&store, None),
+                    DocumentCommand::Diagnostics(command) => {
+                        command.execute(&store, Arc::default())
+                    }
                 }
             }
             WorkspaceAccess::Occupied(file) => {

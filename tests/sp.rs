@@ -657,3 +657,75 @@ fn workspace_search_finds_literal_text_in_closed_documents_and_returns_resolvabl
     assert_eq!(docs["documents"][1]["open"], false);
     Ok(())
 }
+
+#[test]
+fn detects_and_calculates_a_closed_markdown_block_without_changing_it() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
+        let result = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(result.stdout)
+    };
+    let inspect = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&sp(args)?)?)
+    };
+    let fixture = "# Café budget\nprice = 12\nprice * 3 = 36\n5 * 3 =\n2 + 1 = handwritten\n```\n7 + 8 =\n```\n";
+    let file = home.path().join("budget.md");
+    std::fs::write(&file, fixture)?;
+    let path = file
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("fixture path is not UTF-8"))?;
+    let doc = inspect(&["doc", "create", "--idempotency-key", "budget", "--json"])?;
+    let document = doc["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("expected a document ID"))?;
+    let created = inspect(&[
+        "block",
+        "create",
+        "--doc",
+        document,
+        "--idempotency-key",
+        "budget-text",
+        "--file",
+        path,
+        "--json",
+    ])?;
+    let block = created["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("expected a Block ID"))?;
+    let syntax = inspect(&["syntax", "detect", "--doc", document, block, "--json"])?;
+    assert_eq!(
+        syntax["diagnostics"],
+        serde_json::json!({
+            "kind": "syntax", "id": "markdown", "label": "Markdown", "manual": false
+        })
+    );
+    let calculations = inspect(&["calculate", "--doc", document, block, "--json"])?;
+    let results = calculations["diagnostics"]["results"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected structured results"))?;
+    assert_eq!(results.len(), 2, "{calculations}");
+    assert_eq!(results[0]["value"], "36");
+    let [start, end] = serde_json::from_value::<[usize; 2]>(results[0]["output_bytes"].clone())?;
+    assert_eq!(fixture.get(start..end), Some("36"));
+    let [start, end] =
+        serde_json::from_value::<[usize; 2]>(results[0]["expression_bytes"].clone())?;
+    assert_eq!(fixture.get(start..end), Some("price * 3"));
+    assert_eq!(results[1]["value"], "15");
+    assert!(results[1]["output_bytes"].is_null());
+    assert_eq!(
+        sp(&["block", "get", "--doc", document, block, "--raw"])?,
+        fixture.as_bytes()
+    );
+    let after = inspect(&["doc", "get", document, "--json"])?;
+    assert_eq!(after["document"]["open"], false);
+    Ok(())
+}

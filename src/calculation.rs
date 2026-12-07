@@ -1,10 +1,18 @@
 use std::{
-    cell::RefCell, collections::HashMap, error::Error, fmt, ops::Range, rc::Rc, sync::Arc,
-    time::Duration,
+    cell::RefCell,
+    collections::HashMap,
+    error::Error,
+    fmt,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
-use fend_core::{Context as FendContext, ExchangeRateFnV2, ExchangeRateFnV2Options};
+use fend_core::{
+    Context as FendContext, ExchangeRateFnV2, ExchangeRateFnV2Options, FendResult, Interrupt as _,
+};
 use gpui::{App, BorrowAppContext as _, Context, Entity, Global, HighlightStyle, Task, Window};
 use gpui_component::{
     ActiveTheme as _,
@@ -20,6 +28,7 @@ use crate::{
     language::PLAIN_TEXT_ID,
     model::{Block, BlockKind, encode_for_editor, layouts},
 };
+use serde::{Deserialize, Serialize};
 
 const MARKDOWN_ID: &str = "markdown";
 pub(crate) const CALCULATION_DEBOUNCE: Duration = Duration::from_millis(220);
@@ -598,11 +607,7 @@ fn calculation_suggestion(
     }
 
     let mut context = context_with_assignments(body, rates);
-    let expression = normalize_expression(&body[formula.expression]);
-    let value = fend_core::evaluate(&expression, &mut context).ok()?;
-    if value.output_is_empty() {
-        return None;
-    }
+    let value = displayed_value(&body[formula.expression], &mut context, None)?;
     let prefix = if line.chars().next_back().is_some_and(char::is_whitespace) {
         ""
     } else {
@@ -664,8 +669,91 @@ fn is_inside_markdown_fence(body: &str, offset: usize) -> bool {
         == 1
 }
 
-fn supports_calculations(syntax: &str) -> bool {
+pub(crate) fn supports_calculations(syntax: &str) -> bool {
     matches!(syntax, PLAIN_TEXT_ID | MARKDOWN_ID)
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CalculationFinding {
+    pub expression_bytes: [usize; 2],
+    pub output_bytes: Option<[usize; 2]>,
+    pub value: String,
+    pub value_truncated: bool,
+}
+
+struct CalculationDeadline(Instant);
+
+impl fend_core::Interrupt for CalculationDeadline {
+    fn should_interrupt(&self) -> bool {
+        Instant::now() >= self.0
+    }
+}
+
+pub(crate) fn inspect_calculations(
+    body: &str,
+    rates: Arc<HashMap<String, f64>>,
+) -> Option<(Vec<CalculationFinding>, bool)> {
+    const MAX_RESULTS: usize = 100;
+    const MAX_VALUE_BYTES: usize = 4096;
+    let deadline = CalculationDeadline(Instant::now() + Duration::from_millis(750));
+    let formulas = formula_lines(body);
+    let mut context = context_for_formulas(body, &formulas, rates, Some(&deadline));
+    let mut findings = Vec::new();
+    for formula in formulas.iter().filter(|formula| formula.displays_result) {
+        if deadline.should_interrupt() {
+            return None;
+        }
+        let Some(result) = displayed_value(
+            &body[formula.expression.clone()],
+            &mut context,
+            Some(&deadline),
+        ) else {
+            continue;
+        };
+        let value = result.get_main_result();
+        let output_bytes = if let Some(output) = &formula.existing_output {
+            if &body[output.clone()] != value {
+                // Neither the editor nor the CLI treats user-written suffixes
+                // that differ from the evaluation as generated results.
+                continue;
+            }
+            Some([output.start, output.end])
+        } else {
+            None
+        };
+        if findings.len() == MAX_RESULTS {
+            return Some((findings, true));
+        }
+        let end = value.floor_char_boundary(value.len().min(MAX_VALUE_BYTES));
+        findings.push(CalculationFinding {
+            expression_bytes: [formula.expression.start, formula.expression.end],
+            output_bytes,
+            value: value[..end].to_owned(),
+            value_truncated: end != value.len(),
+        });
+    }
+    (!deadline.should_interrupt()).then_some((findings, false))
+}
+
+fn evaluate_formula(
+    expression: &str,
+    context: &mut FendContext,
+    deadline: Option<&CalculationDeadline>,
+) -> Result<FendResult, String> {
+    let normalized = normalize_expression(expression);
+    match deadline {
+        Some(deadline) => fend_core::evaluate_with_interrupt(&normalized, context, deadline),
+        None => fend_core::evaluate(&normalized, context),
+    }
+}
+
+fn displayed_value(
+    expression: &str,
+    context: &mut FendContext,
+    deadline: Option<&CalculationDeadline>,
+) -> Option<FendResult> {
+    let value = evaluate_formula(expression, context, deadline).ok()?;
+    (!value.output_is_empty()).then_some(value)
 }
 
 fn calculate_block(
@@ -682,7 +770,7 @@ fn calculate_block(
         };
     }
 
-    let mut context = context_with_assignments(body, rates);
+    let mut context = context_for_formulas(body, &formulas, rates, None);
 
     let mut calculated = String::with_capacity(body.len());
     let mut copied_to = 0;
@@ -692,13 +780,10 @@ fn calculate_block(
         .iter()
         .filter(|formula| formula.displays_result && formula.existing_output.is_some())
     {
-        let expression = normalize_expression(&body[formula.expression.clone()]);
-        let Ok(value) = fend_core::evaluate(&expression, &mut context) else {
+        let Some(value) = displayed_value(&body[formula.expression.clone()], &mut context, None)
+        else {
             continue;
         };
-        if value.output_is_empty() {
-            continue;
-        }
         let value = value.get_main_result();
         let Some(existing_output) = formula.existing_output.as_ref() else {
             continue;
@@ -751,6 +836,15 @@ fn calculator_context(rates: Arc<HashMap<String, f64>>) -> FendContext {
 
 fn context_with_assignments(body: &str, rates: Arc<HashMap<String, f64>>) -> FendContext {
     let formulas = formula_lines(body);
+    context_for_formulas(body, &formulas, rates, None)
+}
+
+fn context_for_formulas(
+    body: &str,
+    formulas: &[FormulaLine],
+    rates: Arc<HashMap<String, f64>>,
+    deadline: Option<&CalculationDeadline>,
+) -> FendContext {
     let assignments = formulas
         .iter()
         .filter(|formula| formula.assignment.is_some())
@@ -762,8 +856,10 @@ fn context_with_assignments(body: &str, rates: Arc<HashMap<String, f64>>) -> Fen
     // to keep the editor busy indefinitely.
     for _ in 0..=assignments.len() {
         for formula in &assignments {
-            let expression = normalize_expression(&body[formula.expression.clone()]);
-            let _ = fend_core::evaluate(&expression, &mut context);
+            if deadline.is_some_and(fend_core::Interrupt::should_interrupt) {
+                return context;
+            }
+            let _ = evaluate_formula(&body[formula.expression.clone()], &mut context, deadline);
         }
     }
     context
