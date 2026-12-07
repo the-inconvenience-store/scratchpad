@@ -130,7 +130,13 @@ impl KeybindingRequest {
 
 pub(crate) fn binding_error(error: KeybindingError) -> DocumentResponse {
     match error {
-        KeybindingError::Conflict(_) => DocumentResponse::error("conflict", error.to_string()),
+        KeybindingError::Conflict(id) => DocumentResponse::error(
+            "conflict",
+            format!(
+                "{error} Inspect it with sp keybind get {}.",
+                id.storage_key().replace('_', "-")
+            ),
+        ),
         KeybindingError::Invalid(_) => DocumentResponse::error("invalid_input", error.to_string()),
         KeybindingError::Store(error) => {
             DocumentResponse::error("workspace_error", error.to_string())

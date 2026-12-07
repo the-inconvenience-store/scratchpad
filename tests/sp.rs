@@ -1107,7 +1107,27 @@ fn keybinds_reject_equivalent_conflicts_and_restore_registered_defaults() -> any
         call(&["set", action, "secondary-alt-j"], None)?["keybinding"]["binding"],
         "secondary-alt-j"
     );
-    call(&["set", conflict, "alt-secondary-j"], Some("conflict"))?;
+    let rejected = call(&["set", conflict, "alt-secondary-j"], Some("conflict"))?;
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("sp keybind get create-block-after"))
+    );
+    call(
+        &["set", conflict, "alt-secondary-j secondary-k"],
+        Some("conflict"),
+    )?;
+    call(&["set", action, "secondary-alt-k secondary-alt-j"], None)?;
+    call(&["set", conflict, "alt-secondary-k"], Some("conflict"))?;
+    for (action, binding) in [
+        ("whiteboard-pan", "secondary-j secondary-k"),
+        ("open-selected-whiteboard", "secondary-j secondary-k"),
+        ("whiteboard-delete-block", "secondary-j secondary-k"),
+        ("whiteboard-rectangle", "secondary-return"),
+        ("whiteboard-rectangle", "ß"),
+    ] {
+        call(&["set", action, binding], Some("invalid_input"))?;
+    }
     assert_eq!(
         call(&["get", conflict], None)?["keybinding"]["binding"],
         "alt-enter"

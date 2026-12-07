@@ -435,7 +435,7 @@ impl KeybindingConfig {
             let default = default_binding(definition.id);
             let binding = overrides
                 .get(definition.id.storage_key())
-                .filter(|binding| validate_binding_for(definition.id, binding).is_ok())
+                .filter(|binding| validate_bound_action(definition.id, binding, false).is_ok())
                 .cloned()
                 .unwrap_or_else(|| default.to_owned());
             bindings.insert(definition.id, binding);
@@ -460,29 +460,34 @@ impl KeybindingConfig {
                 && (other_binding == binding
                     || (id != BindingId::CaptureSelectedText
                         && *other_id != BindingId::CaptureSelectedText
-                        && equivalent_shortcut(other_binding, binding))))
+                        && conflicting_shortcut(other_binding, binding))))
             .then_some(*other_id)
         })
     }
 }
 
-fn equivalent_shortcut(left: &str, right: &str) -> bool {
-    let identity = |part: &str| {
-        Keystroke::parse(part)
-            .ok()
-            .map(|stroke| (stroke.modifiers, stroke.key))
-    };
+// GPUI may dispatch a complete shortcut instead of waiting for a longer
+// sequence with the same prefix. Registration order must not determine which
+// configured action works, either immediately or after reopening.
+fn conflicting_shortcut(left: &str, right: &str) -> bool {
     left.split_whitespace()
-        .map(identity)
-        .eq(right.split_whitespace().map(identity))
+        .zip(right.split_whitespace())
+        .all(|(left, right)| {
+            Keystroke::parse(left)
+                .ok()
+                .zip(Keystroke::parse(right).ok())
+                .is_some_and(|(left, right)| {
+                    left.modifiers == right.modifiers && left.key == right.key
+                })
+        })
 }
 
 #[derive(Debug, Error)]
 pub enum KeybindingError {
     #[error("Invalid shortcut: {0}")]
     Invalid(String),
-    #[error("That shortcut is already assigned to {0}.")]
-    Conflict(&'static str),
+    #[error("The shortcut conflicts with {}.", .0.title())]
+    Conflict(BindingId),
     #[error("Could not save the shortcut")]
     Store(#[source] StoreError),
 }
@@ -672,7 +677,7 @@ pub(crate) fn persist_binding(
 ) -> Result<Option<String>, KeybindingError> {
     validate_binding_for(id, binding)?;
     if let Some(conflict) = config.conflict(id, binding) {
-        return Err(KeybindingError::Conflict(conflict.title()));
+        return Err(KeybindingError::Conflict(conflict));
     }
     let persisted = (binding != default_binding(id)).then_some(binding);
     store
@@ -693,24 +698,15 @@ pub fn display_binding(binding: &str) -> String {
         .join(" ")
 }
 
-pub fn validate_binding(binding: &str) -> Result<(), KeybindingError> {
-    if binding.trim().is_empty() {
-        return Err(KeybindingError::Invalid(
-            "a shortcut cannot be empty".to_owned(),
-        ));
-    }
-    for part in binding.split_whitespace() {
-        Keystroke::parse(part).map_err(|error| KeybindingError::Invalid(error.to_string()))?;
-    }
-    Ok(())
+pub(crate) fn validate_binding_for(id: BindingId, binding: &str) -> Result<(), KeybindingError> {
+    validate_bound_action(id, binding, true)
 }
 
-pub(crate) fn validate_binding_for(id: BindingId, binding: &str) -> Result<(), KeybindingError> {
-    if binding.len() > 256 {
-        return Err(KeybindingError::Invalid(
-            "a shortcut may be at most 256 bytes".to_owned(),
-        ));
-    }
+fn validate_bound_action(
+    id: BindingId,
+    binding: &str,
+    portable: bool,
+) -> Result<(), KeybindingError> {
     if id == BindingId::CaptureSelectedText {
         return crate::global_capture::is_capture_binding(binding)
             .then_some(())
@@ -720,7 +716,62 @@ pub(crate) fn validate_binding_for(id: BindingId, binding: &str) -> Result<(), K
                 )
             });
     }
-    validate_binding(binding)
+    if portable && binding.len() > 256 {
+        return Err(KeybindingError::Invalid(
+            "a shortcut may be at most 256 bytes".to_owned(),
+        ));
+    }
+    let mut strokes = binding.split_whitespace().peekable();
+    if strokes.peek().is_none() {
+        return Err(KeybindingError::Invalid(
+            "a shortcut cannot be empty".to_owned(),
+        ));
+    }
+    for (index, part) in strokes.enumerate() {
+        if index > 0 && !uses_gpui_key_binding(id) {
+            return Err(KeybindingError::Invalid(
+                "this action requires a single keystroke".to_owned(),
+            ));
+        }
+        let stroke =
+            Keystroke::parse(part).map_err(|error| KeybindingError::Invalid(error.to_string()))?;
+        if portable && (stroke.key_char.is_some() || !portable_key(&stroke.key)) {
+            return Err(KeybindingError::Invalid(
+                "use an ASCII key or a GPUI key name such as enter, escape, left, or f5".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn portable_key(key: &str) -> bool {
+    key.as_bytes()
+        .first()
+        .is_some_and(|byte| key.len() == 1 && byte.is_ascii_graphic())
+        || matches!(
+            key,
+            "enter"
+                | "escape"
+                | "left"
+                | "right"
+                | "up"
+                | "down"
+                | "space"
+                | "tab"
+                | "backspace"
+                | "delete"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "insert"
+        )
+        || key.strip_prefix('f').is_some_and(|number| {
+            !number.starts_with('0')
+                && number
+                    .parse::<u8>()
+                    .is_ok_and(|number| (1..=35).contains(&number))
+        })
 }
 
 fn definition(id: BindingId) -> &'static BindingDefinition {

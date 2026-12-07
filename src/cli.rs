@@ -946,8 +946,9 @@ Usage: sp keybind list [--json]
        sp keybind reset <action> [--json]
 
 Manage registered shortcuts without moving focus. Use secondary for Command on macOS or Control elsewhere.
-Quote a sequence as one argument. The capture-selected-text action uses double-shift, double-control,
-double-option or double-command.
+Use ASCII keys or names such as enter, escape, left, or f5. Quote a sequence as one argument.
+Whiteboard Pan, Open Selected Whiteboard, and Whiteboard Delete Block require one keystroke.
+Capture selected text uses double-shift, double-control, double-option or double-command.
 
 Example: sp keybind set create-block-after secondary-alt-j --json";
     let json = args.last().is_some_and(|arg| arg == "--json");
@@ -962,7 +963,7 @@ Example: sp keybind set create-block-after secondary-alt-j --json";
                 "Usage: sp keybind get <action> [--json]\n\nRead one shortcut without modifying it.\n\nExample: sp keybind get create-block-after --json",
             ),
             Some("set") => Some(
-                "Usage: sp keybind set <action> <shortcut> [--json]\n\nSave and apply a shortcut without moving focus. Conflicts fail without changing either action. Use secondary for Command on macOS or Control elsewhere.\n\nExample: sp keybind set create-block-after secondary-alt-j --json",
+                "Usage: sp keybind set <action> <shortcut> [--json]\n\nSave and apply a shortcut without moving focus. Conflicts fail without changing either action. Use ASCII keys, GPUI key names such as enter, and secondary for Command on macOS or Control elsewhere.\n\nExample: sp keybind set create-block-after secondary-alt-j --json",
             ),
             Some("reset") => Some(
                 "Usage: sp keybind reset <action> [--json]\n\nRestore the registered default without moving focus. If another action uses that shortcut, reset fails.\n\nExample: sp keybind reset create-block-after --json",
