@@ -18,6 +18,7 @@ mod spellcheck;
 mod store;
 mod theme_preferences;
 mod whiteboard;
+mod whiteboard_cli;
 mod workspace;
 
 use std::{

@@ -18,6 +18,10 @@ pub struct Scene {
     /// The board's content, painted in z-order.
     #[serde(default)]
     pub elements: Vec<Element>,
+    /// First unallocated ID. Kept after deletion so reopening cannot recycle an
+    /// ID that was already published for this board.
+    #[serde(default)]
+    pub next_element_id: u64,
     /// Host-provided syntax, spellcheck, and calculation styling. This is
     /// recomputed from text and never persisted with the scene.
     #[serde(skip)]
@@ -45,6 +49,14 @@ impl Scene {
     /// Serialize for persistence.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+impl Element {
+    /// World-space extents as `(min_x, min_y, max_x, max_y)`, using the same
+    /// geometry as the canvas, including rotation.
+    pub fn world_bounds(&self) -> (f32, f32, f32, f32) {
+        bbox(&self.kind)
     }
 }
 

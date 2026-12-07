@@ -15,6 +15,7 @@ mod spellcheck;
 mod store;
 mod theme_preferences;
 mod whiteboard;
+mod whiteboard_cli;
 mod workspace;
 
 use std::process::ExitCode;
@@ -188,6 +189,12 @@ fn run_app() -> Result<()> {
                         DocumentCommand::Tab(command) => document_view
                             .update_in(cx, |this, window, cx| this.execute_document_tab(command, window, cx))
                             .unwrap_or_else(|_| workspace::DocumentResponse::error("busy", "Scratchpad is closing; retry the tab command")),
+                        DocumentCommand::Whiteboard(command) => {
+                            let store = query_store.clone();
+                            cx.background_executor().spawn(async move {
+                                command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
+                            }).await
+                        }
                         DocumentCommand::TextBlock(command) => {
                             let mut pending = Some(command);
                             let live = document_view.update_in(cx, |this, window, cx| {

@@ -931,7 +931,8 @@ impl WhiteboardView {
             .iter()
             .map(|e| e.id)
             .max()
-            .map_or(0, |m| m + 1);
+            .map_or(0, |id| id + 1)
+            .max(scene.next_element_id);
         Self {
             scene,
             style,
@@ -3036,6 +3037,7 @@ impl WhiteboardView {
             return;
         }
         self.dirty = false;
+        self.scene.next_element_id = self.next_id;
         if let Some(f) = self.on_change.clone() {
             f(window, cx);
         }
@@ -8250,6 +8252,7 @@ mod tests {
         let scene = Scene {
             camera: Camera::default(),
             transient_text_styles: HashMap::new(),
+            next_element_id: 0,
             elements: vec![
                 Element {
                     id: 1,

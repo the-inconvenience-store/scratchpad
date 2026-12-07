@@ -84,6 +84,11 @@ pub(crate) enum DocumentCreation {
     Replayed { public_id: i64, title: String },
 }
 
+pub(crate) enum ClosedBlockInput<'a> {
+    Text(&'a str),
+    Whiteboard,
+}
+
 #[derive(Clone, Debug)]
 pub struct Store {
     path: PathBuf,
@@ -103,6 +108,7 @@ type PendingWhiteboardElementCache = HashMap<i64, Option<Vec<Arc<Element>>>>;
 #[derive(serde::Serialize)]
 struct PersistedSceneRef<'a> {
     camera: &'a Camera,
+    next_element_id: u64,
     elements: Vec<&'a Element>,
 }
 
@@ -456,13 +462,54 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn create_text_block(
+    pub(crate) fn get_whiteboard(
+        &self,
+        document: i64,
+        block: i64,
+    ) -> Result<Option<(i64, Scene)>, StoreError> {
+        let mut connection = self.connect_read_only()?;
+        let snapshot = connection.transaction()?;
+        let board = snapshot
+            .query_row(
+                "SELECT b.id, b.body, v.revision FROM blocks b
+             JOIN block_identities bi ON bi.block_id = b.id
+             JOIN document_identities di ON di.document_id = b.document_id
+             JOIN document_content_versions v ON v.document_id = b.document_id
+             WHERE di.id = ?1 AND bi.public_id = ?2 AND b.kind = 'whiteboard'",
+                params![document, block],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((row, body, revision)) = board else {
+            return Ok(None);
+        };
+        let mut scene: Scene = serde_json::from_str(&body)?;
+        let elements = read_scene_elements(&snapshot, row, std::convert::identity)?;
+        if !elements.is_empty() {
+            scene.elements = elements;
+        }
+        Ok(Some((revision, scene)))
+    }
+
+    pub(crate) fn create_closed_block(
         &self,
         document: i64,
         key: &str,
-        body: &str,
+        input: ClosedBlockInput<'_>,
     ) -> TextBlockResult<i64> {
-        let digest: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+        let payload = match input {
+            ClosedBlockInput::Text(text) => text.as_bytes(),
+            // Existing receipts hash text verbatim; a non-UTF-8 prefix gives
+            // Whiteboards a distinct payload without invalidating those receipts.
+            ClosedBlockInput::Whiteboard => b"\xffwhiteboard",
+        };
+        let digest: [u8; 32] = Sha256::digest(payload).into();
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let receipt = transaction
@@ -494,10 +541,22 @@ impl Store {
         if open {
             return Ok(Err(TextBlockError::OpenDocument));
         }
+        let (kind, body, syntax) = match input {
+            ClosedBlockInput::Text(text) => (
+                BlockKind::Text,
+                Cow::Borrowed(text),
+                crate::language::detect_syntax(text).id,
+            ),
+            ClosedBlockInput::Whiteboard => (
+                BlockKind::Whiteboard,
+                Cow::Owned(serde_json::to_string(&Scene::default())?),
+                crate::language::PLAIN_TEXT_ID,
+            ),
+        };
         transaction.execute(
-            "INSERT INTO blocks (document_id, position, body, syntax)
-             SELECT ?1, COALESCE(MAX(position) + 1, 0), ?2, ?3 FROM blocks WHERE document_id = ?1",
-            params![document_id, body, crate::language::detect_syntax(body).id],
+            "INSERT INTO blocks (document_id, position, kind, body, syntax)
+             SELECT ?1, COALESCE(MAX(position) + 1, 0), ?2, ?3, ?4 FROM blocks WHERE document_id = ?1",
+            params![document_id, kind.storage_key(), body.as_ref(), syntax],
         )?;
         let public_id: i64 = transaction.query_row(
             "SELECT public_id FROM block_identities WHERE block_id = last_insert_rowid()",
@@ -1143,45 +1202,42 @@ fn load_whiteboard_scene(
     let scene: Scene = serde_json::from_str(metadata)?;
     if let Some(cached_elements) = cached_elements {
         return Ok((
-            serialize_scene_with_elements(&scene.camera, cached_elements)?,
+            serialize_scene_with_elements(&scene, cached_elements)?,
             cached_elements.to_vec(),
         ));
     }
 
-    let elements = {
-        let mut statement = connection.prepare(
-            "SELECT element_json
-             FROM whiteboard_elements
-             WHERE block_id = ?1
-             ORDER BY position",
-        )?;
-        statement
-            .query_map([block_id], |row| row.get::<_, String>(0))?
-            .map(|element_json| {
-                element_json
-                    .map_err(StoreError::from)
-                    .and_then(|element_json| Ok(Arc::new(serde_json::from_str(&element_json)?)))
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?
-    };
+    let elements = read_scene_elements(connection, block_id, Arc::new)?;
     if elements.is_empty() {
         return Ok((metadata.to_owned(), elements));
     }
 
-    Ok((
-        serialize_scene_with_elements(&scene.camera, &elements)?,
-        elements,
-    ))
+    Ok((serialize_scene_with_elements(&scene, &elements)?, elements))
 }
 
 fn serialize_scene_with_elements(
-    camera: &Camera,
+    scene: &Scene,
     elements: &[Arc<Element>],
 ) -> Result<String, serde_json::Error> {
     serde_json::to_string(&PersistedSceneRef {
-        camera,
+        camera: &scene.camera,
+        next_element_id: scene.next_element_id,
         elements: elements.iter().map(Arc::as_ref).collect(),
     })
+}
+
+fn read_scene_elements<T>(
+    connection: &Connection,
+    block_id: i64,
+    map: impl Fn(Element) -> T,
+) -> Result<Vec<T>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT element_json FROM whiteboard_elements WHERE block_id = ?1 ORDER BY position",
+    )?;
+    statement
+        .query_map([block_id], |row| row.get::<_, String>(0))?
+        .map(|element_json| Ok(map(serde_json::from_str(&element_json?)?)))
+        .collect()
 }
 
 fn insert_block(
@@ -1550,7 +1606,7 @@ mod tests {
         }])?;
         store.close_document(1)?;
         let created = store
-            .create_text_block(1, "insert", "from CLI")?
+            .create_closed_block(1, "insert", ClosedBlockInput::Text("from CLI"))?
             .map_err(|_| anyhow::anyhow!("closed document rejected the Block"))?;
         store.save_snapshot(1, vec![Block::empty_text()], 1, queued)?;
         assert_eq!(
@@ -1574,12 +1630,20 @@ mod tests {
         };
         let body = "private content";
         let created = store
-            .create_text_block(document.public_id, "text-fixture", body)?
+            .create_closed_block(
+                document.public_id,
+                "text-fixture",
+                ClosedBlockInput::Text(body),
+            )?
             .map_err(|_| anyhow::anyhow!("text creation failed"))?;
         store.delete_document(document.id)?;
         assert!(store.get_text_block(document.public_id, created)?.is_none());
         let replay = store
-            .create_text_block(document.public_id, "text-fixture", body)?
+            .create_closed_block(
+                document.public_id,
+                "text-fixture",
+                ClosedBlockInput::Text(body),
+            )?
             .map_err(|_| anyhow::anyhow!("creation receipt was lost on delete"))?;
         assert_eq!(replay, created);
         let digest: Vec<u8> = store.connect()?.query_row(
@@ -1868,25 +1932,29 @@ mod tests {
     }
 
     #[test]
-    fn save_should_round_trip_whiteboard_blocks() {
+    fn save_should_round_trip_whiteboard_blocks() -> anyhow::Result<()> {
         let store = temporary_store();
         let blocks = vec![Block {
             id: None,
             kind: BlockKind::Whiteboard,
-            body: r#"{"camera":{"x":4.0,"y":8.0,"zoom":1.5},"elements":[]}"#.to_owned(),
+            body: r#"{"camera":{"x":4.0,"y":8.0,"zoom":1.5},"elements":[],"next_element_id":18}"#
+                .to_owned(),
             syntax: "text".to_owned(),
             syntax_manually_selected: false,
         }];
 
-        let saved = store
-            .save(blocks)
-            .unwrap_or_else(|error| panic!("whiteboard should save: {error}"));
-        let loaded = store
-            .load()
-            .unwrap_or_else(|error| panic!("whiteboard should load: {error}"));
-
-        assert_eq!(loaded, saved);
+        let saved = store.save(blocks)?;
+        let loaded = store.load()?;
+        let scene: Scene = serde_json::from_str(&loaded[0].body)?;
+        assert_eq!(loaded[0].id, saved[0].id);
+        assert_eq!(loaded[0].kind, BlockKind::Whiteboard);
+        assert_eq!(scene.camera.x, 4.0);
+        assert_eq!(scene.camera.y, 8.0);
+        assert_eq!(scene.camera.zoom, 1.5);
+        assert!(scene.elements.is_empty());
+        assert_eq!(scene.next_element_id, 18);
         let _ = fs::remove_file(store.path());
+        Ok(())
     }
 
     fn whiteboard_with_two_elements(first_x: f32) -> String {

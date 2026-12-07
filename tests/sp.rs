@@ -392,3 +392,110 @@ fn tab_lifecycle_keeps_identity_and_text_across_independent_invocations() -> any
     );
     Ok(())
 }
+
+#[test]
+fn closed_whiteboard_inspection_scopes_pages_and_stable_ids() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let run = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        anyhow::ensure!(output.status.success(), "{:?}", output.stderr);
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let doc = run(&["doc", "create", "--idempotency-key", "whiteboard-doc"])?;
+    let doc = doc["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+    let create = [
+        "block",
+        "create",
+        "--kind",
+        "whiteboard",
+        "--doc",
+        doc,
+        "--idempotency-key",
+        "empty-whiteboard",
+    ];
+    let receipt = run(&create)?;
+    assert_eq!(run(&create)?, receipt);
+    let board = receipt["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing Whiteboard ID"))?;
+    let overview = ["whiteboard", "overview", "--doc", doc, board];
+    assert_eq!(run(&overview)?["whiteboard"]["count"], 0);
+
+    let db = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
+    let connection = rusqlite::Connection::open(db)?;
+    let id: i64 = connection.query_row(
+        "SELECT id FROM blocks WHERE kind = 'whiteboard'",
+        [],
+        |row| row.get(0),
+    )?;
+    for (i, x) in [10, 30, 400].into_iter().enumerate() {
+        let kind = serde_json::json!({"rect": {"x":x, "y":10, "w":10, "h":10, "width":1}});
+        let element = serde_json::json!({"id":i, "kind":kind, "label":format!("Box {i}")});
+        connection.execute(
+            "INSERT INTO whiteboard_elements (block_id, element_id, position, element_json) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, i.to_string(), i, element.to_string()],
+        )?;
+    }
+    assert_eq!(run(&overview)?["whiteboard"]["counts"]["rect"], 3);
+    let base = [
+        "whiteboard",
+        "inspect",
+        "--doc",
+        doc,
+        board,
+        "--bounds",
+        "0,0,80,80",
+        "--limit",
+        "1",
+    ];
+    let first = run(&base)?;
+    assert_eq!(first["whiteboard"]["elements"][0]["id"], "el_0");
+    assert_eq!(first["whiteboard"]["truncated"], true);
+    let cursor = first["whiteboard"]["next_cursor"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("expected second page"))?;
+    let page = [base.as_slice(), &["--cursor", cursor]].concat();
+    let second = run(&page)?;
+    assert_eq!(second["whiteboard"]["elements"][0]["id"], "el_1");
+    assert_eq!(second["whiteboard"]["truncated"], false);
+    let resolve = run(&[
+        "whiteboard",
+        "inspect",
+        "--doc",
+        doc,
+        board,
+        "--element",
+        "el_1",
+    ])?;
+    assert_eq!(
+        resolve["whiteboard"]["element"]["bounds"],
+        serde_json::json!([30.0, 10.0, 10.0, 10.0])
+    );
+
+    connection.execute(
+        "DELETE FROM whiteboard_elements WHERE block_id = ?1 AND element_id = '0'",
+        [id],
+    )?;
+    let stale = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+        .env("HOME", home.path())
+        .arg("--scratchpad-cli")
+        .args(page)
+        .arg("--json")
+        .output()?;
+    assert!(!stale.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&stale.stderr)?["error"]["code"],
+        "conflict"
+    );
+    assert_eq!(run(&["doc", "get", doc])?["document"]["open"], false);
+    Ok(())
+}

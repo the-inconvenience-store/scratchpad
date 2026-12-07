@@ -16,6 +16,7 @@ use gpui::{Context, Window};
 use crate::{
     app::Scratchpad,
     language::{detect_syntax, syntax_for_path},
+    whiteboard_cli::{WhiteboardRequest, parse_inspection},
     workspace::{
         DocumentCommand, DocumentQuery, DocumentResponse, DocumentResult, DocumentSummary,
         DocumentTab, DocumentWrite, TEXT_LIMIT, TabAction, TextBlockCommand, Workspace,
@@ -47,6 +48,7 @@ Usage: sp
        sp doc create --idempotency-key <key> [--title <title>] [--json]
        sp doc --help
        sp block --help
+       sp whiteboard --help
 
 With no arguments, open Scratchpad. With files, import them into the active document.
 
@@ -75,6 +77,15 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
                 ) =>
         {
             return run_blocks(&args[1..]);
+        }
+        [arg, command, ..]
+            if arg == "whiteboard"
+                && matches!(
+                    command.to_str(),
+                    Some("overview" | "inspect" | "--help" | "-h")
+                ) =>
+        {
+            return run_whiteboards(&args[1..]);
         }
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
@@ -193,10 +204,11 @@ fn execute_command(command: Option<DocumentCommand>, usage: &str) -> DocumentRes
 fn run_blocks(args: &[OsString]) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp block create --doc <id> --idempotency-key <key> (--stdin | --file <path>) [--json]
+       sp block create --kind whiteboard --doc <id> --idempotency-key <key> [--json]
        sp block get --doc <id> <block> [--raw | --json]
        sp block update --doc <id> <block> --if-revision <revision> --idempotency-key <key> (--stdin | --file <path>) [--json]
 
-Create appends a text Block to a closed document without changing the active tab.
+Create appends a Block to a closed document without changing the active tab. Whiteboards start empty.
 Get reads live text in the active document. Raw output includes no extra newline.
 Get with --json settles pending editor changes to include their revision. Update requires that revision.
 Text input is UTF-8, at most 1 MiB, and cannot contain the reserved Block separator (U+2063).
@@ -208,14 +220,14 @@ Example: printf 'first line\\n' | sp block create --doc doc_2 --idempotency-key 
     }
     let json = args.iter().any(|arg| arg == "--json");
     let response = match parse_block(args) {
-        Ok(Some(command)) => execute_command(Some(DocumentCommand::TextBlock(command)), USAGE),
+        Ok(Some(command)) => execute_command(Some(command), USAGE),
         Ok(None) => DocumentResponse::error("invalid_input", USAGE),
         Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
     };
     output_response(response, json)
 }
 
-fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
+fn parse_block(args: &[OsString]) -> Result<Option<DocumentCommand>> {
     let [command, options @ ..] = args else {
         return Ok(None);
     };
@@ -227,6 +239,7 @@ fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
     }
     let (mut document, mut key, mut input, mut block) = (None, None, None, None);
     let mut revision = None;
+    let mut kind = None;
     let (mut json, mut raw) = (false, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
@@ -239,6 +252,12 @@ fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
                 if document.is_none() {
                     return Ok(None);
                 }
+            }
+            Some("--kind") if create && kind.is_none() => {
+                kind = match options.next().and_then(|arg| arg.to_str()) {
+                    value @ Some("text" | "whiteboard") => value,
+                    _ => return Ok(None),
+                };
             }
             Some("--if-revision") if update && revision.is_none() => {
                 revision = options
@@ -273,6 +292,17 @@ fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
             _ => return Ok(None),
         }
     }
+    if kind == Some("whiteboard") {
+        return Ok(match (document, key, input) {
+            (Some(document), Some(key), None) => Some(DocumentCommand::Whiteboard(
+                WhiteboardRequest::CreateWhiteboard {
+                    document: document.to_owned(),
+                    key: key.to_owned(),
+                },
+            )),
+            _ => None,
+        });
+    }
     Ok(match (document, key, input, block.zip(revision), block) {
         (Some(document), Some(key), Some(input), update, _) if create || update.is_some() => {
             fn read_body(source: impl io::Read) -> Result<String> {
@@ -287,29 +317,53 @@ fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
                 }
                 None => read_body(io::stdin().lock())?,
             };
-            Some(if let Some((block, revision)) = update {
-                TextBlockCommand::Update {
-                    document: document.to_owned(),
-                    block: block.to_owned(),
-                    revision: revision.to_owned(),
-                    key: key.to_owned(),
-                    body,
-                }
-            } else {
-                TextBlockCommand::Create {
-                    document: document.to_owned(),
-                    key: key.to_owned(),
-                    body,
-                }
-            })
+            Some(DocumentCommand::TextBlock(
+                if let Some((block, revision)) = update {
+                    TextBlockCommand::Update {
+                        document: document.to_owned(),
+                        block: block.to_owned(),
+                        revision: revision.to_owned(),
+                        key: key.to_owned(),
+                        body,
+                    }
+                } else {
+                    TextBlockCommand::Create {
+                        document: document.to_owned(),
+                        key: key.to_owned(),
+                        body,
+                    }
+                },
+            ))
         }
-        (Some(document), None, None, None, Some(block)) if !writes => Some(TextBlockCommand::Get {
-            document: document.to_owned(),
-            block: block.to_owned(),
-            with_revision: json,
-        }),
+        (Some(document), None, None, None, Some(block)) if !writes => {
+            Some(DocumentCommand::TextBlock(TextBlockCommand::Get {
+                document: document.to_owned(),
+                block: block.to_owned(),
+                with_revision: json,
+            }))
+        }
         _ => None,
     })
+}
+
+fn run_whiteboards(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp whiteboard overview --doc <id> <board> [--json]
+       sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--json]
+       sp whiteboard inspect --doc <id> <board> --element <id> [--json]
+
+Read committed Whiteboard content in world coordinates without moving the viewport.
+An element ID is scoped to its Whiteboard. To continue a region read, reuse the same bounds and pass next_cursor.
+
+Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let command = parse_inspection(args).map(DocumentCommand::Whiteboard);
+    output_response(execute_command(command, USAGE), json)
 }
 
 fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
@@ -339,6 +393,10 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
             DocumentResult::BlockCreated { block } => writeln!(stdout, "{block}")?,
             DocumentResult::BlockUpdated { block, revision } => {
                 writeln!(stdout, "{block}\t{revision}")?
+            }
+            DocumentResult::Whiteboard { whiteboard } => {
+                serde_json::to_writer_pretty(&mut stdout, &whiteboard)?;
+                writeln!(stdout)?;
             }
             DocumentResult::Error { .. } => {}
         }

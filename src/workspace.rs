@@ -22,7 +22,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     documents::Document,
-    store::{DocumentCreation, Store, StoreError, TextBlockError, TextBlockUpdate},
+    store::{
+        ClosedBlockInput, DocumentCreation, Store, StoreError, TextBlockError, TextBlockUpdate,
+    },
+    whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -163,7 +166,7 @@ impl TextBlockCommand {
     ) -> Result<(DocumentResponse, Option<TextBlockChange>)> {
         let response = |response| Ok((response, None));
         let invalid = |message| response(DocumentResponse::error("invalid_input", message));
-        let result = match self {
+        match self {
             Self::Get {
                 document,
                 block,
@@ -183,26 +186,14 @@ impl TextBlockCommand {
                                 with_revision.then(|| format_revision(document, snapshot.revision)),
                             )
                         });
-                return response(text_block_response(block, body, revision));
+                response(text_block_response(block, body, revision))
             }
             Self::Create {
                 document,
                 key,
                 body,
-            } => {
-                let Some(document) = parse_id(&document, "doc_") else {
-                    return invalid("provide a document ID");
-                };
-                if let Some(message) = validate_text_mutation(&key, &body) {
-                    return invalid(message);
-                }
-                match store.create_text_block(document, &key, &body)? {
-                    Ok(id) => DocumentResult::BlockCreated {
-                        block: format!("blk_{id}"),
-                    },
-                    Err(error) => return response(text_error(error, document, None)),
-                }
-            }
+            } => create_closed_block(store, &document, &key, ClosedBlockInput::Text(&body))
+                .map(|response| (response, None)),
             Self::Update {
                 document,
                 block,
@@ -216,22 +207,44 @@ impl TextBlockCommand {
                 };
                 let document = request.document;
                 match store.update_text_block(request)? {
-                    Ok(commit) => {
-                        return Ok((
-                            update_receipt(block, document, commit.revision),
-                            commit.changed.map(|(row, syntax)| TextBlockChange {
-                                row,
-                                syntax,
-                                body,
-                            }),
-                        ));
-                    }
-                    Err(error) => return response(text_error(error, document, Some(block))),
+                    Ok(commit) => Ok((
+                        update_receipt(block, document, commit.revision),
+                        commit
+                            .changed
+                            .map(|(row, syntax)| TextBlockChange { row, syntax, body }),
+                    )),
+                    Err(error) => response(text_error(error, document, Some(block))),
                 }
             }
-        };
-        response(DocumentResponse::new(result))
+        }
     }
+}
+
+pub(crate) fn create_closed_block(
+    store: &Store,
+    document: &str,
+    key: &str,
+    input: ClosedBlockInput<'_>,
+) -> Result<DocumentResponse> {
+    let Some(document) = parse_id(document, "doc_") else {
+        return Ok(DocumentResponse::error(
+            "invalid_input",
+            "provide a document ID",
+        ));
+    };
+    let body = match input {
+        ClosedBlockInput::Text(body) => body,
+        ClosedBlockInput::Whiteboard => "",
+    };
+    if let Some(message) = validate_text_mutation(key, body) {
+        return Ok(DocumentResponse::error("invalid_input", message));
+    }
+    Ok(match store.create_closed_block(document, key, input)? {
+        Ok(id) => DocumentResponse::new(DocumentResult::BlockCreated {
+            block: format!("blk_{id}"),
+        }),
+        Err(error) => text_error(error, document, None),
+    })
 }
 
 fn text_block_response(
@@ -323,7 +336,7 @@ fn text_error(error: TextBlockError, document: i64, block: Option<String>) -> Do
     }
 }
 
-fn format_revision(document: i64, revision: i64) -> String {
+pub(crate) fn format_revision(document: i64, revision: i64) -> String {
     format!("rev_{document}_{revision}")
 }
 
@@ -333,7 +346,7 @@ fn parse_revision(value: &str, document: i64) -> Option<i64> {
     parse_id(revision, "")
 }
 
-fn parse_id(value: &str, prefix: &str) -> Option<i64> {
+pub(crate) fn parse_id(value: &str, prefix: &str) -> Option<i64> {
     let id: i64 = value.strip_prefix(prefix)?.parse().ok()?;
     (id > 0).then_some(id)
 }
@@ -345,6 +358,7 @@ pub(crate) enum DocumentCommand {
     Write(DocumentWrite),
     TextBlock(TextBlockCommand),
     Tab(DocumentTab),
+    Whiteboard(WhiteboardRequest),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -468,6 +482,9 @@ pub(crate) enum DocumentResult {
     BlockCreated {
         block: String,
     },
+    Whiteboard {
+        whiteboard: WhiteboardReport,
+    },
     Error {
         error: QueryError,
     },
@@ -494,7 +511,7 @@ pub(crate) struct QueryError {
 }
 
 impl DocumentResponse {
-    fn new(result: DocumentResult) -> Self {
+    pub(crate) fn new(result: DocumentResult) -> Self {
         Self {
             version: VERSION,
             result,
@@ -691,6 +708,7 @@ impl Workspace {
                     }
                     DocumentCommand::TextBlock(command) => command.execute_stored(&store),
                     DocumentCommand::Tab(command) => command.execute_stored(&store),
+                    DocumentCommand::Whiteboard(command) => command.execute(&store),
                 }
             }
             WorkspaceAccess::Occupied(file) => {
@@ -787,6 +805,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         | DocumentCommand::TextBlock(
             TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. },
         ) => Some("retry with the original idempotency key"),
+        DocumentCommand::Whiteboard(command) if command.is_write() => {
+            Some("retry with the original idempotency key")
+        }
         DocumentCommand::Tab(_) => {
             Some("inspect the current state with sp doc get before retrying")
         }
