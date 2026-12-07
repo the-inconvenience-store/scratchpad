@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{whiteboard_watch::BoardChange, workspace::VERSION};
@@ -8,7 +9,7 @@ const QUIET: i64 = 1500;
 const MAX_WAIT: i64 = 8000;
 const MAX_ELEMENTS: usize = 64;
 
-#[derive(Serialize)]
+#[derive(JsonSchema, Serialize)]
 pub(crate) struct WhiteboardDigest {
     version: u32,
     #[serde(rename = "type")]
@@ -22,13 +23,13 @@ pub(crate) struct WhiteboardDigest {
     affected: DigestEffects,
 }
 
-#[derive(Serialize)]
+#[derive(JsonSchema, Serialize)]
 struct DigestEffects {
     elements: Vec<DigestElement>,
     truncated: bool,
 }
 
-#[derive(Serialize)]
+#[derive(JsonSchema, Serialize)]
 struct DigestElement {
     element: String,
     before: Option<[f32; 4]>,

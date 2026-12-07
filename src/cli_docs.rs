@@ -13,6 +13,7 @@ use crate::{
     cli::capture_help,
     collaboration::SuggestionReceipt,
     whiteboard_apply::{ApplyReply, WhiteboardPatch},
+    whiteboard_digest::WhiteboardDigest,
     workspace::{BlockUpdateReceipt, QueryFailure, TextBlockRead, VERSION, WireResponse},
 };
 
@@ -96,6 +97,11 @@ commands! {
     "whiteboard session request": Approval, Json, "sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --agent 'Diagram reviewer' --mode suggest --minutes 30 --json";
     "whiteboard session status": Read, Json, "sp whiteboard session status \"$session\" --json";
     "whiteboard watch": Stream, Ndjson, "sp whiteboard watch --doc doc_2 blk_1 --ndjson";
+    "skills list": Offline, Json, "sp skills list --json";
+    "skills show": Offline, Json, "sp skills show whiteboard-collab";
+    "skills install": File, Json, "sp skills install whiteboard-collab --client claude-code --scope user";
+    "skills update": File, Json, "sp skills update whiteboard-collab --client claude-code --scope user";
+    "skills uninstall": File, Json, "sp skills uninstall whiteboard-collab --client claude-code --scope user";
     "search": Read, Json, "sp search 'release notes' --limit 10 --json";
     "syntax detect": Read, Json, "sp syntax detect --doc doc_2 blk_3 --json";
     "calculate": Read, Json, "sp calculate --doc doc_2 blk_3 --json";
@@ -205,6 +211,9 @@ impl Command {
         }
         if self.response.is_some() {
             schemas.insert("response", self.schema_id("response"));
+        }
+        if self.path == "whiteboard watch" {
+            schemas.insert("event", self.schema_id("event"));
         }
         if matches!(
             self.path,
@@ -318,6 +327,9 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                     Some(("request", schema_for!(WhiteboardPatch)))
                 }
                 Some("response") => command.response.map(|source| ("response", source())),
+                Some("event") if command.path == "whiteboard watch" => {
+                    Some(("event", schema_for!(WhiteboardDigest)))
+                }
                 Some("error") if command.output.has_error_schema() => {
                     Some(("error", schema::<QueryFailure>()))
                 }

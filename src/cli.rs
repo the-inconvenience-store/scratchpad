@@ -62,6 +62,7 @@ Usage: sp
        sp doc --help
        sp block --help
        sp whiteboard --help
+       sp skills --help
        sp search <query> [--doc <id>] [--limit <n>] [--json]
        sp syntax detect --doc <id> <block> [--json]
        sp calculate --doc <id> <block> [--json]
@@ -120,6 +121,9 @@ fn run_with_help(args: &[OsString], help: &mut dyn Write, capture: bool) -> Resu
         }
         [arg, rest @ ..] if arg == "docs" && !files_only() => {
             return crate::cli_docs::run(rest, help);
+        }
+        [arg, rest @ ..] if arg == "skills" && !files_only() => {
+            return crate::skills_cli::run(rest, help);
         }
         [arg, rest @ ..] if arg == "doc" && !rest.is_empty() => return run_documents(rest, help),
         [arg, command, ..] if arg == "block" && crate::cli_docs::accepts(arg, command) => {
@@ -918,11 +922,12 @@ Example: sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --
 
 fn run_whiteboard_watch(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
-Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] [--session <token>] --ndjson
+Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] [--session <token>] --ndjson [--monitor]
 
 Stream committed edits without moving the viewport or invoking an agent. Stop with Ctrl-C.
 Session watches emit digests of settled human edits after 1.5 s of quiet, or 8 s during continuous edits.
 The ready line provides a baseline; checkpoint a line's cursor only after handling that line.
+For Claude Code Monitor, add --monitor with --session and --since to suppress the ready line. The feed emits settled human digests; errors end the watch. See sp docs whiteboard watch --schema event.
 If a cursor expires, inspect the Whiteboard again and resume from that result's watch_cursor.
 
 Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
@@ -940,10 +945,12 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
         let mut ndjson = false;
         let mut since = None;
         let mut session = None;
+        let mut monitor = false;
         let mut options = options.iter();
         while let Some(option) = options.next() {
             match option.to_str()? {
                 "--ndjson" if !ndjson => ndjson = true,
+                "--monitor" if !monitor => monitor = true,
                 "--since" if since.is_none() => since = Some(options.next()?.to_str()?.to_owned()),
                 "--session" if session.is_none() => {
                     session = Some(options.next()?.to_str()?.to_owned())
@@ -951,14 +958,15 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 _ => return None,
             }
         }
-        ndjson.then_some((
+        (ndjson && (!monitor || (since.is_some() && session.is_some()))).then_some((
             document.to_str()?.to_owned(),
             board.to_str()?.to_owned(),
             since,
             session,
+            monitor,
         ))
     };
-    let Some((document, board, mut since, session)) = parse() else {
+    let Some((document, board, mut since, session, monitor)) = parse() else {
         return output_response(DocumentResponse::error("invalid_input", USAGE), true);
     };
     let workspace = match Workspace::discover() {
@@ -1010,7 +1018,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 );
             }
         };
-        if !started {
+        if !started && !monitor {
             let ready = serde_json::json!({
                 "version": VERSION,
                 "type": "ready",
@@ -1022,8 +1030,8 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
             if !write_ndjson(&mut stdout, &ready)? {
                 return Ok(ExitCode::SUCCESS);
             }
-            started = true;
         }
+        started = true;
         #[derive(serde::Serialize)]
         struct ChangeLine<'a> {
             version: u32,

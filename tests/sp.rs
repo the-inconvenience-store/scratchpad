@@ -714,6 +714,66 @@ fn whiteboard_render_captures_known_world_coordinates_and_refuses_stale_output()
 }
 
 #[test]
+fn skill_install_is_offline_repeatable_and_preserves_local_edits() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .current_dir(home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .output()
+    };
+    let listed = run(&["docs", "skills", "--json"])?;
+    assert!(listed.status.success());
+    let action = |verb| {
+        run(&[
+            "skills",
+            verb,
+            "whiteboard-collab",
+            "--client",
+            "claude-code",
+            "--scope",
+            "user",
+            "--json",
+        ])
+    };
+    let installed = action("install")?;
+    anyhow::ensure!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let entry = home
+        .path()
+        .join(".claude/skills/whiteboard-collab/SKILL.md");
+    let original = std::fs::read_to_string(&entry)?;
+    assert!(original.contains("disable-model-invocation: true"));
+    assert!(original.contains("Monitor"));
+    let repeated = action("install")?;
+    assert!(repeated.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&repeated.stdout)?["skill"]["status"],
+        "unchanged"
+    );
+    assert!(
+        !home.path().join("Library").exists(),
+        "install initialized the workspace"
+    );
+    std::fs::write(&entry, "a locally edited skill")?;
+    for verb in ["update", "uninstall"] {
+        let result = action(verb)?;
+        assert!(!result.status.success());
+        assert_eq!(std::fs::read_to_string(&entry)?, "a locally edited skill");
+    }
+    std::fs::write(&entry, original)?;
+    assert!(action("uninstall")?.status.success());
+    assert!(!entry.exists());
+    Ok(())
+}
+
+#[test]
 fn suggestion_submission_requires_a_running_authorized_workspace() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let sp = |args: &[&str]| {

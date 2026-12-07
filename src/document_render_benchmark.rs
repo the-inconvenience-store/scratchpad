@@ -20,6 +20,7 @@ mod model;
 mod preferences_cli;
 mod search_cli;
 mod settings;
+mod skills_cli;
 mod spellcheck;
 mod store;
 mod theme_preferences;
