@@ -10,7 +10,7 @@ use schemars::{JsonSchema, Schema, schema_for};
 use serde::Serialize;
 
 use crate::{
-    block_structure::{BlockCatalog, BlockSplit},
+    block_structure::{BlockCatalog, BlockMoveReceipts, BlockSplit},
     cli::capture_help,
     collaboration::SuggestionReceipt,
     whiteboard_apply::{ApplyReply, Diagram, WhiteboardPatch},
@@ -92,7 +92,7 @@ commands! {
     "block list": Read, Json, "sp block list --doc doc_2 --json" => BlockCatalog;
     "block delete": Write, Json, "sp block delete --doc doc_2 blk_3 --dry-run --json";
     "block split": Write, Json, "sp block split --doc doc_2 blk_3 --at-byte 12 --if-revision rev_2_5 --idempotency-key split-01 --json" => BlockSplit;
-    "block move": Write, Json, "sp block move --doc doc_2 blk_3 --after blk_4 --if-revision rev_2_5 --idempotency-key move-01 --json" => BlockUpdateReceipt;
+    "block move": Write, Json, "sp block move --doc doc_2 blk_3 --to-doc doc_4 --if-revision rev_2_5 --if-destination-revision rev_4_3 --idempotency-key move-01 --json" => BlockMoveReceipts;
     "block get": Read, Json, "sp block get --doc doc_2 blk_3 --json" => TextBlockRead;
     "block update": Write, Json, "sp block update --doc doc_2 blk_3 --if-revision rev_2_5 --idempotency-key draft-update --file revised.txt --json" => BlockUpdateReceipt;
     "whiteboard overview": Read, Json, "sp whiteboard overview --doc doc_2 blk_1 --json";
@@ -207,6 +207,7 @@ impl Command {
         let requirements = [
             "--confirm",
             "--if-revision",
+            "--if-destination-revision",
             "--idempotency-key",
             "--session",
         ]

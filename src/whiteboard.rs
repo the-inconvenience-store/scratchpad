@@ -327,6 +327,25 @@ pub(crate) fn style_from_theme(theme: &Theme) -> WhiteboardStyle {
 impl Scratchpad {
     pub(crate) fn rebuild_whiteboards(&mut self, cx: &mut Context<Self>) {
         self.selected_whiteboard = None;
+        self.whiteboards.clear();
+        self.whiteboard_thumbnails.clear();
+        self.whiteboards.resize_with(self.blocks.len(), || None);
+        self.whiteboard_thumbnails
+            .resize_with(self.blocks.len(), || None);
+        self.mount_whiteboard_slots(0..self.blocks.len(), cx);
+    }
+
+    pub(crate) fn mount_whiteboard_slots(
+        &mut self,
+        slots: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocks[slots.clone()]
+            .iter()
+            .all(|block| block.kind != BlockKind::Whiteboard)
+        {
+            return;
+        }
         let parent = cx.entity().downgrade();
         let style = self.whiteboard_style_fn();
         let preview_size = self.whiteboard_preview_size();
@@ -338,13 +357,10 @@ impl Scratchpad {
                 .keybinding(BindingId::Whiteboard(WhiteboardBinding::Pan)),
         )
         .ok();
-        self.whiteboards.clear();
-        self.whiteboard_thumbnails.clear();
 
-        for block in &self.blocks {
+        for index in slots {
+            let block = &self.blocks[index];
             if block.kind != BlockKind::Whiteboard {
-                self.whiteboards.push(None);
-                self.whiteboard_thumbnails.push(None);
                 continue;
             }
 
@@ -488,8 +504,8 @@ impl Scratchpad {
                 }));
                 thumbnail
             });
-            self.whiteboards.push(Some(board));
-            self.whiteboard_thumbnails.push(Some(thumbnail));
+            self.whiteboards[index] = Some(board);
+            self.whiteboard_thumbnails[index] = Some(thumbnail);
         }
     }
 

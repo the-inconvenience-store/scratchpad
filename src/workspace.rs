@@ -633,6 +633,7 @@ pub(crate) enum DocumentResult {
         document: DocumentSummary,
     },
     Text(TextBlockRead),
+    BlockTransferred(crate::block_structure::TransferReceipt),
     BlockSplit(crate::block_structure::BlockSplit),
     BlockUpdated(BlockUpdateReceipt),
     BlockCreated {
@@ -1013,7 +1014,7 @@ impl Workspace {
                     }
                     DocumentCommand::TextBlock(command) => command.execute_stored(&store),
                     DocumentCommand::BlockStructure(command) => match command.prepare() {
-                        Ok(request) => request.execute(&store).map(|(response, _)| response),
+                        Ok(request) => request.execute(&store, None).map(|(response, _)| response),
                         Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
                     },
                     DocumentCommand::Tab(command) => command.execute_stored(&store),

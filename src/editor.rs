@@ -141,12 +141,12 @@ impl Scratchpad {
             Err(error) => return DocumentResponse::error("workspace_error", format!("{error:#}")),
             Ok(None) => {}
         }
-        if let Some(document) = request.document_to_settle()
-            && let Some(error) = self.settle_content_read(|active| active == document, window, cx)
+        if let Some(error) =
+            self.settle_content_read(|active| request.settles_document(active), window, cx)
         {
             return error;
         }
-        match request.execute(&self.store) {
+        match request.execute(&self.store, Some(self.active_document_id)) {
             Ok((response, Some(change))) => {
                 self.publish_block_structure(change, window, cx);
                 response
@@ -166,6 +166,16 @@ impl Scratchpad {
             PublishedStructure::Delete { row } => {
                 self.collaboration.retire_board(row);
                 self.publish_block_deletion(row, window, cx);
+                cx.notify();
+                return;
+            }
+            PublishedStructure::Transfer { row, arrived } => {
+                self.collaboration.retire_board(row);
+                if let Some((index, block)) = arrived {
+                    self.publish_incoming_block(index, block, window, cx);
+                } else {
+                    self.publish_block_deletion(row, window, cx);
+                }
                 cx.notify();
                 return;
             }
@@ -222,7 +232,9 @@ impl Scratchpad {
                 relocate_block(&mut sources, index, destination);
                 (true, original, first, last)
             }
-            PublishedStructure::Delete { .. } => unreachable!("deletion published above"),
+            PublishedStructure::Delete { .. } | PublishedStructure::Transfer { .. } => {
+                unreachable!("published above")
+            }
         };
         let text = encode_for_editor(&self.blocks, self.whiteboard_rows);
         let new_layouts = layouts(&text);
@@ -239,36 +251,102 @@ impl Scratchpad {
         if reordered {
             pieces.sort_unstable_by_key(|(source, _)| source.start);
         }
-        self.editor_document = self.editor.update(cx, |editor, cx| {
-            let selected = editor.selected_range();
-            let cursor = editor.cursor();
-            let (start_piece, start) = relocate_offset(&pieces, selected.start);
-            let (end_piece, end) = relocate_offset(&pieces, selected.end);
-            let (base_source, base_target) = &pieces[start_piece];
-            let contiguous = pieces[start_piece..=end_piece]
+        self.block_layouts = new_layouts;
+        self.publish_mapped_layout(original, &text[replacement], &pieces, reordered, window, cx);
+    }
+
+    fn publish_incoming_block(
+        &mut self,
+        index: usize,
+        block: Block,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = self.blocks.len() == 1 && self.blocks[0].id.is_none();
+        let mut sources = if placeholder {
+            self.blocks.clear();
+            self.syntax_styles.clear();
+            self.whiteboards.clear();
+            self.whiteboard_thumbnails.clear();
+            Vec::new()
+        } else {
+            self.block_layouts
                 .iter()
-                .all(|(source, target)| target + base_source.start == base_target + source.start);
-            let selection = if reordered && !contiguous {
-                let (_, at) = relocate_offset(&pieces, cursor);
-                at..at
-            } else if cursor == selected.start {
-                end..start
+                .map(|layout| Some(layout.range.clone()))
+                .collect::<Vec<_>>()
+        };
+        let at = self
+            .block_layouts
+            .get(index)
+            .map_or(self.editor_document.len(), |layout| layout.range.start);
+        let original = if placeholder {
+            0..self.editor_document.len()
+        } else {
+            at..at
+        };
+        self.syntax_styles
+            .insert(index, Self::build_block_syntax_styles(&block, cx));
+        self.blocks.insert(index, block);
+        self.whiteboards.insert(index, None);
+        self.whiteboard_thumbnails.insert(index, None);
+        self.mount_whiteboard_slots(index..index + 1, cx);
+        sources.insert(index, None);
+        let text = encode_for_editor(&self.blocks, self.whiteboard_rows);
+        let new_layouts = layouts(&text);
+        let replacement = if placeholder {
+            0..text.len()
+        } else if let Some(next) = new_layouts.get(index + 1) {
+            at..next.range.start
+        } else {
+            at..text.len()
+        };
+        let pieces = sources
+            .into_iter()
+            .zip(&new_layouts)
+            .filter_map(|(source, layout)| source.map(|source| (source, layout.range.start)))
+            .collect::<Vec<_>>();
+        self.block_layouts = new_layouts;
+        self.publish_mapped_layout(original, &text[replacement], &pieces, true, window, cx);
+    }
+
+    fn publish_mapped_layout(
+        &mut self,
+        original: Range<usize>,
+        replacement: &str,
+        pieces: &[(Range<usize>, usize)],
+        preserve_only_contiguous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor_document = self.editor.update(cx, |editor, cx| {
+            let selection = if pieces.is_empty() {
+                0..0
             } else {
-                start..end
+                let selected = editor.selected_range();
+                let cursor = editor.cursor();
+                let (start_piece, start) = relocate_offset(pieces, selected.start);
+                let (end_piece, end) = relocate_offset(pieces, selected.end);
+                let (base_source, base_target) = &pieces[start_piece];
+                let contiguous = pieces[start_piece..=end_piece]
+                    .iter()
+                    .all(|(source, target)| {
+                        target + base_source.start == base_target + source.start
+                    });
+                if preserve_only_contiguous && !contiguous {
+                    let (_, at) = relocate_offset(pieces, cursor);
+                    at..at
+                } else if cursor == selected.start {
+                    end..start
+                } else {
+                    start..end
+                }
             };
             let scroll = editor.scroll_offset();
-            editor.replace_layout_outside_history(
-                original,
-                &text[replacement],
-                &pieces,
-                window,
-                cx,
-            );
+            editor.replace_layout_outside_history(original, replacement, pieces, window, cx);
             editor.set_selected_range(selection, cx);
             editor.set_scroll_offset(scroll, cx);
             editor.value()
         });
-        self.block_layouts = new_layouts;
         self.pending_block_boundary_move = None;
         self.clear_calculations(cx);
         self.refresh_syntax_decorations(cx);

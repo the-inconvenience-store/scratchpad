@@ -398,6 +398,7 @@ Usage: sp block create --doc <id> --idempotency-key <key> (--stdin | --file <pat
        sp block delete --doc <id> <block> --confirm --if-revision <revision> --idempotency-key <key> [--json]
        sp block split --doc <id> <block> --at-byte <offset> --if-revision <revision> --idempotency-key <key> [--json]
        sp block move --doc <id> <block> (--before <neighbor> | --after <neighbor>) --if-revision <revision> --idempotency-key <key> [--json]
+       sp block move --doc <source> <block> --to-doc <destination> [--before <neighbor> | --after <neighbor>] --if-revision <source-revision> --if-destination-revision <destination-revision> --idempotency-key <key> [--json]
        sp block get --doc <id> <block> [--raw | --json]
        sp block update --doc <id> <block> --if-revision <revision> --idempotency-key <key> (--stdin | --file <path>) [--json]
 
@@ -405,7 +406,8 @@ Create appends a Block to a closed document without changing the active tab. Whi
 List returns persisted Blocks in document order, with their types and the document revision.
 Deletion is permanent. Preview the saved revision, then confirm with that revision. Pending editor edits may cause a conflict. Retry the same request with the original key.
 Split at a zero-based UTF-8 byte boundary (including either end). The first half keeps its ID; new_block identifies the second half.
-Move positions a Block beside another Block in the same document. Split and move use the revision from sp block list and do not change focus.
+Move positions a Block beside another Block in the same document. With --to-doc it keeps the ID and checks both document revisions; omit placement to append.
+Read revisions with sp block list. Split and move do not open tabs. Retry with the original key after an unknown outcome.
 Get reads live text in the active document. Raw output includes no extra newline.
 Get with --json settles pending editor changes to include their revision. Update requires that revision.
 Text input is UTF-8, at most 1 MiB, and cannot contain the reserved Block separator (U+2063).
@@ -1422,6 +1424,15 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
                 stdout,
                 "{}\t{}\t{}",
                 receipt.block, receipt.new_block, receipt.revision
+            )?,
+            DocumentResult::BlockTransferred(receipt) => writeln!(
+                stdout,
+                "{}\t{}\t{}\t{}\t{}",
+                receipt.block,
+                receipt.source,
+                receipt.destination,
+                receipt.source_revision,
+                receipt.destination_revision
             )?,
             DocumentResult::BlockCatalog(catalog) => {
                 for block in catalog.blocks {

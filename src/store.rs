@@ -20,7 +20,7 @@ use thiserror::Error;
 use crate::{
     block_structure::{
         Arrangement, BlockCatalog, BlockDeletion, BlockSplit, CatalogBlock, PublishedStructure,
-        Rearrangement, missing_block, missing_document,
+        Rearrangement, Transfer, TransferReceipt, missing_block, missing_document,
     },
     documents::Document,
     model::{Block, BlockKind},
@@ -916,6 +916,179 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok((response, change))
+    }
+
+    pub(crate) fn transfer_block(
+        &self,
+        request: Transfer<'_>,
+        active_row: Option<i64>,
+    ) -> Result<(DocumentResponse, Option<PublishedStructure>), StoreError> {
+        let fingerprint = request.fingerprint();
+        let Transfer {
+            source,
+            destination,
+            block,
+            key,
+            relative_to,
+        } = request;
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = lookup_block_structure_receipt(&transaction, key, &fingerprint)? {
+            return Ok((receipt, None));
+        }
+        let resolve = |document| {
+            transaction
+                .query_row(
+                    "SELECT di.document_id, v.revision FROM document_identities di
+             JOIN document_content_versions v ON v.document_id = di.document_id WHERE di.id = ?1",
+                    [document],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+        };
+        let Some((source_row, source_revision)) = resolve(source.document)? else {
+            return Ok((
+                DocumentResponse::error("not_found", "source document not found; see sp doc list"),
+                None,
+            ));
+        };
+        if source_revision != source.expected {
+            return Ok((
+                revision_conflict(
+                    source.document,
+                    Some(format!("blk_{block}")),
+                    source_revision,
+                    "read the current source revision with sp block list",
+                ),
+                None,
+            ));
+        }
+        let Some((destination_row, destination_revision)) = resolve(destination.document)? else {
+            return Ok((
+                DocumentResponse::error(
+                    "not_found",
+                    "destination document not found; see sp doc list",
+                ),
+                None,
+            ));
+        };
+        if destination_revision != destination.expected {
+            return Ok((
+                revision_conflict(
+                    destination.document,
+                    None,
+                    destination_revision,
+                    "read the current destination revision with sp block list",
+                ),
+                None,
+            ));
+        }
+        let Some(row) = transaction
+            .query_row(
+                "SELECT b.id FROM blocks b JOIN block_identities bi ON bi.block_id = b.id
+             WHERE b.document_id = ?1 AND bi.public_id = ?2",
+                params![source_row, block],
+                |record| record.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok((missing_block(), None));
+        };
+        let position = if let Some(relative) = relative_to {
+            let Some(neighbor_position) = transaction
+                .query_row(
+                    "SELECT b.position FROM blocks b JOIN block_identities bi ON bi.block_id = b.id
+                 WHERE b.document_id = ?1 AND bi.public_id = ?2",
+                    params![destination_row, relative.neighbor],
+                    |record| record.get::<_, i64>(0),
+                )
+                .optional()?
+            else {
+                return Ok((
+                    DocumentResponse::error(
+                        "not_found",
+                        "neighbor Block not found in the destination; see sp block list",
+                    ),
+                    None,
+                ));
+            };
+            let position = neighbor_position + i64::from(relative.after);
+            transaction.execute(
+                "UPDATE blocks SET position = -position - 1 WHERE document_id = ?1 AND position >= ?2",
+                params![destination_row,position],
+            )?;
+            transaction.execute(
+                "UPDATE blocks SET position = -position WHERE document_id = ?1 AND position < 0",
+                [destination_row],
+            )?;
+            position
+        } else {
+            transaction.query_row(
+                "SELECT coalesce(max(position) + 1, 0) FROM blocks WHERE document_id = ?1",
+                [destination_row],
+                |record| record.get(0),
+            )?
+        };
+        // Change the owning document in place. The row, public ID, native
+        // elements, allocator, and managed assets remain the same.
+        transaction.execute(
+            "UPDATE blocks SET document_id = ?1, position = ?2, updated_at = unixepoch() WHERE id = ?3",
+            params![destination_row,position,row],
+        )?;
+        transaction.execute(
+            "UPDATE documents SET updated_at = unixepoch() WHERE id IN (?1,?2)",
+            params![source_row, destination_row],
+        )?;
+        let arrived = if active_row == Some(destination_row) {
+            let index = transaction.query_row(
+                "SELECT count(*) FROM blocks WHERE document_id = ?1 AND position < ?2",
+                params![destination_row, position],
+                |record| record.get::<_, usize>(0),
+            )?;
+            let mut block = transaction.query_row(
+                "SELECT kind,body,syntax,syntax_manually_selected FROM blocks WHERE id = ?1",
+                [row],
+                |record| {
+                    let kind: String = record.get(0)?;
+                    Ok(Block {
+                        id: Some(row),
+                        kind: BlockKind::from_storage_key(&kind),
+                        body: record.get(1)?,
+                        syntax: record.get(2)?,
+                        syntax_manually_selected: record.get(3)?,
+                    })
+                },
+            )?;
+            if block.kind == BlockKind::Whiteboard {
+                block.body = load_whiteboard_scene(&transaction, row, &block.body, None)?.0;
+            }
+            Some((index, block))
+        } else {
+            None
+        };
+        let revision = |row, public| -> Result<String, rusqlite::Error> {
+            transaction.query_row(
+                "SELECT revision FROM document_content_versions WHERE document_id = ?1",
+                [row],
+                |record| Ok(format_revision(public, record.get(0)?)),
+            )
+        };
+        let response = DocumentResponse::new(DocumentResult::BlockTransferred(TransferReceipt {
+            block: format!("blk_{block}"),
+            source: format!("doc_{}", source.document),
+            destination: format!("doc_{}", destination.document),
+            source_revision: revision(source_row, source.document)?,
+            destination_revision: revision(destination_row, destination.document)?,
+        }));
+        transaction.execute(
+            "INSERT INTO block_structure_receipts (request_key, fingerprint, response_json) VALUES (?1, ?2, ?3)",
+            params![key, &fingerprint[..],serde_json::to_string(&response)?],
+        )?;
+        transaction.commit()?;
+        Ok((
+            response,
+            Some(PublishedStructure::Transfer { row, arrived }),
+        ))
     }
 
     pub(crate) fn get_text_block(

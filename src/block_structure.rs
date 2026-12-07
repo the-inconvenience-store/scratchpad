@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
+    model::Block,
     store::Store,
     workspace::{DocumentCommand, DocumentResponse, DocumentResult, parse_id, parse_revision},
 };
@@ -32,6 +33,15 @@ pub(crate) enum BlockStructureCommand {
         revision: String,
         key: String,
         action: Arrangement<String>,
+    },
+    TransferBlock {
+        document: String,
+        block: String,
+        revision: String,
+        destination: String,
+        destination_revision: String,
+        key: String,
+        relative_to: Option<RelativeTarget<String>>,
     },
 }
 
@@ -96,6 +106,64 @@ impl Rearrangement<'_> {
     }
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct RelativeTarget<T> {
+    pub neighbor: T,
+    pub after: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DocumentGuard {
+    pub document: i64,
+    pub expected: i64,
+}
+
+pub(crate) struct Transfer<'a> {
+    pub source: DocumentGuard,
+    pub destination: DocumentGuard,
+    pub block: i64,
+    pub key: &'a str,
+    pub relative_to: Option<RelativeTarget<i64>>,
+}
+
+impl Transfer<'_> {
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"transfer_block");
+        for value in [
+            self.source.document,
+            self.source.expected,
+            self.destination.document,
+            self.destination.expected,
+            self.block,
+        ] {
+            hash.update(value.to_be_bytes());
+        }
+        if let Some(relative) = self.relative_to {
+            hash.update(relative.neighbor.to_be_bytes());
+            hash.update([u8::from(relative.after)]);
+        }
+        hash.finalize().into()
+    }
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub(crate) struct TransferReceipt {
+    pub block: String,
+    pub source: String,
+    pub destination: String,
+    pub source_revision: String,
+    pub destination_revision: String,
+}
+
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+pub(crate) enum BlockMoveReceipts {
+    WithinDocument(crate::workspace::BlockUpdateReceipt),
+    BetweenDocuments(TransferReceipt),
+}
+
 pub(crate) enum PublishedStructure {
     Delete {
         row: i64,
@@ -109,6 +177,10 @@ pub(crate) enum PublishedStructure {
         row: i64,
         neighbor_row: i64,
         after: bool,
+    },
+    Transfer {
+        row: i64,
+        arrived: Option<(usize, Block)>,
     },
 }
 
@@ -127,13 +199,16 @@ pub(crate) enum BlockStructureRequest<'a> {
         key: &'a str,
     },
     Arrange(Rearrangement<'a>),
+    Transfer(Transfer<'a>),
 }
 
 impl BlockStructureCommand {
     pub(crate) fn is_write(&self) -> bool {
         matches!(
             self,
-            Self::ConfirmBlockDeletion { .. } | Self::RearrangeBlock { .. }
+            Self::ConfirmBlockDeletion { .. }
+                | Self::RearrangeBlock { .. }
+                | Self::TransferBlock { .. }
         )
     }
 
@@ -199,21 +274,75 @@ impl BlockStructureCommand {
                     action,
                 })
             }
+            Self::TransferBlock {
+                document,
+                block,
+                revision,
+                destination,
+                destination_revision,
+                key,
+                relative_to,
+            } => {
+                let guard = |id: &str, revision: &str| {
+                    let document = document_id(id)?;
+                    let expected = parse_revision(revision, document)
+                        .ok_or("use each document's revision from sp block list")?;
+                    Ok::<_, &'static str>(DocumentGuard { document, expected })
+                };
+                let (source, destination) = (
+                    guard(document, revision)?,
+                    guard(destination, destination_revision)?,
+                );
+                if source.document == destination.document {
+                    return Err(
+                        "name a different destination document or omit --to-doc for relative placement",
+                    );
+                }
+                if key.trim().is_empty() || key.len() > 128 {
+                    return Err("provide a nonempty idempotency key of at most 128 bytes");
+                }
+                let block = block_id(block)?;
+                let relative_to = relative_to
+                    .as_ref()
+                    .map(|relative| {
+                        block_id(&relative.neighbor).map(|neighbor| RelativeTarget {
+                            neighbor,
+                            after: relative.after,
+                        })
+                    })
+                    .transpose()?;
+                if relative_to.is_some_and(|relative| relative.neighbor == block) {
+                    return Err("position a Block relative to a different Block");
+                }
+                BlockStructureRequest::Transfer(Transfer {
+                    source,
+                    destination,
+                    block,
+                    key,
+                    relative_to,
+                })
+            }
         })
     }
 }
 
 impl BlockStructureRequest<'_> {
-    pub(crate) fn document_to_settle(&self) -> Option<i64> {
+    pub(crate) fn settles_document(&self, active: i64) -> bool {
         match self {
-            Self::List { document } | Self::Delete { document, .. } => Some(*document),
-            Self::Arrange(request) => Some(request.document),
-            Self::Preview { .. } => None,
+            Self::List { document } | Self::Delete { document, .. } => *document == active,
+            Self::Arrange(request) => request.document == active,
+            Self::Transfer(request) => {
+                [request.source.document, request.destination.document].contains(&active)
+            }
+            Self::Preview { .. } => false,
         }
     }
 
     pub(crate) fn prior(&self, store: &Store) -> Result<Option<DocumentResponse>> {
         if let Self::Arrange(request) = self {
+            return Ok(store.block_structure_receipt(request.key, &request.fingerprint())?);
+        }
+        if let Self::Transfer(request) = self {
             return Ok(store.block_structure_receipt(request.key, &request.fingerprint())?);
         }
         let Self::Delete {
@@ -234,6 +363,7 @@ impl BlockStructureRequest<'_> {
     pub(crate) fn execute(
         self,
         store: &Store,
+        active_row: Option<i64>,
     ) -> Result<(DocumentResponse, Option<PublishedStructure>)> {
         let response = match self {
             Self::List { document } => store
@@ -262,6 +392,7 @@ impl BlockStructureRequest<'_> {
                 return Ok((response, row.map(|row| PublishedStructure::Delete { row })));
             }
             Self::Arrange(request) => return Ok(store.rearrange_block(request)?),
+            Self::Transfer(request) => return Ok(store.transfer_block(request, active_row)?),
         };
         Ok((response, None))
     }
@@ -338,6 +469,8 @@ pub(crate) fn parse_cli(args: &[OsString]) -> Option<DocumentCommand> {
             let mut revision = None;
             let mut key = None;
             let mut action = None;
+            let mut destination = None;
+            let mut destination_revision = None;
             let mut options = options.iter();
             while let Some(flag) = options.next() {
                 match (command, flag.to_str()?) {
@@ -358,8 +491,41 @@ pub(crate) fn parse_cli(args: &[OsString]) -> Option<DocumentCommand> {
                     ("move", "--after") if action.is_none() => {
                         action = Some(Arrangement::After(options.next()?.to_str()?.to_owned()))
                     }
+                    ("move", "--to-doc") if destination.is_none() => {
+                        destination = Some(options.next()?.to_str()?.to_owned())
+                    }
+                    ("move", "--if-destination-revision") if destination_revision.is_none() => {
+                        destination_revision = Some(options.next()?.to_str()?.to_owned())
+                    }
                     _ => return None,
                 }
+            }
+            if let Some(destination) = destination {
+                let relative_to = match action {
+                    Some(Arrangement::Before(neighbor)) => Some(RelativeTarget {
+                        neighbor,
+                        after: false,
+                    }),
+                    Some(Arrangement::After(neighbor)) => Some(RelativeTarget {
+                        neighbor,
+                        after: true,
+                    }),
+                    None => None,
+                    Some(Arrangement::Split { .. }) => return None,
+                };
+                return Some(DocumentCommand::BlockStructure(
+                    BlockStructureCommand::TransferBlock {
+                        document,
+                        block: block.to_str()?.to_owned(),
+                        revision: revision?,
+                        destination,
+                        destination_revision: destination_revision?,
+                        key: key?,
+                        relative_to,
+                    },
+                ));
+            } else if destination_revision.is_some() {
+                return None;
             }
             BlockStructureCommand::RearrangeBlock {
                 document,

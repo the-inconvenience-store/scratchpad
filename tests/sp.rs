@@ -389,6 +389,154 @@ fn split_and_move_blocks_preserve_exact_text_and_identity_after_reopen() -> anyh
 }
 
 #[test]
+fn cross_document_move_fences_both_revisions_and_keeps_the_block_id() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str], error: Option<&str>| -> anyhow::Result<Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .current_dir(home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        if let Some(code) = error {
+            assert!(!output.status.success());
+            let response: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(response["error"]["code"], code);
+            return Ok(response);
+        }
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let docs = sp(&["docs", "block", "move"], None)?;
+    assert!(
+        docs["commands"][0]["flags"]
+            .as_array()
+            .is_some_and(|flags| flags.contains(&json!("--to-doc")))
+    );
+    let create_doc = |key| -> anyhow::Result<String> {
+        let created = sp(&["doc", "create", "--idempotency-key", key], None)?;
+        created["document"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("missing document"))
+    };
+    let source = create_doc("source-doc")?;
+    let destination = create_doc("destination-doc")?;
+    let path = home.path().join("body.txt");
+    let file = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("fixture path is not UTF-8"))?;
+    let create_block = |doc, key, body: &str| -> anyhow::Result<String> {
+        std::fs::write(&path, body)?;
+        let created = sp(
+            &[
+                "block",
+                "create",
+                "--doc",
+                doc,
+                "--file",
+                file,
+                "--idempotency-key",
+                key,
+            ],
+            None,
+        )?;
+        created["block"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("missing Block"))
+    };
+    let text = "to move 🧪\r\npreserve exact bytes\n";
+    let moved = create_block(&source, "move-block", text)?;
+    let neighbor = create_block(&destination, "existing-destination", "destination content")?;
+    let catalog = |doc| sp(&["block", "list", "--doc", doc], None);
+    let initial_source = catalog(&source)?;
+    let initial_destination = catalog(&destination)?;
+    let token = |receipt: &Value, field: &str| {
+        receipt[field]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("missing {field}"))
+    };
+    let old_source = token(&initial_source, "revision")?;
+    let old_destination = token(&initial_destination, "revision")?;
+    let unchanged = create_block(&source, "source-had-an-edit", "new source content")?;
+    let after = create_block(
+        &destination,
+        "destination-had-an-edit",
+        "new destination content",
+    )?;
+    let ready_source = catalog(&source)?;
+    let ready_destination = catalog(&destination)?;
+    let current_source = token(&ready_source, "revision")?;
+    let current_destination = token(&ready_destination, "revision")?;
+    let transfer = |from, to, error| {
+        sp(
+            &[
+                "block",
+                "move",
+                "--doc",
+                &source,
+                &moved,
+                "--to-doc",
+                &destination,
+                "--before",
+                &neighbor,
+                "--if-revision",
+                from,
+                "--if-destination-revision",
+                to,
+                "--idempotency-key",
+                "transfer-once",
+            ],
+            error,
+        )
+    };
+    let stale_dest = transfer(&current_source, &old_destination, Some("conflict"))?;
+    assert_eq!(stale_dest["error"]["document"], destination);
+    assert_eq!(catalog(&source)?, ready_source);
+    let stale_source = transfer(&old_source, &current_destination, Some("conflict"))?;
+    assert_eq!(stale_source["error"]["document"], source);
+    assert_eq!(catalog(&destination)?, ready_destination);
+    let receipt = transfer(&current_source, &current_destination, None)?;
+    assert_eq!(receipt["block"], moved);
+    assert_eq!(
+        transfer(&current_source, &current_destination, None)?,
+        receipt
+    );
+    let source_after = catalog(&source)?;
+    let destination_after = catalog(&destination)?;
+    assert_eq!(
+        source_after["blocks"],
+        json!([{"id":unchanged,"kind":"text"}])
+    );
+    assert_eq!(
+        destination_after["blocks"],
+        json!([{"id":moved,"kind":"text"},{"id":neighbor,"kind":"text"},{"id":after,"kind":"text"}])
+    );
+    assert_eq!(receipt["source_revision"], source_after["revision"]);
+    assert_eq!(
+        receipt["destination_revision"],
+        destination_after["revision"]
+    );
+    assert_eq!(
+        sp(&["block", "get", "--doc", &destination, &moved], None)?["body"],
+        text
+    );
+    sp(
+        &["block", "get", "--doc", &source, &moved],
+        Some("not_found"),
+    )?;
+    Ok(())
+}
+
+#[test]
 fn installed_help_leads_to_an_offline_revision_checked_update() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let sp = |args: &[&str]| -> anyhow::Result<String> {

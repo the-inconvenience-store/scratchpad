@@ -435,9 +435,9 @@ pub(crate) fn read(
         }
         let mut statement = snapshot.prepare(
             "SELECT sequence, revision, origin, affected_json, json_extract(affected_json, '$.committed_at_ms') FROM whiteboard_change_log
-             WHERE board = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
+             WHERE board = ?1 AND document = ?2 AND sequence > ?3 ORDER BY sequence LIMIT ?4",
         )?;
-        let mut rows = statement.query(params![board, after, PAGE])?;
+        let mut rows = statement.query(params![board, document, after, PAGE])?;
         while let Some(row) = rows.next()? {
             let sequence: i64 = row.get(0)?;
             changes.push(BoardChange {
