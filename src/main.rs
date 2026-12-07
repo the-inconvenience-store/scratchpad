@@ -58,7 +58,7 @@ fn run_app() -> Result<()> {
         ThemePreference::load(&store).context("failed to load theme preference")?;
 
     let (open_tx, open_rx) = async_channel::unbounded();
-    let (_document_server, document_requests) = owner.listen()?;
+    let (document_server, document_requests) = owner.listen()?;
     let application = gpui_platform::application().with_assets(Assets);
     application.on_open_urls(move |urls| {
         if let Err(error) = open_tx.try_send(urls) {
@@ -66,6 +66,12 @@ fn run_app() -> Result<()> {
         }
     });
     application.run(move |cx: &mut App| {
+        let mut document_server = Some(document_server);
+        cx.on_app_quit(move |cx| {
+            let server = document_server.take();
+            cx.background_executor().spawn(async move { drop(server) })
+        })
+        .detach();
         gpui_component::init(cx);
         install_calculations(editor_preferences.calculations, cx);
         load_currency_rates(cx);
@@ -104,6 +110,7 @@ fn run_app() -> Result<()> {
         let global_capture_for_window = global_capture.clone();
         let open_rx_for_window = open_rx.clone();
         let document_requests = document_requests.clone();
+        let query_store = store.clone();
         if let Err(error) = cx.open_window(window_options, move |window, cx| {
             let view = cx.new(|cx| {
                 let mut scratchpad = Scratchpad::new(
@@ -122,19 +129,34 @@ fn run_app() -> Result<()> {
                     cx,
                 );
                 scratchpad.start_cli_open_task(open_rx_for_window, window, cx);
-                cx.spawn(async move |this, cx| {
-                    while let Ok(request) = document_requests.recv().await {
-                        let Ok(response) =
-                            this.update(cx, |this, _| request.query.resolve(&this.documents))
-                        else {
-                            return;
-                        };
-                        let _ = request.reply.send(response);
-                    }
-                })
-                .detach();
                 scratchpad
             });
+            let document_view = view.downgrade();
+            cx.spawn(async move |cx| {
+                while let Ok(workspace::LiveQuery { query, reply }) = document_requests.recv().await
+                {
+                    let response = match document_view.update(cx, |this, _| {
+                        query.resolve(&this.documents, Some(this.active_document_id))
+                    }) {
+                        Ok(response) => response,
+                        Err(_) => {
+                            let store = query_store.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    query.resolve_stored(&store).unwrap_or_else(|error| {
+                                        workspace::DocumentResponse::error(
+                                            "workspace_error",
+                                            format!("{error:#}"),
+                                        )
+                                    })
+                                })
+                                .await
+                        }
+                    };
+                    let _ = reply.send(response);
+                }
+            })
+            .detach();
             cx.new(|cx| Root::new(view, window, cx))
         }) {
             eprintln!("failed to open Scratchpad window: {error}");

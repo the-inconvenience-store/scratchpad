@@ -12,7 +12,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, anyhow};
@@ -25,12 +25,19 @@ use crate::{documents::Document, store::Store};
 const TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_LIMIT: u64 = 4096;
 const RESPONSE_LIMIT: u64 = 16 * 1024 * 1024;
+const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum DocumentQuery {
     List,
     Get { id: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct DocumentRequest {
+    version: u32,
+    query: DocumentQuery,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,13 +48,13 @@ pub(crate) struct DocumentSummary {
     pub active: bool,
 }
 
-impl From<&Document> for DocumentSummary {
-    fn from(document: &Document) -> Self {
+impl DocumentSummary {
+    fn new(document: &Document, active: Option<i64>) -> Self {
         Self {
             id: format!("doc_{}", document.public_id),
             title: document.title.clone(),
             open: document.is_open(),
-            active: document.active,
+            active: Some(document.id) == active,
         }
     }
 }
@@ -76,7 +83,10 @@ pub(crate) struct QueryError {
 
 impl DocumentResponse {
     fn new(result: DocumentResult) -> Self {
-        Self { version: 1, result }
+        Self {
+            version: VERSION,
+            result,
+        }
     }
 
     pub fn error(code: &'static str, message: impl Into<String>) -> Self {
@@ -90,13 +100,16 @@ impl DocumentResponse {
 }
 
 impl DocumentQuery {
-    pub fn resolve(self, documents: &[Document]) -> DocumentResponse {
+    pub fn resolve(&self, documents: &[Document], active: Option<i64>) -> DocumentResponse {
         match self {
             Self::List => {
                 let mut documents: Vec<_> = documents.iter().collect();
                 documents.sort_unstable_by_key(|document| document.public_id);
                 DocumentResponse::new(DocumentResult::List {
-                    documents: documents.into_iter().map(DocumentSummary::from).collect(),
+                    documents: documents
+                        .into_iter()
+                        .map(|document| DocumentSummary::new(document, active))
+                        .collect(),
                 })
             }
             Self::Get { id } => {
@@ -121,12 +134,21 @@ impl DocumentQuery {
                         },
                         |document| {
                             DocumentResponse::new(DocumentResult::One {
-                                document: document.into(),
+                                document: DocumentSummary::new(document, active),
                             })
                         },
                     )
             }
         }
+    }
+
+    pub fn resolve_stored(&self, store: &Store) -> Result<DocumentResponse> {
+        let documents = store.load_documents()?;
+        let active = documents
+            .iter()
+            .find(|document| document.active)
+            .map(|document| document.id);
+        Ok(self.resolve(&documents, active))
     }
 }
 
@@ -166,23 +188,27 @@ impl Workspace {
     }
 
     pub fn acquire(&self) -> Result<WorkspaceOwner> {
-        match self.lock()? {
-            WorkspaceAccess::Owned(owner) => Ok(owner),
-            WorkspaceAccess::Occupied(_) => Err(anyhow!(
-                "the Scratchpad workspace already has an owner; try again"
-            )),
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match self.lock()? {
+                WorkspaceAccess::Owned(owner) => return Ok(owner),
+                WorkspaceAccess::Occupied(_) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                WorkspaceAccess::Occupied(_) => {
+                    return Err(anyhow!(
+                        "the Scratchpad workspace already has an owner; try again"
+                    ));
+                }
+            }
         }
     }
 
     pub fn query(&self, query: DocumentQuery) -> Result<DocumentResponse> {
         match self.lock()? {
-            WorkspaceAccess::Owned(owner) => {
-                let store = owner.open_store()?;
-                let documents = store.load_documents()?;
-                Ok(query.resolve(&documents))
-            }
+            WorkspaceAccess::Owned(owner) => query.resolve_stored(&owner.open_store()?),
             WorkspaceAccess::Occupied(file) => {
-                Ok(query_live(file, &query).unwrap_or_else(|error| {
+                Ok(query_live(file, query).unwrap_or_else(|error| {
                     DocumentResponse::error(
                         "busy",
                         format!("workspace owner is not ready; try again ({error:#})"),
@@ -265,23 +291,58 @@ pub(crate) struct LiveQuery {
     pub reply: mpsc::SyncSender<DocumentResponse>,
 }
 
-fn query_live(file: File, query: &DocumentQuery) -> Result<DocumentResponse> {
+fn query_live(file: File, query: DocumentQuery) -> Result<DocumentResponse> {
     let mut path = String::new();
     file.take(REQUEST_LIMIT).read_to_string(&mut path)?;
     let mut stream = UnixStream::connect(Path::new(&path))?;
     verify_peer(&stream)?;
-    write_frame(&mut stream, query)?;
-    read_frame(stream, RESPONSE_LIMIT)
+    write_frame(
+        &mut stream,
+        &DocumentRequest {
+            version: VERSION,
+            query,
+        },
+    )?;
+    let response: DocumentResponse = read_frame(stream, RESPONSE_LIMIT)?;
+    if response.version != VERSION {
+        return Ok(DocumentResponse::error(
+            "unsupported_version",
+            "Scratchpad CLI and workspace owner use different protocol versions",
+        ));
+    }
+    Ok(response)
 }
 
 fn serve(mut stream: UnixStream, send: &async_channel::Sender<LiveQuery>) -> Result<()> {
     verify_peer(&stream)?;
-    let query = read_frame(&stream, REQUEST_LIMIT)?;
+    let request: DocumentRequest = read_frame(&stream, REQUEST_LIMIT)?;
+    if request.version != VERSION {
+        return write_frame(
+            &mut stream,
+            &DocumentResponse::error(
+                "unsupported_version",
+                "Scratchpad CLI and workspace owner use different protocol versions",
+            ),
+        );
+    }
+    let DocumentRequest { query, .. } = request;
     let (reply, receive) = mpsc::sync_channel(1);
     send.try_send(LiveQuery { query, reply })
         .map_err(|_| anyhow!("workspace query queue is unavailable"))?;
     let response = receive.recv_timeout(TIMEOUT)?;
-    write_frame(&mut stream, &response)
+    let mut buffer = serde_json::to_vec(&response)?;
+    if buffer.len() as u64 >= RESPONSE_LIMIT {
+        return write_frame(
+            &mut stream,
+            &DocumentResponse::error(
+                "response_too_large",
+                "document listing exceeds the live response limit; quit Scratchpad and retry in the terminal",
+            ),
+        );
+    }
+    buffer.push(b'\n');
+    stream.write_all(&buffer)?;
+    Ok(())
 }
 
 fn verify_peer(stream: &UnixStream) -> Result<()> {
