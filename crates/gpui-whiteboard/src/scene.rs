@@ -86,6 +86,8 @@ impl Scene {
     }
 }
 
+type WorldEdges = (f32, f32, f32, f32);
+
 impl Element {
     /// World-space extents as `(min_x, min_y, max_x, max_y)`, using the same
     /// geometry as the canvas, including rotation.
@@ -99,6 +101,47 @@ impl Element {
             ElementKind::Text(text) => crate::geometry::measured_text_bounds(text, font),
             _ => self.world_bounds(),
         }
+    }
+
+    /// Occupied bounds and optional measured text bounds for overlap warnings.
+    /// Connectors and freehand are excluded because crossing shapes is common.
+    pub fn layout_footprint(&self, font: &crate::Font) -> Option<(WorldEdges, Option<WorldEdges>)> {
+        use crate::geometry::{aabb, box_like, is_closed_shape, rotate_pt};
+        if let ElementKind::Text(text) = &self.kind {
+            return (!text.content.trim().is_empty()).then(|| {
+                let bounds = self.measured_world_bounds(font);
+                (bounds, Some(bounds))
+            });
+        }
+        if matches!(
+            self.kind,
+            ElementKind::Draw(_) | ElementKind::Line(_) | ElementKind::Arrow(_)
+        ) {
+            return None;
+        }
+        let text = self
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .filter(|_| is_closed_shape(&self.kind))
+            .and_then(|label| {
+                let (x, y, w, h, rotation) = box_like(&self.kind)?;
+                let block = crate::shape_label_block(font, &self.kind, x, y, w, h, label);
+                let (tw, th) = (block.width, block.height);
+                let (left, top) = (block.x, block.y);
+                let corners = [
+                    [left, top],
+                    [left + tw, top],
+                    [left, top + th],
+                    [left + tw, top + th],
+                ];
+                Some(aabb(&corners.map(|[px, py]| {
+                    let (px, py) = rotate_pt(px, py, x + w / 2.0, y + h / 2.0, rotation);
+                    [px, py]
+                })))
+            });
+        Some((self.world_bounds(), text))
     }
 
     /// World position of a native connector on this element, including its rotation.

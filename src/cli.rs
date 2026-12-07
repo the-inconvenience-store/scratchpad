@@ -731,6 +731,7 @@ Usage: sp whiteboard apply --doc <id> <board> --if-revision <revision> --file <p
 
 Preview or atomically apply up to 128 versioned operations without changing focus. Use - for stdin.
 Preview changes no elements or IDs; its references are provisional. For the schema, run sp docs whiteboard apply --schema.
+Read introduced and resolved text-overlap warnings in apply.layout. Warnings do not block edits.
 Read the current revision with sp whiteboard overview. If the outcome is unknown, retry the same file, revision and key.
 
 Example: sp whiteboard apply --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --dry-run --json";

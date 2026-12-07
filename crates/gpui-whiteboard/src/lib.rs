@@ -6150,6 +6150,8 @@ struct LabelBlock {
     y: f32,
     size: f32,
     wrap: f32,
+    width: f32,
+    height: f32,
 }
 
 /// Map a model [`RunStyle`] to the renderer's [`font::GlyphStyle`].
@@ -6207,7 +6209,14 @@ fn shape_label_block(
     } else {
         by + (bh - h) / 2.0
     };
-    LabelBlock { x, y, size, wrap }
+    LabelBlock {
+        x,
+        y,
+        size,
+        wrap,
+        width: w,
+        height: h,
+    }
 }
 
 impl WhiteboardView {

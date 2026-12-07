@@ -23,6 +23,7 @@ use crate::{
     model::{Block, BlockKind},
     search_cli::{SearchHit, SearchOverlay},
     whiteboard_apply::{ApplyReply, ApplyReport, GuardedApply, PublishedBoard, PublishedOrder},
+    whiteboard_layout::LayoutDelta,
     whiteboard_revert::{Recovery, RevertReply, RevertReport, RevertRequest},
     whiteboard_watch::{self, Affected, JournalChange, WatchBatch, WatchError},
     workspace::{DocumentResponse, DocumentResult, format_revision, revision_conflict},
@@ -944,6 +945,7 @@ impl Store {
                 ));
             }
         }
+        let layout = LayoutDelta::between(&before, &after, request.scope.as_ref());
         let mut change_id = None;
         let mut publish = None;
         if !preview && let Some(delta) = affected.take() {
@@ -983,6 +985,7 @@ impl Store {
                 change_id,
                 references: applied.references,
                 affected: affected.unwrap_or_default().into(),
+                layout,
                 plan: preview.then(|| request.patch.clone()),
             },
         };

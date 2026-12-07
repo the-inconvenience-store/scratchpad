@@ -856,6 +856,112 @@ fn suggestion_submission_requires_a_running_authorized_workspace() -> anyhow::Re
 }
 
 #[test]
+fn whiteboard_apply_reports_only_overlap_changes() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+
+    let home = tempfile::tempdir()?;
+    let run = |args: &[&str]| -> anyhow::Result<Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let document = run(&["doc", "create", "--idempotency-key", "layout-doc"])?;
+    let doc = document["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+    let created = run(&[
+        "block",
+        "create",
+        "--doc",
+        doc,
+        "--kind",
+        "whiteboard",
+        "--idempotency-key",
+        "layout-board",
+    ])?;
+    let board = created["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing board ID"))?;
+    let path = home.path().join("layout.json");
+    let file = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("fixture path is not UTF-8"))?;
+    let revision = || -> anyhow::Result<String> {
+        let result = run(&["whiteboard", "overview", "--doc", doc, board])?;
+        result["whiteboard"]["revision"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("missing revision"))
+    };
+    let apply = |revision: &str, mode: &[&str], ops: Value| -> anyhow::Result<Value> {
+        std::fs::write(&path, serde_json::to_vec(&json!({"version":1,"ops":ops}))?)?;
+        let mut args = vec![
+            "whiteboard",
+            "apply",
+            "--doc",
+            doc,
+            board,
+            "--if-revision",
+            revision,
+            "--file",
+            file,
+        ];
+        args.extend_from_slice(mode);
+        run(&args)
+    };
+    apply(
+        &revision()?,
+        &["--idempotency-key", "seed-layout"],
+        json!([
+            {"op":"create","element":{"kind":"rect","bounds":{"x":300,"y":100,"width":100,"height":40}}},
+            {"op":"create","element":{"kind":"rect","bounds":{"x":120,"y":108,"width":85,"height":24},"label":"Unchanged"}},
+            {"op":"create","element":{"kind":"rect","bounds":{"x":500,"y":100,"width":100,"height":40}}},
+            {"op":"create","element":{"kind":"text","x":505,"y":106,"text":"Existing","size":16}}
+        ]),
+    )?;
+    let overlap = json!({"code":"text_overlap","elements":["el_0","el_1"]});
+    let moved = json!([{"op":"update","id":"el_0","changes":{"bounds":{"x":115,"y":100,"width":100,"height":40}}}]);
+    let before = revision()?;
+    let preview = apply(&before, &["--dry-run"], moved.clone())?;
+    assert_eq!(
+        preview["apply"]["layout"],
+        json!({"introduced":[overlap.clone()],"resolved":[],"truncated":false})
+    );
+    assert_eq!(revision()?, before);
+    let covered = apply(
+        &before,
+        &["--idempotency-key", "cover-label"],
+        moved.clone(),
+    )?;
+    assert_eq!(covered["apply"]["layout"], preview["apply"]["layout"]);
+    let fixed = apply(
+        &revision()?,
+        &["--idempotency-key", "fix-label"],
+        json!([
+            {"op":"update","id":"el_0","changes":{"bounds":{"x":300,"y":100,"width":100,"height":40}}}
+        ]),
+    )?;
+    assert_eq!(
+        fixed["apply"]["layout"],
+        json!({"introduced":[],"resolved":[overlap],"truncated":false})
+    );
+    assert_eq!(
+        apply(&before, &["--idempotency-key", "cover-label"], moved)?,
+        covered
+    );
+    Ok(())
+}
+
+#[test]
 fn whiteboard_apply_previews_atomically_and_persists_native_anchor_ids() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let sp = |args: &[&str]| {

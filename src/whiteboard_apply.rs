@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::collaboration::Region;
+use crate::whiteboard_layout::LayoutDelta;
 use crate::whiteboard_watch::Affected;
 use crate::workspace::{parse_id, parse_revision};
 
@@ -215,6 +216,8 @@ pub(crate) struct ApplyReport {
     pub change_id: Option<String>,
     pub references: BTreeMap<String, String>,
     pub affected: PublicAffected,
+    #[serde(default)]
+    pub layout: LayoutDelta,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<WhiteboardPatch>,
 }
