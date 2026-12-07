@@ -1,5 +1,6 @@
 mod app;
 mod benchmark;
+mod block_structure;
 mod calculation;
 mod cli;
 mod cli_docs;
@@ -261,6 +262,14 @@ fn run_app() -> Result<()> {
                             cx.background_executor().spawn(async move {
                                 command.execute(&store, live).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
                             }).await
+                        }
+                        DocumentCommand::BlockStructure(command) => {
+                            match command.prepare() {
+                                Ok(request) => document_view.update_in(cx, |this, window, cx| {
+                                    this.execute_block_structure(request, window, cx)
+                                }).unwrap_or_else(|_| workspace::DocumentResponse::error("busy", "Scratchpad is closing; retry the request")),
+                                Err(message) => workspace::DocumentResponse::error("invalid_input", message),
+                            }
                         }
                         DocumentCommand::TextBlock(command) => {
                             let mut pending = Some(command);

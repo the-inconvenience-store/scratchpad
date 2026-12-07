@@ -21,6 +21,7 @@ use nix::unistd::{geteuid, getpeereid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
+    block_structure::{BlockCatalog, BlockDeletion, BlockStructureCommand},
     collaboration::{SessionReport, SessionRequest, SuggestionReceipt},
     diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest, SpellingInput},
     documents::Document,
@@ -329,21 +330,31 @@ fn text_error(error: TextBlockError, document: i64, block: Option<String>) -> Do
             "idempotency_mismatch",
             "the key was already used with a different request",
         ),
-        TextBlockError::Conflict(revision) => {
-            let revision = format_revision(document, revision);
-            DocumentResponse::new(DocumentResult::Error(QueryFailure {
-                error: QueryError {
-                    code: "conflict".to_owned(),
-                    message: format!(
-                        "document changed; re-read it with sp block get --json (current revision {revision})"
-                    ),
-                    current_revision: Some(revision),
-                    document: Some(format!("doc_{document}")),
-                    block,
-                },
-            }))
-        }
+        TextBlockError::Conflict(revision) => revision_conflict(
+            document,
+            block,
+            revision,
+            "re-read it with sp block get --json",
+        ),
     }
+}
+
+pub(crate) fn revision_conflict(
+    document: i64,
+    block: Option<String>,
+    revision: i64,
+    recovery: &str,
+) -> DocumentResponse {
+    let revision = format_revision(document, revision);
+    DocumentResponse::new(DocumentResult::Error(QueryFailure {
+        error: QueryError {
+            code: "conflict".to_owned(),
+            message: format!("document changed; {recovery} (current revision {revision})"),
+            current_revision: Some(revision),
+            document: Some(format!("doc_{document}")),
+            block,
+        },
+    }))
 }
 
 pub(crate) fn format_revision(document: i64, revision: i64) -> String {
@@ -367,6 +378,7 @@ pub(crate) enum DocumentCommand {
     Read(DocumentQuery),
     Write(DocumentWrite),
     TextBlock(TextBlockCommand),
+    BlockStructure(BlockStructureCommand),
     Tab(DocumentTab),
     Whiteboard(WhiteboardRequest),
     Apply(ApplyCommand),
@@ -622,6 +634,14 @@ pub(crate) enum DocumentResult {
     BlockUpdated(BlockUpdateReceipt),
     BlockCreated {
         block: String,
+    },
+    BlockCatalog(BlockCatalog),
+    BlockDeletionPreview {
+        deletion: BlockDeletion,
+    },
+    BlockDeleted {
+        deleted_block: String,
+        revision: String,
     },
     Whiteboard {
         whiteboard: WhiteboardReport,
@@ -950,6 +970,7 @@ impl Workspace {
                         | DocumentCommand::Diagnostics(DiagnosticsRequest::SpellcheckBlock { .. })
                         | DocumentCommand::Whiteboard(WhiteboardRequest::WhiteboardRender { .. })
                 ) || matches!(&command, DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(request)) if request.key.is_none())
+                    || matches!(&command, DocumentCommand::BlockStructure(command) if !command.is_write())
                 {
                     match Store::open_existing_workspace(&owner.directory) {
                         Ok(Some(store)) => store,
@@ -976,6 +997,10 @@ impl Workspace {
                         write.execute(&store).map(|(response, _)| response)
                     }
                     DocumentCommand::TextBlock(command) => command.execute_stored(&store),
+                    DocumentCommand::BlockStructure(command) => match command.prepare() {
+                        Ok(request) => request.execute(&store).map(|(response, _)| response),
+                        Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
+                    },
                     DocumentCommand::Tab(command) => command.execute_stored(&store),
                     DocumentCommand::Whiteboard(command) => command.execute(&store),
                     DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(command)) => {
@@ -1106,6 +1131,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         | DocumentCommand::TextBlock(
             TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. },
         ) => Some("retry with the original idempotency key"),
+        DocumentCommand::BlockStructure(command) if command.is_write() => {
+            Some("retry with the original idempotency key")
+        }
         DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(request)) if request.key.is_some() => {
             Some("retry with the original idempotency key")
         }

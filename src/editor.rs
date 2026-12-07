@@ -12,6 +12,7 @@ use ropey::Rope;
 
 use crate::{
     app::{SCRATCHPAD_TITLE_BAR_HEIGHT, Scratchpad},
+    block_structure::BlockStructureRequest,
     keybinds::{
         CreateBlockAfter, CreateBlockAtEnd, CreateBlockAtStart, CreateBlockBefore,
         CreateWhiteboardBlock, MoveToBlockEnd, MoveToBlockStart, SplitBlock,
@@ -125,6 +126,87 @@ impl Scratchpad {
             }
             Err(error) => DocumentResponse::error("workspace_error", format!("{error:#}")),
         }
+    }
+
+    pub(crate) fn execute_block_structure(
+        &mut self,
+        request: BlockStructureRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
+        match request.prior(&self.store) {
+            Ok(Some(receipt)) => return receipt,
+            Err(error) => return DocumentResponse::error("workspace_error", format!("{error:#}")),
+            Ok(None) => {}
+        }
+        let document = request.document();
+        if let Some(error) = self.settle_content_read(|active| active == document, window, cx) {
+            return error;
+        }
+        match request.execute(&self.store) {
+            Ok((response, Some(row))) => {
+                self.collaboration.retire_board(row);
+                self.publish_block_deletion(row, window, cx);
+                cx.notify();
+                response
+            }
+            Ok((response, None)) => response,
+            Err(error) => DocumentResponse::error("workspace_error", format!("{error:#}")),
+        }
+    }
+
+    fn publish_block_deletion(&mut self, row: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.blocks.iter().position(|block| block.id == Some(row)) else {
+            return;
+        };
+        let range = &self.block_layouts[index].range;
+        let has_next = index + 1 < self.block_layouts.len();
+        let keep_boundary_edits = (!has_next && index > 0, has_next);
+        let removed = if let Some(next) = self.block_layouts.get(index + 1) {
+            range.start..next.range.start
+        } else if index > 0 {
+            self.block_layouts[index - 1].range.end..range.end
+        } else {
+            range.clone()
+        };
+        self.blocks.remove(index);
+        self.syntax_styles.remove(index);
+        self.whiteboard_thumbnails.remove(index);
+        if let Some(board) = self.whiteboards.remove(index) {
+            let board = board.entity_id();
+            self.settled_whiteboards.remove(&board);
+            if self.editing_whiteboard == Some(board) {
+                self.editing_whiteboard = None;
+            }
+            if self.selected_whiteboard == Some(board) {
+                self.selected_whiteboard = None;
+            }
+        }
+        if self.blocks.is_empty() {
+            self.blocks.push(Block::empty_text());
+            self.syntax_styles.push(Vec::new());
+            self.whiteboards.push(None);
+            self.whiteboard_thumbnails.push(None);
+        }
+        let (left, right) = (removed.start, removed.end);
+        let remap = |offset: usize| offset - offset.min(right).saturating_sub(left);
+        self.editor_document = self.editor.update(cx, |editor, cx| {
+            let selection = editor.selected_range();
+            let reversed = !selection.is_empty() && editor.cursor() == selection.start;
+            let (start, end) = (remap(selection.start), remap(selection.end));
+            let scroll = editor.scroll_offset();
+            editor.remove_outside_history(removed, keep_boundary_edits, window, cx);
+            editor.set_selected_range(if reversed { end..start } else { start..end }, cx);
+            editor.set_scroll_offset(scroll, cx);
+            editor.value()
+        });
+        self.block_layouts = layouts(&self.editor_document);
+        self.pending_block_boundary_move = None;
+        self.clear_calculations(cx);
+        self.refresh_syntax_decorations(cx);
+        self.schedule_spellcheck(cx);
+        self.schedule_calculations(window, cx);
+        self.request_editor_layout_refresh();
     }
 
     fn publish_text_block(

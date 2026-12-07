@@ -368,10 +368,15 @@ fn run_blocks(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp block create --doc <id> --idempotency-key <key> (--stdin | --file <path>) [--json]
        sp block create --kind whiteboard --doc <id> --idempotency-key <key> [--json]
+       sp block list --doc <id> [--json]
+       sp block delete --doc <id> <block> --dry-run [--json]
+       sp block delete --doc <id> <block> --confirm --if-revision <revision> --idempotency-key <key> [--json]
        sp block get --doc <id> <block> [--raw | --json]
        sp block update --doc <id> <block> --if-revision <revision> --idempotency-key <key> (--stdin | --file <path>) [--json]
 
 Create appends a Block to a closed document without changing the active tab. Whiteboards start empty.
+List returns persisted Blocks in document order, with their types and the document revision.
+Deletion is permanent. Preview it first, then confirm with the preview revision. Retry the same request with the original key.
 Get reads live text in the active document. Raw output includes no extra newline.
 Get with --json settles pending editor changes to include their revision. Update requires that revision.
 Text input is UTF-8, at most 1 MiB, and cannot contain the reserved Block separator (U+2063).
@@ -394,6 +399,9 @@ fn parse_block(args: &[OsString]) -> Result<Option<DocumentCommand>> {
     let [command, options @ ..] = args else {
         return Ok(None);
     };
+    if command == "list" || command == "delete" {
+        return Ok(crate::block_structure::parse_cli(args));
+    }
     let create = command == "create";
     let update = command == "update";
     let writes = create || update;
@@ -1338,6 +1346,21 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
             DocumentResult::BlockCreated { block } => writeln!(stdout, "{block}")?,
             DocumentResult::BlockUpdated(receipt) => {
                 writeln!(stdout, "{}\t{}", receipt.block, receipt.revision)?
+            }
+            DocumentResult::BlockCatalog(catalog) => {
+                for block in catalog.blocks {
+                    writeln!(stdout, "{}\t{}", block.id, block.kind)?;
+                }
+            }
+            DocumentResult::BlockDeletionPreview { deletion } => {
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}\t{}",
+                    deletion.document, deletion.block, deletion.kind, deletion.revision
+                )?;
+            }
+            DocumentResult::BlockDeleted { deleted_block, .. } => {
+                writeln!(stdout, "{deleted_block}")?
             }
             DocumentResult::DeletionPreview {
                 deletion_preview: scope,

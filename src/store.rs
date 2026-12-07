@@ -18,12 +18,13 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::{
+    block_structure::{BlockCatalog, BlockDeletion, CatalogBlock, missing_block},
     documents::Document,
     model::{Block, BlockKind},
     search_cli::{SearchHit, SearchOverlay},
     whiteboard_apply::{ApplyReply, ApplyReport, GuardedApply, PublishedBoard},
     whiteboard_watch::{self, Affected, WatchBatch, WatchError},
-    workspace::{DocumentResponse, DocumentResult, format_revision},
+    workspace::{DocumentResponse, DocumentResult, format_revision, revision_conflict},
 };
 
 const DATABASE_FILENAME: &str = "blocks.sqlite3";
@@ -400,6 +401,11 @@ impl Store {
                 body_digest BLOB NOT NULL,
                 committed_revision INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS block_structure_receipts (
+                request_key TEXT PRIMARY KEY NOT NULL,
+                fingerprint BLOB NOT NULL,
+                response_json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS whiteboard_batch_receipts (
                 request_key TEXT PRIMARY KEY NOT NULL,
                 document_id INTEGER NOT NULL,
@@ -559,6 +565,143 @@ impl Store {
         } else {
             Ok(blocks)
         }
+    }
+
+    pub(crate) fn block_catalog(&self, document: i64) -> Result<Option<BlockCatalog>, StoreError> {
+        let connection = self.connect_read_only()?;
+        let mut query = connection.prepare(
+            "SELECT v.revision, bi.public_id, b.kind FROM document_identities di
+             JOIN document_content_versions v ON v.document_id = di.document_id
+             LEFT JOIN blocks b ON b.document_id = di.document_id
+             LEFT JOIN block_identities bi ON bi.block_id = b.id
+             WHERE di.id = ?1 ORDER BY b.position",
+        )?;
+        let mut rows = query.query([document])?;
+        let Some(first) = rows.next()? else {
+            return Ok(None);
+        };
+        let mut catalog = BlockCatalog {
+            document: format!("doc_{document}"),
+            revision: format_revision(document, first.get(0)?),
+            blocks: Vec::new(),
+        };
+        let mut current = Some(first);
+        while let Some(row) = current {
+            if let Some(id) = row.get::<_, Option<i64>>(1)? {
+                catalog.blocks.push(CatalogBlock {
+                    id: format!("blk_{id}"),
+                    kind: row.get(2)?,
+                });
+            }
+            current = rows.next()?;
+        }
+        Ok(Some(catalog))
+    }
+
+    pub(crate) fn block_deletion_preview(
+        &self,
+        document: i64,
+        block: i64,
+    ) -> Result<Option<BlockDeletion>, StoreError> {
+        let connection = self.connect_read_only()?;
+        Ok(connection
+            .query_row(
+                "SELECT b.kind, v.revision FROM blocks b
+             JOIN block_identities bi ON bi.block_id = b.id
+             JOIN document_identities di ON di.document_id = b.document_id
+             JOIN document_content_versions v ON v.document_id = b.document_id
+             WHERE di.id = ?1 AND bi.public_id = ?2",
+                params![document, block],
+                |row| {
+                    Ok(BlockDeletion {
+                        document: format!("doc_{document}"),
+                        block: format!("blk_{block}"),
+                        kind: row.get(0)?,
+                        revision: format_revision(document, row.get(1)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn block_structure_receipt(
+        &self,
+        key: &str,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<DocumentResponse>, StoreError> {
+        lookup_block_structure_receipt(&self.connect_read_only()?, key, fingerprint)
+    }
+
+    pub(crate) fn delete_block(
+        &self,
+        document: i64,
+        block: i64,
+        expected: i64,
+        key: &str,
+        fingerprint: &[u8; 32],
+    ) -> Result<(DocumentResponse, Option<i64>), StoreError> {
+        let mut cache = self
+            .whiteboard_elements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = lookup_block_structure_receipt(&transaction, key, fingerprint)? {
+            return Ok((receipt, None));
+        }
+        let target = transaction
+            .query_row(
+                "SELECT b.id, b.document_id, v.revision FROM blocks b
+             JOIN block_identities bi ON bi.block_id = b.id
+             JOIN document_identities di ON di.document_id = b.document_id
+             JOIN document_content_versions v ON v.document_id = b.document_id
+             WHERE di.id = ?1 AND bi.public_id = ?2",
+                params![document, block],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((row, document_row, current)) = target else {
+            return Ok((missing_block(), None));
+        };
+        if current != expected {
+            return Ok((
+                revision_conflict(
+                    document,
+                    Some(format!("blk_{block}")),
+                    current,
+                    "preview the deletion again",
+                ),
+                None,
+            ));
+        }
+        transaction.execute("DELETE FROM block_identities WHERE block_id = ?1", [row])?;
+        transaction.execute("DELETE FROM blocks WHERE id = ?1", [row])?;
+        transaction.execute(
+            "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
+            [document_row],
+        )?;
+        let revision = transaction.query_row(
+            "SELECT revision FROM document_content_versions WHERE document_id = ?1",
+            [document_row],
+            |row| row.get(0),
+        )?;
+        let response = DocumentResponse::new(DocumentResult::BlockDeleted {
+            deleted_block: format!("blk_{block}"),
+            revision: format_revision(document, revision),
+        });
+        transaction.execute(
+            "INSERT INTO block_structure_receipts (request_key, fingerprint, response_json) VALUES (?1, ?2, ?3)",
+            params![key, &fingerprint[..], serde_json::to_string(&response)?],
+        )?;
+        transaction.commit()?;
+        cache.blocks.remove(&row);
+        Ok((response, Some(row)))
     }
 
     pub(crate) fn get_text_block(
@@ -2117,6 +2260,26 @@ fn close_tab(transaction: &Transaction<'_>, document_id: i64) -> Result<Option<i
         insert_document(transaction, title, Some(0), true)?.id
     };
     Ok(Some(next))
+}
+
+fn lookup_block_structure_receipt(
+    connection: &Connection,
+    key: &str,
+    fingerprint: &[u8; 32],
+) -> Result<Option<DocumentResponse>, StoreError> {
+    let found = connection.query_row(
+        "SELECT fingerprint = ?2, response_json FROM block_structure_receipts WHERE request_key = ?1",
+        params![key, &fingerprint[..]],
+        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
+    ).optional()?;
+    Ok(match found {
+        Some((true, response)) => Some(serde_json::from_str(&response)?),
+        Some((false, _)) => Some(DocumentResponse::error(
+            "idempotency_mismatch",
+            "the key belongs to a different Block structure mutation",
+        )),
+        None => None,
+    })
 }
 
 fn lookup_text_update_receipt(

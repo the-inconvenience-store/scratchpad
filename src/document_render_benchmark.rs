@@ -3,6 +3,7 @@
 #![allow(dead_code, unused_imports)]
 
 mod app;
+mod block_structure;
 mod calculation;
 mod cli;
 mod cli_docs;

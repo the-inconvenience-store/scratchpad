@@ -318,6 +318,10 @@ pub(crate) async fn dispatch_session_request(
 }
 
 impl Collaboration {
+    pub(crate) fn retire_board(&mut self, row: i64) {
+        self.grants.retain(|grant| grant.board_row != row);
+    }
+
     fn grant(&self, token: &str) -> Option<&Grant> {
         (token.len() == 64).then_some(())?;
         let now = Instant::now();

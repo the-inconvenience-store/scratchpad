@@ -1856,3 +1856,108 @@ fn keybinds_reject_equivalent_conflicts_and_restore_registered_defaults() -> any
     assert_eq!(call(&["get", action], None)?["keybinding"], *default);
     Ok(())
 }
+
+#[test]
+fn block_delete_requires_confirmation_and_leaves_no_placeholder_in_the_catalog()
+-> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let call = |args: &[&str], code: Option<&str>| -> anyhow::Result<serde_json::Value> {
+        let result = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .output()?;
+        if let Some(code) = code {
+            assert!(!result.status.success(), "unexpected success: {args:?}");
+            let error: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+            assert_eq!(error["error"]["code"], code);
+            return Ok(error);
+        }
+        anyhow::ensure!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(serde_json::from_slice(&result.stdout)?)
+    };
+    let created = call(
+        &[
+            "doc",
+            "create",
+            "--title",
+            "Deletion fixture",
+            "--idempotency-key",
+            "new-doc",
+            "--json",
+        ],
+        None,
+    )?;
+    let doc = created["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("document ID missing"))?;
+    let file = home.path().join("draft.txt");
+    std::fs::write(&file, "remove this exact block\n")?;
+    let created = call(
+        &[
+            "block",
+            "create",
+            "--doc",
+            doc,
+            "--idempotency-key",
+            "new-block",
+            "--file",
+            file.to_str()
+                .ok_or_else(|| anyhow::anyhow!("fixture path"))?,
+            "--json",
+        ],
+        None,
+    )?;
+    let block = created["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Block ID missing"))?;
+    let list = || call(&["block", "list", "--doc", doc, "--json"], None);
+    let before = list()?;
+    assert_eq!(before["blocks"][0]["id"], block);
+    call(
+        &["block", "delete", "--doc", doc, block, "--json"],
+        Some("invalid_input"),
+    )?;
+    let preview = call(
+        &[
+            "block",
+            "delete",
+            "--doc",
+            doc,
+            block,
+            "--dry-run",
+            "--json",
+        ],
+        None,
+    )?;
+    assert_eq!(preview["deletion"]["block"], block);
+    assert_eq!(list()?, before);
+    let revision = preview["deletion"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("preview revision missing"))?;
+    let mut delete = vec![
+        "block",
+        "delete",
+        "--doc",
+        doc,
+        block,
+        "--confirm",
+        "--if-revision",
+        "rev_2_1",
+        "--idempotency-key",
+        "remove-block",
+        "--json",
+    ];
+    call(&delete, Some("conflict"))?;
+    assert_eq!(list()?, before);
+    delete[7] = revision;
+    let receipt = call(&delete, None)?;
+    assert_eq!(receipt["deleted_block"], block);
+    assert_eq!(list()?["blocks"], serde_json::json!([]));
+    assert_eq!(call(&delete, None)?, receipt);
+    Ok(())
+}
