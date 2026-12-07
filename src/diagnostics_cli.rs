@@ -4,10 +4,13 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    calculation::{CalculationFinding, inspect_calculations, supports_calculations},
+    calculation::{
+        CalculationFinding, CalculationInspectionError, MAX_CLI_FORMULA_BYTES,
+        inspect_calculations, supports_calculations,
+    },
     editor_preferences::EditorPreferences,
     language::detect_syntax,
-    store::Store,
+    store::{Store, StoreError},
     workspace::{DocumentResponse, DocumentResult, TEXT_LIMIT, parse_id},
 };
 
@@ -52,18 +55,22 @@ impl DiagnosticsRequest {
                 "provide a document ID and Block ID",
             ));
         };
-        let Some(snapshot) = store.get_text_block(document_id, block_id)? else {
-            return Ok(DocumentResponse::error(
-                "not_found",
-                "text Block not found in this document",
-            ));
+        let snapshot = match store.get_text_block_bounded(document_id, block_id, Some(TEXT_LIMIT)) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                return Ok(DocumentResponse::error(
+                    "not_found",
+                    "text Block not found in this document",
+                ));
+            }
+            Err(StoreError::TextBlockTooLarge) => {
+                return Ok(DocumentResponse::error(
+                    "input_too_large",
+                    "inspect a text Block of at most 1 MiB",
+                ));
+            }
+            Err(error) => return Err(error.into()),
         };
-        if snapshot.body.len() > TEXT_LIMIT {
-            return Ok(DocumentResponse::error(
-                "input_too_large",
-                "inspect a text Block of at most 1 MiB",
-            ));
-        }
         let syntax = snapshot
             .manual_syntax
             .unwrap_or_else(|| detect_syntax(&snapshot.body));
@@ -71,13 +78,23 @@ impl DiagnosticsRequest {
             let enabled = EditorPreferences::load(store)?.calculations;
             let supported = supports_calculations(syntax.id);
             let (results, truncated) = if enabled && supported {
-                let Some(results) = inspect_calculations(&snapshot.body, rates) else {
-                    return Ok(DocumentResponse::error(
-                        "calculation_timeout",
-                        "inspect a smaller Block or simplify its formulas",
-                    ));
-                };
-                results
+                match inspect_calculations(&snapshot.body, syntax.id, rates) {
+                    Ok(results) => results,
+                    Err(CalculationInspectionError::Timeout) => {
+                        return Ok(DocumentResponse::error(
+                            "calculation_timeout",
+                            "inspect a smaller Block or simplify its formulas",
+                        ));
+                    }
+                    Err(CalculationInspectionError::FormulaTooLong) => {
+                        return Ok(DocumentResponse::error(
+                            "input_too_large",
+                            format!(
+                                "split formulas longer than {MAX_CLI_FORMULA_BYTES} bytes into smaller formulas"
+                            ),
+                        ));
+                    }
+                }
             } else {
                 (Vec::new(), false)
             };

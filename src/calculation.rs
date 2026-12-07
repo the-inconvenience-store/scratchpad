@@ -689,25 +689,57 @@ impl fend_core::Interrupt for CalculationDeadline {
     }
 }
 
+pub(crate) const MAX_CLI_FORMULA_BYTES: usize = 256;
+
+#[derive(Debug)]
+pub(crate) enum CalculationInspectionError {
+    Timeout,
+    FormulaTooLong,
+}
+
 pub(crate) fn inspect_calculations(
     body: &str,
+    syntax: &str,
     rates: Arc<HashMap<String, f64>>,
-) -> Option<(Vec<CalculationFinding>, bool)> {
+) -> Result<(Vec<CalculationFinding>, bool), CalculationInspectionError> {
     const MAX_RESULTS: usize = 100;
     const MAX_VALUE_BYTES: usize = 4096;
     let deadline = CalculationDeadline(Instant::now() + Duration::from_millis(750));
     let formulas = formula_lines(body);
+    let plain_text_suggestions;
+    let visible = if syntax == MARKDOWN_ID {
+        &formulas
+    } else {
+        plain_text_suggestions = scan_formulas(body, true);
+        &plain_text_suggestions
+    };
+    // Fend's interrupt only bounds evaluation, not recursive parsing.
+    if visible
+        .iter()
+        .any(|formula| formula.expression.len() > MAX_CLI_FORMULA_BYTES)
+    {
+        return Err(CalculationInspectionError::FormulaTooLong);
+    }
     let mut context = context_for_formulas(body, &formulas, rates, Some(&deadline));
+    let preview_context = visible
+        .iter()
+        .any(|formula| formula.displays_result && formula.existing_output.is_none())
+        .then(|| context.clone());
     let mut findings = Vec::new();
-    for formula in formulas.iter().filter(|formula| formula.displays_result) {
+    for formula in visible.iter().filter(|formula| formula.displays_result) {
         if deadline.should_interrupt() {
-            return None;
+            return Err(CalculationInspectionError::Timeout);
         }
-        let Some(result) = displayed_value(
-            &body[formula.expression.clone()],
-            &mut context,
-            Some(&deadline),
-        ) else {
+        let expression = &body[formula.expression.clone()];
+        let result = if let Some(preview) = preview_context
+            .as_ref()
+            .filter(|_| formula.existing_output.is_none())
+        {
+            displayed_value(expression, &mut preview.clone(), Some(&deadline))
+        } else {
+            displayed_value(expression, &mut context, Some(&deadline))
+        };
+        let Some(result) = result else {
             continue;
         };
         let value = result.get_main_result();
@@ -722,7 +754,7 @@ pub(crate) fn inspect_calculations(
             None
         };
         if findings.len() == MAX_RESULTS {
-            return Some((findings, true));
+            return Ok((findings, true));
         }
         let end = value.floor_char_boundary(value.len().min(MAX_VALUE_BYTES));
         findings.push(CalculationFinding {
@@ -732,7 +764,10 @@ pub(crate) fn inspect_calculations(
             value_truncated: end != value.len(),
         });
     }
-    (!deadline.should_interrupt()).then_some((findings, false))
+    if deadline.should_interrupt() {
+        return Err(CalculationInspectionError::Timeout);
+    }
+    Ok((findings, false))
 }
 
 fn evaluate_formula(
@@ -866,6 +901,10 @@ fn context_for_formulas(
 }
 
 fn formula_lines(body: &str) -> Vec<FormulaLine> {
+    scan_formulas(body, false)
+}
+
+fn scan_formulas(body: &str, include_fenced_suggestions: bool) -> Vec<FormulaLine> {
     let mut formulas = Vec::new();
     let mut line_start = 0;
     let mut in_markdown_fence = false;
@@ -878,7 +917,10 @@ fn formula_lines(body: &str) -> Vec<FormulaLine> {
             line_start += segment.len();
             continue;
         }
-        if !in_markdown_fence && let Some(formula) = parse_formula_line(line, line_start) {
+        if (!in_markdown_fence || include_fenced_suggestions)
+            && let Some(formula) = parse_formula_line(line, line_start)
+            && (!in_markdown_fence || formula.displays_result && formula.existing_output.is_none())
+        {
             formulas.push(formula);
         }
         line_start += segment.len();
@@ -1064,6 +1106,23 @@ mod tests {
 
     fn suggestion(body: &str, syntax: &str, rates: Arc<HashMap<String, f64>>) -> Option<String> {
         calculation_suggestion(body, body.len(), &[block(body, syntax)], rates)
+    }
+
+    #[test]
+    fn inspection_matches_plain_text_completion_between_fence_markers() -> anyhow::Result<()> {
+        let body = "~~~\n2 + 2 =\n~~~";
+        let rates = Arc::new(HashMap::new());
+        let offset = "~~~\n2 + 2 =".len();
+        let editor =
+            calculation_suggestion(body, offset, &[block(body, PLAIN_TEXT_ID)], rates.clone());
+        let (cli, _) = inspect_calculations(body, PLAIN_TEXT_ID, rates)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(editor.as_deref(), Some(" 4"));
+        assert_eq!(
+            cli.first().map(|result| result.value.as_str()),
+            editor.as_deref().map(str::trim)
+        );
+        Ok(())
     }
 
     #[test]

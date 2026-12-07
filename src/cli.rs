@@ -388,6 +388,7 @@ Usage: sp calculate --doc <id> <block> [--json]
 
 Evaluate inline formulas in a saved text Block without changing it or moving focus.
 Offsets are UTF-8 bytes in the saved body. Only a running app can supply cached exchange rates.
+Inspect Blocks up to 1 MiB. Long formulas must be split into shorter formulas.
 
 Example: sp calculate --doc doc_2 blk_3 --json";
     let usage = if calculate {

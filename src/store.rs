@@ -41,6 +41,8 @@ pub enum StoreError {
     IdempotencyMismatch,
     #[error("a newer GUI snapshot superseded this save")]
     SupersededSave,
+    #[error("text Block exceeds the read limit")]
+    TextBlockTooLarge,
 }
 
 pub(crate) enum TextBlockError {
@@ -443,28 +445,44 @@ impl Store {
         document: i64,
         block: i64,
     ) -> Result<Option<TextBlockSnapshot>, StoreError> {
-        Ok(self
+        self.get_text_block_bounded(document, block, None)
+    }
+
+    pub(crate) fn get_text_block_bounded(
+        &self,
+        document: i64,
+        block: i64,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<TextBlockSnapshot>, StoreError> {
+        let snapshot = self
             .connect_read_only()?
             .query_row(
-                "SELECT b.body, v.revision, b.syntax, b.syntax_manually_selected FROM blocks b
+                "SELECT CASE WHEN ?3 IS NULL OR length(CAST(b.body AS BLOB)) <= ?3 THEN b.body END,
+                        v.revision, b.syntax, b.syntax_manually_selected FROM blocks b
              JOIN block_identities bi ON bi.block_id = b.id
              JOIN document_identities di ON di.document_id = b.document_id
              JOIN document_content_versions v ON v.document_id = b.document_id
              WHERE di.id = ?1 AND bi.public_id = ?2 AND b.kind = 'text'",
-                params![document, block],
+                params![document, block, max_bytes],
                 |row| {
-                    Ok(TextBlockSnapshot {
-                        body: row.get(0)?,
+                    Ok(Some(TextBlockSnapshot {
+                        body: match row.get(0)? {
+                            Some(body) => body,
+                            None => return Ok(None),
+                        },
                         revision: row.get(1)?,
                         manual_syntax: if row.get::<_, bool>(3)? {
                             Some(crate::language::syntax_by_id(&row.get::<_, String>(2)?))
                         } else {
                             None
                         },
-                    })
+                    }))
                 },
             )
-            .optional()?)
+            .optional()?;
+        snapshot
+            .map(|body| body.ok_or(StoreError::TextBlockTooLarge))
+            .transpose()
     }
 
     pub(crate) fn live_text_block_row(&self, public_id: i64) -> Result<Option<i64>, StoreError> {

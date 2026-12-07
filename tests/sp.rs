@@ -677,7 +677,7 @@ fn detects_and_calculates_a_closed_markdown_block_without_changing_it() -> anyho
     let inspect = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
         Ok(serde_json::from_slice(&sp(args)?)?)
     };
-    let fixture = "# Café budget\nprice = 12\nprice * 3 = 36\n5 * 3 =\n2 + 1 = handwritten\n```\n7 + 8 =\n```\n";
+    let fixture = "# Café budget\nprice = 12\nprice * 3 = 36\n5 * 3 =\nans * 2 = 72\n2 + 1 = handwritten\n```\n7 + 8 =\n```\n";
     let file = home.path().join("budget.md");
     std::fs::write(&file, fixture)?;
     let path = file
@@ -712,7 +712,7 @@ fn detects_and_calculates_a_closed_markdown_block_without_changing_it() -> anyho
     let results = calculations["diagnostics"]["results"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("expected structured results"))?;
-    assert_eq!(results.len(), 2, "{calculations}");
+    assert_eq!(results.len(), 3, "{calculations}");
     assert_eq!(results[0]["value"], "36");
     let [start, end] = serde_json::from_value::<[usize; 2]>(results[0]["output_bytes"].clone())?;
     assert_eq!(fixture.get(start..end), Some("36"));
@@ -721,6 +721,7 @@ fn detects_and_calculates_a_closed_markdown_block_without_changing_it() -> anyho
     assert_eq!(fixture.get(start..end), Some("price * 3"));
     assert_eq!(results[1]["value"], "15");
     assert!(results[1]["output_bytes"].is_null());
+    assert_eq!(results[2]["value"], "72");
     assert_eq!(
         sp(&["block", "get", "--doc", document, block, "--raw"])?,
         fixture.as_bytes()
