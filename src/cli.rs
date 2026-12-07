@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, ErrorKind, Read as _, Write as _},
+    io::{self, ErrorKind, Read as _, Write},
     os::unix::{ffi::OsStringExt as _, fs::PermissionsExt as _},
     path::{Path, PathBuf},
     process::Command,
@@ -54,6 +54,7 @@ const HELP: &str = "\
 Usage: sp
        sp <file>...
        sp open [--] <file>...
+       sp docs [<topic>...] [--json | --schema [request|response|error]]
        sp doc list [--json]
        sp doc get <id> [--json]
        sp doc create --idempotency-key <key> [--title <title>] [--json]
@@ -68,6 +69,8 @@ Usage: sp
        sp prefs --help
        sp keybind --help
 
+Use sp docs for offline workflows and the installed command index.
+
 With no arguments, open Scratchpad. With files, import them into the active document.
 
 Options:
@@ -77,54 +80,60 @@ Options:
 pub(crate) const ENTRY_ARG: &str = "--scratchpad-cli";
 
 pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
-    let paths = match args.as_slice() {
+    run_with_help(&args, &mut io::stdout())
+}
+
+pub(crate) fn capture_help(path: &str) -> Result<String> {
+    let args = path
+        .split_whitespace()
+        .map(OsString::from)
+        .chain([OsString::from("--help")])
+        .collect::<Vec<_>>();
+    let mut bytes = Vec::new();
+    anyhow::ensure!(
+        run_with_help(&args, &mut bytes)? == ExitCode::SUCCESS,
+        "no help for {path}"
+    );
+    Ok(String::from_utf8(bytes)?)
+}
+
+fn run_with_help(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    let files_only = || {
+        !args
+            .last()
+            .is_some_and(|arg| arg == "--help" || arg == "-h")
+            && args.iter().all(|path| Path::new(path).is_file())
+    };
+    let paths = match args {
         [arg] if arg == "--help" || arg == "-h" => {
-            writeln!(io::stdout().lock(), "{HELP}")?;
+            writeln!(help, "{HELP}")?;
             return Ok(ExitCode::SUCCESS);
         }
         [arg] if arg == "--version" || arg == "-V" => {
             writeln!(io::stdout().lock(), "sp {}", env!("CARGO_PKG_VERSION"))?;
             return Ok(ExitCode::SUCCESS);
         }
-        [arg, rest @ ..] if arg == "doc" && !rest.is_empty() => return run_documents(rest),
-        [arg, command, ..]
-            if arg == "block"
-                && matches!(
-                    command.to_str(),
-                    Some("create" | "get" | "update" | "--help" | "-h")
-                ) =>
-        {
-            return run_blocks(&args[1..]);
+        [arg, rest @ ..] if arg == "docs" => return crate::cli_docs::run(rest, help),
+        [arg, rest @ ..] if arg == "doc" && !rest.is_empty() => return run_documents(rest, help),
+        [arg, command, ..] if arg == "block" && crate::cli_docs::accepts(arg, command) => {
+            return run_blocks(&args[1..], help);
         }
         [arg, command, ..]
-            if arg == "whiteboard"
-                && matches!(
-                    command.to_str(),
-                    Some("overview" | "inspect" | "render" | "watch" | "session" | "--help" | "-h")
-                )
-                && !args.iter().all(|path| Path::new(path).is_file()) =>
+            if arg == "whiteboard" && crate::cli_docs::accepts(arg, command) && !files_only() =>
         {
-            return run_whiteboards(&args[1..]);
+            return run_whiteboards(&args[1..], help);
         }
-        [arg, rest @ ..]
-            if arg == "search" && !args.iter().all(|path| Path::new(path).is_file()) =>
-        {
-            return run_search(rest);
+        [arg, rest @ ..] if arg == "search" && !files_only() => {
+            return run_search(rest, help);
         }
-        [arg, rest @ ..]
-            if arg == "calculate" && !args.iter().all(|path| Path::new(path).is_file()) =>
-        {
-            return run_diagnostics(rest, DiagnosticsKind::Calculations);
+        [arg, rest @ ..] if arg == "calculate" && !files_only() => {
+            return run_diagnostics(rest, DiagnosticsKind::Calculations, help);
         }
-        [arg, rest @ ..]
-            if arg == "spellcheck" && !args.iter().all(|path| Path::new(path).is_file()) =>
-        {
-            return run_diagnostics(rest, DiagnosticsKind::Spellcheck);
+        [arg, rest @ ..] if arg == "spellcheck" && !files_only() => {
+            return run_diagnostics(rest, DiagnosticsKind::Spellcheck, help);
         }
         [arg, command, rest @ ..]
-            if arg == "syntax"
-                && matches!(command.to_str(), Some("detect" | "--help" | "-h"))
-                && !args.iter().all(|path| Path::new(path).is_file()) =>
+            if arg == "syntax" && crate::cli_docs::accepts(arg, command) && !files_only() =>
         {
             return run_diagnostics(
                 if command == "detect" {
@@ -133,24 +142,24 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
                     &args[1..]
                 },
                 DiagnosticsKind::Syntax,
+                help,
             );
         }
-        [arg, rest @ ..]
-            if arg == "theme"
-                && !rest.is_empty()
-                && !args.iter().all(|path| Path::new(path).is_file()) =>
-        {
-            return run_themes(rest);
+        [arg, rest @ ..] if arg == "theme" && !rest.is_empty() && !files_only() => {
+            return run_themes(rest, help);
         }
-        [arg, rest @ ..]
-            if arg == "prefs" && !args.iter().all(|path| Path::new(path).is_file()) =>
-        {
-            return run_preferences(rest);
+        [arg, rest @ ..] if arg == "prefs" && !files_only() => {
+            return run_preferences(rest, help);
         }
-        [arg, rest @ ..]
-            if arg == "keybind" && !args.iter().all(|path| Path::new(path).is_file()) =>
-        {
-            return run_keybindings(rest);
+        [arg, rest @ ..] if arg == "keybind" && !files_only() => {
+            return run_keybindings(rest, help);
+        }
+        [arg, flag] if arg == "open" && (flag == "--help" || flag == "-h") => {
+            writeln!(
+                help,
+                "Usage: sp open [--] <file>...\n\nOpen Scratchpad and import the named files into its active document.\n\nExample: sp open -- ./draft.md"
+            )?;
+            return Ok(ExitCode::SUCCESS);
         }
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
@@ -192,11 +201,11 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_documents(args: &[OsString]) -> Result<ExitCode> {
+fn run_documents(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     if let [command, rest @ ..] = args
         && command == "delete"
     {
-        return run_document_deletion(rest);
+        return run_document_deletion(rest, help);
     }
     const USAGE: &str = "\
 Usage: sp doc list [--json]
@@ -219,7 +228,7 @@ Example: sp doc open doc_2 --json";
         || matches!(args, [command, option]
             if matches!(command.to_str(), Some("list" | "get" | "create" | "rename" | "open" | "close")) && (option == "--help" || option == "-h"))
     {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let (command, json) = if let [command, options @ ..] = unparsed
@@ -254,7 +263,7 @@ Example: sp doc open doc_2 --json";
     output_response(execute_command(command, USAGE), json)
 }
 
-fn run_document_deletion(args: &[OsString]) -> Result<ExitCode> {
+fn run_document_deletion(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp doc delete <id> --dry-run [--if-revision <revision>] [--json]
        sp doc delete <id> --confirm --if-revision <revision> --idempotency-key <key> [--json]
@@ -265,7 +274,7 @@ Deleting the active document selects a remaining tab or opens a new empty one.
 
 Example: sp doc delete doc_2 --dry-run --json";
     if matches!(args, [help] if help == "--help" || help == "-h") {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let json = args.iter().any(|arg| arg == "--json");
@@ -339,7 +348,7 @@ fn execute_command(command: Option<DocumentCommand>, usage: &str) -> DocumentRes
     }
 }
 
-fn run_blocks(args: &[OsString]) -> Result<ExitCode> {
+fn run_blocks(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp block create --doc <id> --idempotency-key <key> (--stdin | --file <path>) [--json]
        sp block create --kind whiteboard --doc <id> --idempotency-key <key> [--json]
@@ -353,7 +362,7 @@ Text input is UTF-8, at most 1 MiB, and cannot contain the reserved Block separa
 
 Example: printf 'first line\\n' | sp block create --doc doc_2 --idempotency-key example --stdin --json";
     if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let json = args.iter().any(|arg| arg == "--json");
@@ -484,7 +493,11 @@ fn parse_block(args: &[OsString]) -> Result<Option<DocumentCommand>> {
     })
 }
 
-fn run_diagnostics(args: &[OsString], kind: DiagnosticsKind) -> Result<ExitCode> {
+fn run_diagnostics(
+    args: &[OsString],
+    kind: DiagnosticsKind,
+    help: &mut dyn Write,
+) -> Result<ExitCode> {
     const SYNTAX_USAGE: &str = "\
 Usage: sp syntax detect --doc <id> <block> [--json]
 
@@ -513,7 +526,7 @@ Example: sp spellcheck --doc doc_2 blk_3 --json";
         DiagnosticsKind::Spellcheck => SPELLCHECK_USAGE,
     };
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
-        writeln!(io::stdout().lock(), "{usage}")?;
+        writeln!(help, "{usage}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let json = args.last().is_some_and(|arg| arg == "--json");
@@ -538,7 +551,7 @@ Example: sp spellcheck --doc doc_2 blk_3 --json";
     output_response(response, json)
 }
 
-fn run_search(args: &[OsString]) -> Result<ExitCode> {
+fn run_search(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp search <query> [--doc <id>] [--limit <n>] [--json]
 
@@ -548,7 +561,7 @@ The result IDs work with sp block get. Match offsets are UTF-8 bytes within the 
 
 Example: sp search 'release notes' --limit 10 --json";
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let json = args
@@ -559,26 +572,26 @@ Example: sp search 'release notes' --limit 10 --json";
     output_response(execute_command(command, USAGE), json)
 }
 
-fn run_whiteboards(args: &[OsString]) -> Result<ExitCode> {
+fn run_whiteboards(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     if let [command, rest @ ..] = args
         && command == "watch"
     {
-        return run_whiteboard_watch(rest);
+        return run_whiteboard_watch(rest, help);
     }
     if let [command, rest @ ..] = args
         && command == "session"
     {
-        return run_whiteboard_sessions(rest);
+        return run_whiteboard_sessions(rest, help);
     }
     if let [command, rest @ ..] = args
         && command == "render"
     {
-        return run_whiteboard_render(rest);
+        return run_whiteboard_render(rest, help);
     }
     const USAGE: &str = "\
-Usage: sp whiteboard overview --doc <id> <board> [--json]
-       sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--json]
-       sp whiteboard inspect --doc <id> <board> --element <id> [--json]
+Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
+       sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--session <token>] [--json]
+       sp whiteboard inspect --doc <id> <board> --element <id> [--session <token>] [--json]
        sp whiteboard render --help
        sp whiteboard watch --help
        sp whiteboard session --help
@@ -591,7 +604,7 @@ Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
     let json = args.last().is_some_and(|arg| arg == "--json");
     let args = if json { &args[..args.len() - 1] } else { args };
     if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let command = match args {
@@ -608,7 +621,7 @@ Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
     output_response(execute_command(command, USAGE), json)
 }
 
-fn run_whiteboard_render(args: &[OsString]) -> Result<ExitCode> {
+fn run_whiteboard_render(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp whiteboard render --doc <id> <board> --at <revision> --bounds <x,y,width,height> --output <png> [--json]
 
@@ -620,7 +633,7 @@ Example: sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,54
     let json = args.last().is_some_and(|arg| arg == "--json");
     let args = if json { &args[..args.len() - 1] } else { args };
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let Some((command, output)) = parse_whiteboard_render(args) else {
@@ -642,7 +655,7 @@ Example: sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,54
         DocumentResult::WhiteboardRenderReady { render_ready } => render_ready
             .render(&workspace, output)
             .unwrap_or_else(|error| DocumentResponse::error("render_error", format!("{error:#}"))),
-        DocumentResult::Error { .. } => response,
+        DocumentResult::Error(_) => response,
         _ => DocumentResponse::error(
             "unsupported_version",
             "restart Scratchpad with a version that supports region rendering",
@@ -683,7 +696,7 @@ fn parse_whiteboard_render(args: &[OsString]) -> Option<(WhiteboardRequest, &Pat
     ))
 }
 
-fn run_whiteboard_sessions(args: &[OsString]) -> Result<ExitCode> {
+fn run_whiteboard_sessions(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp whiteboard session request --doc <id> <board> --bounds <x,y,w,h> --agent <label> --mode <observe|suggest|edit> --minutes <1..120> [--json]
        sp whiteboard session status <token> [--json]
@@ -696,7 +709,7 @@ Example: sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --
     let json = args.last().is_some_and(|arg| arg == "--json");
     let args = if json { &args[..args.len() - 1] } else { args };
     if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let parse = || match args {
@@ -738,7 +751,7 @@ Example: sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --
     )
 }
 
-fn run_whiteboard_watch(args: &[OsString]) -> Result<ExitCode> {
+fn run_whiteboard_watch(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] [--session <token>] --ndjson
 
@@ -749,7 +762,7 @@ If a cursor expires, inspect the Whiteboard again and resume from that result's 
 
 Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let parse = || {
@@ -812,13 +825,16 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
         let response = workspace.execute(command).unwrap_or_else(|error| {
             DocumentResponse::error("workspace_error", format!("{error:#}"))
         });
+        if started
+            && let DocumentResult::Error(failure) = &response.result
+            && failure.error.code == "busy"
+        {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
         let watch = match response.result {
             DocumentResult::Watch { watch } => watch,
-            DocumentResult::Error { ref error } if started && error.code == "busy" => {
-                thread::sleep(Duration::from_millis(250));
-                continue;
-            }
-            DocumentResult::Error { .. } => return output_response(response, true),
+            DocumentResult::Error(_) => return output_response(response, true),
             _ => {
                 return output_response(
                     DocumentResponse::error(
@@ -925,7 +941,7 @@ fn write_ndjson(output: &mut impl io::Write, item: &impl serde::Serialize) -> Re
     }
 }
 
-fn run_themes(args: &[OsString]) -> Result<ExitCode> {
+fn run_themes(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp theme list [--json]
        sp theme get [--json]
@@ -937,7 +953,7 @@ Example: sp theme set 'Default Dark' --json";
     let json = args.last().is_some_and(|arg| arg == "--json");
     let args = if json { &args[..args.len() - 1] } else { args };
     if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let command = match args {
@@ -954,7 +970,7 @@ Example: sp theme set 'Default Dark' --json";
     )
 }
 
-fn run_preferences(args: &[OsString]) -> Result<ExitCode> {
+fn run_preferences(args: &[OsString], help_out: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp prefs list [--json]
        sp prefs get <name> [--json]
@@ -987,7 +1003,7 @@ Example: sp prefs set spellcheck false --json";
         _ => None,
     };
     if let Some(help) = help {
-        writeln!(io::stdout().lock(), "{help}")?;
+        writeln!(help_out, "{help}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let command = match args {
@@ -1019,7 +1035,7 @@ Example: sp prefs set spellcheck false --json";
     )
 }
 
-fn run_keybindings(args: &[OsString]) -> Result<ExitCode> {
+fn run_keybindings(args: &[OsString], help_out: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp keybind list [--json]
        sp keybind get <action> [--json]
@@ -1054,7 +1070,7 @@ Example: sp keybind set create-block-after secondary-alt-j --json";
         _ => None,
     };
     if let Some(help) = help {
-        writeln!(io::stdout().lock(), "{help}")?;
+        writeln!(help_out, "{help}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let command = match args {
@@ -1088,14 +1104,14 @@ Example: sp keybind set create-block-after secondary-alt-j --json";
     )
 }
 
-fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
+pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
     if matches!(
         response.result,
         DocumentResult::SpellingInput { .. } | DocumentResult::WhiteboardRenderReady { .. }
     ) {
         bail!("unexpected internal input");
     }
-    if let DocumentResult::Error { error } = &response.result {
+    if let DocumentResult::Error(crate::workspace::QueryFailure { error }) = &response.result {
         let mut stderr = io::stderr().lock();
         if json {
             serde_json::to_writer(&mut stderr, &response)?;
@@ -1119,8 +1135,8 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
             DocumentResult::One { document } => write_document(&mut stdout, &document)?,
             DocumentResult::Text { body, .. } => stdout.write_all(body.as_bytes())?,
             DocumentResult::BlockCreated { block } => writeln!(stdout, "{block}")?,
-            DocumentResult::BlockUpdated { block, revision } => {
-                writeln!(stdout, "{block}\t{revision}")?
+            DocumentResult::BlockUpdated(receipt) => {
+                writeln!(stdout, "{}\t{}", receipt.block, receipt.revision)?
             }
             DocumentResult::DeletionPreview {
                 deletion_preview: scope,
@@ -1190,7 +1206,7 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
                 serde_json::to_writer_pretty(&mut stdout, &render)?;
                 writeln!(stdout)?;
             }
-            DocumentResult::Error { .. } => {}
+            DocumentResult::Error(_) => {}
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -32,6 +32,7 @@ numbat-exchange-rates = { version = "0.6.0", features = ["fetch-exchangerates"] 
 resvg = "0.46"
 rusqlite = { version = "0.37", features = ["bundled"] }
 ropey = { version = "=2.0.0-beta.1", features = ["metric_lines_lf", "metric_utf16"] }
+schemars = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"

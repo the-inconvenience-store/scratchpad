@@ -309,10 +309,10 @@ fn parse_text_update<'a>(
 }
 
 fn update_receipt(block: String, document: i64, revision: i64) -> DocumentResponse {
-    DocumentResponse::new(DocumentResult::BlockUpdated {
+    DocumentResponse::new(DocumentResult::BlockUpdated(BlockUpdateReceipt {
         block,
         revision: format_revision(document, revision),
-    })
+    }))
 }
 
 fn text_error(error: TextBlockError, document: i64, block: Option<String>) -> DocumentResponse {
@@ -330,7 +330,7 @@ fn text_error(error: TextBlockError, document: i64, block: Option<String>) -> Do
         ),
         TextBlockError::Conflict(revision) => {
             let revision = format_revision(document, revision);
-            DocumentResponse::new(DocumentResult::Error {
+            DocumentResponse::new(DocumentResult::Error(QueryFailure {
                 error: QueryError {
                     code: "conflict".to_owned(),
                     message: format!(
@@ -340,7 +340,7 @@ fn text_error(error: TextBlockError, document: i64, block: Option<String>) -> Do
                     document: Some(format!("doc_{document}")),
                     block,
                 },
-            })
+            }))
         }
     }
 }
@@ -443,7 +443,7 @@ impl DeletionMode<'_> {
         let missing =
             || DocumentResponse::error("not_found", "document not found; see sp doc list");
         let conflict = |revision: i64| {
-            DocumentResponse::new(DocumentResult::Error {
+            DocumentResponse::new(DocumentResult::Error(QueryFailure {
                 error: QueryError {
                     code: "conflict".to_owned(),
                     message: "document changed; preview removal again with sp doc delete --dry-run"
@@ -452,7 +452,7 @@ impl DeletionMode<'_> {
                     document: Some(format!("doc_{id}")),
                     block: None,
                 },
-            })
+            }))
         };
         let preview = match self {
             Self::Preview { expected } => match store.preview_document_deletion(id)? {
@@ -622,10 +622,7 @@ pub(crate) enum DocumentResult {
         #[serde(skip_serializing_if = "Option::is_none")]
         revision: Option<String>,
     },
-    BlockUpdated {
-        block: String,
-        revision: String,
-    },
+    BlockUpdated(BlockUpdateReceipt),
     BlockCreated {
         block: String,
     },
@@ -676,19 +673,30 @@ pub(crate) enum DocumentResult {
     Session {
         session: SessionReport,
     },
-    Error {
-        error: QueryError,
-    },
+    Error(QueryFailure),
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct DocumentResponse {
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+pub(crate) struct BlockUpdateReceipt {
+    pub block: String,
+    pub revision: String,
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+pub(crate) struct QueryFailure {
+    pub error: QueryError,
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+pub(crate) struct WireResponse<T> {
     version: u32,
     #[serde(flatten)]
-    pub result: DocumentResult,
+    pub result: T,
 }
 
-#[derive(Debug, Serialize, Deserialize, thiserror::Error)]
+pub(crate) type DocumentResponse = WireResponse<DocumentResult>;
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema, thiserror::Error)]
 #[error("{message}")]
 pub(crate) struct QueryError {
     pub(crate) code: String,
@@ -710,7 +718,7 @@ impl DocumentResponse {
     }
 
     pub fn error(code: &'static str, message: impl Into<String>) -> Self {
-        Self::new(DocumentResult::Error {
+        Self::new(DocumentResult::Error(QueryFailure {
             error: QueryError {
                 code: code.to_owned(),
                 message: message.into(),
@@ -718,7 +726,7 @@ impl DocumentResponse {
                 document: None,
                 block: None,
             },
-        })
+        }))
     }
 
     pub(crate) fn revision_conflict(
@@ -727,7 +735,7 @@ impl DocumentResponse {
         revision: String,
         message: &'static str,
     ) -> Self {
-        Self::new(DocumentResult::Error {
+        Self::new(DocumentResult::Error(QueryFailure {
             error: QueryError {
                 code: "conflict".to_owned(),
                 message: message.to_owned(),
@@ -735,7 +743,7 @@ impl DocumentResponse {
                 document: Some(document),
                 block: Some(block),
             },
-        })
+        }))
     }
 }
 

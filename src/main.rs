@@ -2,6 +2,7 @@ mod app;
 mod benchmark;
 mod calculation;
 mod cli;
+mod cli_docs;
 mod collaboration;
 mod diagnostics_cli;
 mod documents;

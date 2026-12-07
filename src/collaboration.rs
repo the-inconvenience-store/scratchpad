@@ -489,9 +489,9 @@ impl Scratchpad {
             (Control::Approve, State::Pending) | (Control::Resume, State::Paused)
         ) && let Some(response) =
             self.settle_content_read(|active| active == document, window, cx)
-            && let DocumentResult::Error { error } = response.result
+            && let DocumentResult::Error(failure) = response.result
         {
-            return Err(error.into());
+            return Err(failure.error.into());
         }
         let grant = &mut self.collaboration.grants[index];
         match (control, grant.state) {

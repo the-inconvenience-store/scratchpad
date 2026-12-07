@@ -203,6 +203,98 @@ fn document_create_replays_original_receipt_without_adding_a_second_document() -
 }
 
 #[test]
+fn installed_help_leads_to_an_offline_revision_checked_update() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str]| -> anyhow::Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    assert!(sp(&["--help"])?.contains("sp docs"));
+    assert!(sp(&["docs"])?.contains("sp docs block update"));
+    let index: serde_json::Value = serde_json::from_str(&sp(&["docs", "--json"])?)?;
+    let commands = index["commands"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing command index"))?;
+    let update = commands
+        .iter()
+        .find(|command| command["path"] == "block update")
+        .ok_or_else(|| anyhow::anyhow!("missing Block update contract"))?;
+    let response: serde_json::Value =
+        serde_json::from_str(&sp(&["docs", "block", "update", "--schema", "response"])?)?;
+    assert_eq!(update["schemas"]["response"], response["$id"]);
+    assert_eq!(response["properties"]["revision"]["type"], "string");
+    assert!(
+        !home.path().join("Library").exists(),
+        "discovery opened the workspace"
+    );
+
+    let replacement = home.path().join("replacement.txt");
+    std::fs::write(&replacement, "original")?;
+    let file = replacement
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("fixture path is not UTF-8"))?;
+    let create: serde_json::Value = serde_json::from_str(&sp(&[
+        "doc",
+        "create",
+        "--idempotency-key",
+        "docs-example-doc",
+        "--json",
+    ])?)?;
+    let doc = create["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no document ID"))?;
+    let create: serde_json::Value = serde_json::from_str(&sp(&[
+        "block",
+        "create",
+        "--doc",
+        doc,
+        "--idempotency-key",
+        "docs-example-create",
+        "--file",
+        file,
+        "--json",
+    ])?)?;
+    let block = create["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no Block ID"))?;
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&sp(&["block", "get", "--doc", doc, block, "--json"])?)?;
+    let revision = snapshot["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no revision"))?;
+    std::fs::write(&replacement, "corrected")?;
+    let write: serde_json::Value = serde_json::from_str(&sp(&[
+        "block",
+        "update",
+        "--doc",
+        doc,
+        block,
+        "--if-revision",
+        revision,
+        "--idempotency-key",
+        "docs-example-update",
+        "--file",
+        file,
+        "--json",
+    ])?)?;
+    assert_ne!(write["revision"], revision);
+    assert_eq!(
+        sp(&["block", "get", "--doc", doc, block, "--raw"])?,
+        "corrected"
+    );
+    Ok(())
+}
+
+#[test]
 fn text_block_stdin_is_lossless_and_scoped_to_the_closed_document() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let command = |args: &[&str]| {
