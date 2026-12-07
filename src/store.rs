@@ -20,6 +20,7 @@ use thiserror::Error;
 use crate::{
     documents::Document,
     model::{Block, BlockKind},
+    search_cli::SearchHit,
 };
 
 const DATABASE_FILENAME: &str = "blocks.sqlite3";
@@ -985,6 +986,62 @@ impl Store {
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "wal_autocheckpoint", 100)?;
         Ok(connection)
+    }
+
+    pub(crate) fn search_text(
+        &self,
+        query: &str,
+        document: Option<i64>,
+        limit: usize,
+    ) -> Result<Option<(Vec<SearchHit>, bool)>, StoreError> {
+        let mut connection = self.connect_read_only()?;
+        let snapshot = connection.transaction()?;
+        if let Some(document) = document {
+            let exists: bool = snapshot.query_row(
+                "SELECT EXISTS (SELECT 1 FROM document_identities WHERE id = ?1)",
+                [document],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+        }
+        let mut statement = snapshot.prepare(
+            "SELECT di.id, bi.public_id, b.body, instr(CAST(b.body AS BLOB), CAST(?1 AS BLOB)) AS match_at
+             FROM blocks b
+             JOIN block_identities bi ON bi.block_id = b.id
+             JOIN document_identities di ON di.document_id = b.document_id
+             WHERE b.kind = 'text' AND (?2 IS NULL OR di.id = ?2) AND match_at > 0
+             ORDER BY di.id, b.position LIMIT ?3",
+        )?;
+        let mut rows = statement.query(params![query, document, limit + 1])?;
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            if hits.len() == limit {
+                return Ok(Some((hits, true)));
+            }
+            let document: i64 = row.get(0)?;
+            let block: i64 = row.get(1)?;
+            let body = row.get_ref(2)?.as_str().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            let found = row.get::<_, usize>(3)? - 1;
+            let start = body.ceil_char_boundary(found.saturating_sub(96));
+            let end = body.floor_char_boundary((found + query.len() + 96).min(body.len()));
+            hits.push(SearchHit {
+                document: format!("doc_{document}"),
+                block: format!("blk_{block}"),
+                snippet: body[start..end].to_owned(),
+                match_bytes: [found - start, found - start + query.len()],
+                leading_truncated: start != 0,
+                trailing_truncated: end != body.len(),
+            });
+        }
+        Ok(Some((hits, false)))
     }
 
     fn connect_read_only(&self) -> Result<Connection, StoreError> {

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     documents::Document,
+    search_cli::{SearchHit, SearchRequest},
     store::{
         ClosedBlockInput, DocumentCreation, Store, StoreError, TextBlockError, TextBlockUpdate,
     },
@@ -359,6 +360,7 @@ pub(crate) enum DocumentCommand {
     TextBlock(TextBlockCommand),
     Tab(DocumentTab),
     Whiteboard(WhiteboardRequest),
+    Search(SearchRequest),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -484,6 +486,10 @@ pub(crate) enum DocumentResult {
     },
     Whiteboard {
         whiteboard: WhiteboardReport,
+    },
+    Search {
+        matches: Vec<SearchHit>,
+        truncated: bool,
     },
     Error {
         error: QueryError,
@@ -709,6 +715,7 @@ impl Workspace {
                     DocumentCommand::TextBlock(command) => command.execute_stored(&store),
                     DocumentCommand::Tab(command) => command.execute_stored(&store),
                     DocumentCommand::Whiteboard(command) => command.execute(&store),
+                    DocumentCommand::Search(command) => command.execute(&store),
                 }
             }
             WorkspaceAccess::Occupied(file) => {

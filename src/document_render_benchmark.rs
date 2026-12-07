@@ -13,6 +13,7 @@ mod global_capture;
 mod keybinds;
 mod language;
 mod model;
+mod search_cli;
 mod settings;
 mod spellcheck;
 mod store;

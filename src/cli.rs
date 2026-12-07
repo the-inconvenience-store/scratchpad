@@ -16,6 +16,7 @@ use gpui::{Context, Window};
 use crate::{
     app::Scratchpad,
     language::{detect_syntax, syntax_for_path},
+    search_cli::parse_search,
     whiteboard_cli::{WhiteboardRequest, parse_inspection},
     workspace::{
         DocumentCommand, DocumentQuery, DocumentResponse, DocumentResult, DocumentSummary,
@@ -49,6 +50,7 @@ Usage: sp
        sp doc --help
        sp block --help
        sp whiteboard --help
+       sp search <query> [--doc <id>] [--limit <n>] [--json]
 
 With no arguments, open Scratchpad. With files, import them into the active document.
 
@@ -87,6 +89,11 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
                 && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
             return run_whiteboards(&args[1..]);
+        }
+        [arg, rest @ ..]
+            if arg == "search" && !args.iter().all(|path| Path::new(path).is_file()) =>
+        {
+            return run_search(rest);
         }
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
@@ -347,6 +354,27 @@ fn parse_block(args: &[OsString]) -> Result<Option<DocumentCommand>> {
     })
 }
 
+fn run_search(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp search <query> [--doc <id>] [--limit <n>] [--json]
+
+Find literal, case-sensitive text across open and closed documents. Returns at most one match per text Block.
+Use --doc to search only one document. Limit: 1–100 (default 25). Use -- before a query starting with a dash.
+The result IDs work with sp block get. Match offsets are UTF-8 bytes within the snippet.
+
+Example: sp search 'release notes' --limit 10 --json";
+    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let json = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
+    let command = parse_search(args).map(DocumentCommand::Search);
+    output_response(execute_command(command, USAGE), json)
+}
+
 fn run_whiteboards(args: &[OsString]) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp whiteboard overview --doc <id> <board> [--json]
@@ -394,6 +422,17 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
             DocumentResult::BlockCreated { block } => writeln!(stdout, "{block}")?,
             DocumentResult::BlockUpdated { block, revision } => {
                 writeln!(stdout, "{block}\t{revision}")?
+            }
+            DocumentResult::Search { matches, truncated } => {
+                for hit in matches {
+                    writeln!(stdout, "{}\t{}\t{:?}", hit.document, hit.block, hit.snippet)?;
+                }
+                if truncated {
+                    writeln!(
+                        io::stderr().lock(),
+                        "More Blocks match; narrow the search or raise --limit."
+                    )?;
+                }
             }
             DocumentResult::Whiteboard { whiteboard } => {
                 serde_json::to_writer_pretty(&mut stdout, &whiteboard)?;

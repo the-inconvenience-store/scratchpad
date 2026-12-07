@@ -37,7 +37,6 @@ use crate::{
     },
     language::{PLAIN_TEXT_ID, detect_syntax},
     model::{Block, BlockKind, BlockLayout},
-    whiteboard_cli::WhiteboardRequest,
     workspace::DocumentResponse,
 };
 
@@ -676,9 +675,9 @@ impl Scratchpad {
         }
     }
 
-    pub(crate) fn settle_whiteboard_inspection(
+    pub(crate) fn settle_content_read(
         &mut self,
-        request: &WhiteboardRequest,
+        reads_document: impl FnOnce(i64) -> bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<DocumentResponse> {
@@ -686,7 +685,7 @@ impl Scratchpad {
             .documents
             .iter()
             .find(|document| document.id == self.active_document_id)?;
-        if !request.reads_document(active.public_id) {
+        if !reads_document(active.public_id) {
             return None;
         }
         if self.editor_text_composing(window, cx)
@@ -696,13 +695,13 @@ impl Scratchpad {
         {
             return Some(DocumentResponse::error(
                 "busy",
-                "finish the current content edit before inspecting the Whiteboard",
+                "finish the current content edit before reading this document",
             ));
         }
         self.settle_active_document(cx).err().map(|error| {
             DocumentResponse::error(
                 "workspace_error",
-                format!("could not settle the pending Whiteboard save: {error}"),
+                format!("could not settle pending edits: {error}"),
             )
         })
     }

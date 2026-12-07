@@ -573,3 +573,87 @@ fn closed_whiteboard_inspection_scopes_pages_and_stable_ids() -> anyhow::Result<
     );
     Ok(())
 }
+
+#[test]
+fn workspace_search_finds_literal_text_in_closed_documents_and_returns_resolvable_ids()
+-> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
+        let result = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(result.stdout)
+    };
+    let inspect = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&sp(args)?)?)
+    };
+    let search = "München_100%";
+    let fixture = format!("{}\0{search}{}", "→".repeat(34), "🗺".repeat(34));
+    let input = home.path().join("input.txt");
+    let path = input
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("fixture path is not UTF-8"))?;
+    std::fs::write(&input, &fixture)?;
+    for (document, block) in [("closed-a", "block-a"), ("closed-b", "block-b")] {
+        let created = inspect(&["doc", "create", "--idempotency-key", document, "--json"])?;
+        let document = created["document"]["id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+        inspect(&[
+            "block",
+            "create",
+            "--doc",
+            document,
+            "--idempotency-key",
+            block,
+            "--file",
+            path,
+            "--json",
+        ])?;
+    }
+    let first_page = inspect(&["search", search, "--limit", "1", "--json"])?;
+    assert_eq!(first_page["truncated"], true);
+    assert_eq!(first_page["matches"].as_array().map(Vec::len), Some(1));
+    let hit = &first_page["matches"][0];
+    let document = hit["document"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing match document ID"))?;
+    let block = hit["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing match Block ID"))?;
+    assert_eq!(
+        sp(&["block", "get", "--doc", document, block, "--raw"])?,
+        fixture.as_bytes()
+    );
+    let snippet = hit["snippet"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing snippet"))?;
+    let start = serde_json::from_value::<usize>(hit["match_bytes"][0].clone())?;
+    let end = serde_json::from_value::<usize>(hit["match_bytes"][1].clone())?;
+    assert_eq!(snippet.get(start..end), Some(search));
+    assert_eq!(hit["leading_truncated"], true);
+    assert_eq!(hit["trailing_truncated"], true);
+    assert_eq!(
+        inspect(&["search", search, "--doc", document, "--json"])?["truncated"],
+        false
+    );
+    assert_eq!(
+        inspect(&["search", search, "--doc", "doc_1", "--json"])?["matches"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        inspect(&["search", "MünchenX100extra", "--json"])?["matches"],
+        serde_json::json!([])
+    );
+    let docs = inspect(&["doc", "list", "--json"])?;
+    assert_eq!(docs["documents"][0]["active"], true);
+    assert_eq!(docs["documents"][1]["open"], false);
+    Ok(())
+}
