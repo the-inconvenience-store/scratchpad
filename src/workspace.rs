@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     block_structure::{BlockCatalog, BlockDeletion, BlockStructureCommand},
-    collaboration::{SessionReport, SessionRequest, SuggestionReceipt},
+    collaboration::{
+        SessionReport, SessionRequest, SuggestionReceipt, assignments::AssignmentReport,
+    },
     diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest, SpellingInput},
     documents::Document,
     keybind_cli::{self, KeybindingReport, KeybindingRequest},
@@ -714,6 +716,7 @@ pub(crate) enum DocumentResult {
         watch: WatchBatch,
     },
     Suggestion(SuggestionReceipt),
+    Assignment(AssignmentReport),
     Session {
         session: SessionReport,
     },
@@ -1213,6 +1216,11 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         ),
         DocumentCommand::Session(SessionRequest::ApplyWhiteboardEdit { .. }) => Some(
             "retry the edit with the original patch, revision, and idempotency key while the session is active",
+        ),
+        DocumentCommand::Session(SessionRequest::WhiteboardAssignment {
+            reply: Some(_), ..
+        }) => Some(
+            "retry the same assignment reply with its original idempotency key while the session is active",
         ),
         DocumentCommand::Write(_)
         | DocumentCommand::TextBlock(

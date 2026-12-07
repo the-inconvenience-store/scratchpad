@@ -808,8 +808,18 @@ enum PickerDrag {
     Width,
 }
 
-/// The whiteboard view entity. The host holds it in an `Entity<WhiteboardView>`
-/// (keyed by board id) and renders it into a tab.
+/// A host-provided thread shown over the canvas, not part of its scene.
+#[derive(Clone)]
+pub struct BoardAnnotation {
+    pub id: u64,
+    pub bounds: [f32; 4],
+    pub element: Option<u64>,
+    pub title: String,
+    pub instructions: String,
+    pub reply: Option<String>,
+}
+
+/// The whiteboard view entity. The host holds it in an `Entity<WhiteboardView>`.
 pub struct WhiteboardView {
     scene: Scene,
     style: WhiteboardStyleFn,
@@ -837,6 +847,8 @@ pub struct WhiteboardView {
     /// Stored templates, supplied by the host; shown as cards in the Pages &
     /// Images flyout.
     templates: Vec<Template>,
+    annotations: Vec<BoardAnnotation>,
+    open_annotation: Option<u64>,
     /// Screen position of an open right-click context menu (a selection's
     /// "save as template"), or `None`.
     context_menu: Option<Point<Pixels>>,
@@ -1028,6 +1040,8 @@ impl WhiteboardView {
             on_move_toolbar: None,
             saved_colors: Vec::new(),
             templates: Vec::new(),
+            annotations: Vec::new(),
+            open_annotation: None,
             context_menu: None,
             ctx_text_sub: false,
             format_flyout: false,
@@ -2722,6 +2736,165 @@ impl WhiteboardView {
         }
     }
 
+    pub fn selected_annotation_element(&self) -> Option<u64> {
+        self.selected_single()
+    }
+
+    pub fn set_annotations(
+        &mut self,
+        mut annotations: Vec<BoardAnnotation>,
+        cx: &mut Context<Self>,
+    ) {
+        for note in &mut annotations {
+            if let Some(previous) = self
+                .annotations
+                .iter()
+                .find(|previous| previous.id == note.id)
+            {
+                note.bounds = previous.bounds;
+            }
+        }
+        self.annotations = annotations;
+        self.remember_annotation_bounds();
+        cx.notify();
+    }
+
+    fn remember_annotation_bounds(&mut self) {
+        for note in &mut self.annotations {
+            if let Some(element) = note
+                .element
+                .and_then(|id| self.scene.elements.iter().find(|element| element.id == id))
+            {
+                let (left, top, right, bottom) = element.world_bounds();
+                note.bounds = [left, top, right - left, bottom - top];
+            }
+        }
+    }
+
+    pub fn annotation_fallbacks(&self) -> impl Iterator<Item = (u64, [f32; 4])> + '_ {
+        self.annotations
+            .iter()
+            .filter_map(|note| note.element.map(|_| (note.id, note.bounds)))
+    }
+
+    fn render_annotations(
+        &self,
+        style: Hsla,
+        ink: Hsla,
+        outline: Hsla,
+        viewport: gpui::Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let camera = self.scene.camera;
+        let measured = self.bounds.get().size;
+        let width = if measured.width > px(0.) {
+            measured.width
+        } else {
+            viewport.width
+        };
+        let height = if measured.height > px(0.) {
+            measured.height
+        } else {
+            viewport.height
+        };
+        let mut lanes = HashMap::<(u32, u32), u32>::new();
+        let mut markers = Vec::with_capacity(self.annotations.len());
+        let mut detail = None;
+        for note in &self.annotations {
+            let [x, y, _, _] = note.bounds;
+            let (x, y) = note
+                .element
+                .and_then(|id| self.scene.elements.iter().find(|element| element.id == id))
+                .map_or((x, y), |element| {
+                    let (x, y, _, _) = element.world_bounds();
+                    (x, y)
+                });
+            let mut point = to_screen(x, y, camera, point(px(0.), px(0.)));
+            if point.x < px(0.) || point.y < px(0.) || point.x >= width || point.y >= height {
+                continue;
+            }
+            let lane = lanes
+                .entry((f32::from(point.x).to_bits(), f32::from(point.y).to_bits()))
+                .or_default();
+            let direction = if point.y >= height / 2. { -1. } else { 1. };
+            let bottom = (height - px(40.)).max(px(0.));
+            point.y =
+                (point.y.min(bottom) + px(direction * 26. * *lane as f32)).clamp(px(0.), bottom);
+            *lane += 1;
+            let id = note.id;
+            let open = self.open_annotation == Some(id);
+            let marker_width = width.min(px(180.));
+            point.x = point.x.min(width - marker_width);
+            let pill = || {
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(outline)
+                    .bg(style)
+                    .text_color(ink)
+                    .text_sm()
+                    .px_2()
+            };
+            markers.push(
+                pill()
+                    .id(SharedString::from(format!("whiteboard-assignment-{id}")))
+                    .debug_selector(|| format!("whiteboard-assignment-{id}"))
+                    .absolute()
+                    .left(point.x)
+                    .top(point.y)
+                    .w(marker_width)
+                    .h(height.min(px(24.)))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_annotation = (!open).then_some(id);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(div().truncate().child(note.title.clone()))
+                    .into_any_element(),
+            );
+            if open {
+                let panel_width = width.min(px(320.));
+                let room_below = (height - point.y - px(28.)).max(px(0.));
+                let room_above = (point.y - px(4.)).max(px(0.));
+                let above = room_below < px(140.) && room_above > room_below;
+                let panel_height = px(240.).min(if above { room_above } else { room_below });
+                let panel = pill()
+                    .id(("board-assignment-panel", id))
+                    .absolute()
+                    .left(point.x.min(width - panel_width));
+                let panel = if above {
+                    panel.bottom(height - point.y + px(4.))
+                } else {
+                    panel.top(point.y + px(28.))
+                };
+                detail = Some(
+                    panel
+                        .w(panel_width)
+                        .max_h(panel_height)
+                        .py_2()
+                        .overflow_y_scroll()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(note.instructions.clone())
+                        .children(note.reply.as_ref().map(|reply| {
+                            div()
+                                .debug_selector(|| format!("whiteboard-assignment-reply-{id}"))
+                                .mt_2()
+                                .child("Reply")
+                                .child(div().child(reply.clone()))
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        markers.extend(detail);
+        markers
+    }
+
     fn is_selected(&self, id: u64) -> bool {
         self.selected.contains(&id)
     }
@@ -3208,6 +3381,7 @@ impl WhiteboardView {
         scene.camera = self.scene.camera;
         self.next_id = self.next_id.max(scene.next_element_id);
         self.scene = scene;
+        self.remember_annotation_bounds();
         self.geometry_changed();
         cx.notify();
     }
@@ -3279,6 +3453,7 @@ impl WhiteboardView {
             return;
         }
         self.dirty = false;
+        self.remember_annotation_bounds();
         if let Some(f) = self.on_change.clone() {
             f(&self.scene, window, cx);
         }
@@ -8284,6 +8459,13 @@ impl Render for WhiteboardView {
             ))
             .children(element_layers)
             .child(chrome_layer)
+            .children(self.render_annotations(
+                panel_strong,
+                ink,
+                selection,
+                window.viewport_size(),
+                cx,
+            ))
             .child(toolbar)
             .children(flyout)
             .children(format_panel)

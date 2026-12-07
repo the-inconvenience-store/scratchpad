@@ -16,7 +16,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{cli::output_response, workspace::DocumentResponse};
 
 const NAME: &str = "whiteboard-collab";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const SKILL: &str = include_str!("../resources/agent-skills/whiteboard-collab/SKILL.md");
 const CLIENT: &str = "claude-code";
 const RECEIPT_PREFIX: &str = "\n<!-- Scratchpad managed skill ";

@@ -13,6 +13,7 @@ use crate::{
     block_structure::{BlockCatalog, BlockMoveReceipts, BlockSplit},
     cli::capture_help,
     collaboration::SuggestionReceipt,
+    collaboration::assignments::{AssignmentEvent, AssignmentReport},
     portable::{Bundle, ExportReceipt},
     whiteboard_apply::{ApplyReply, Diagram, TextEditPatch, WhiteboardPatch},
     whiteboard_digest::WhiteboardDigest,
@@ -113,6 +114,8 @@ commands! {
     "whiteboard session request": Approval, Json, "sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --agent 'Diagram reviewer' --mode suggest --minutes 30 --json";
     "whiteboard session status": Read, Json, "sp whiteboard session status \"$session\" --json";
     "whiteboard watch": Stream, Ndjson, "sp whiteboard watch --doc doc_2 blk_1 --session \"$session\" --since \"$cursor\" --ndjson --monitor --trigger moved";
+    "whiteboard assignment show": Read, Json, "sp whiteboard assignment show assignment_1 --session \"$session\" --json" => AssignmentReport;
+    "whiteboard assignment reply": Write, Json, "sp whiteboard assignment reply assignment_1 --session \"$session\" --file reply.txt --idempotency-key handoff-1 --json" => AssignmentReport;
     "history revert": Write, Json, "sp history revert chg_3 --dry-run --json" => RevertReply;
     "history list": Read, Json, "sp history list --limit 10 --json" => HistoryList;
     "history show": Read, Json, "sp history show chg_3 --json" => HistoryDetail;
@@ -236,6 +239,7 @@ impl Command {
         }
         if self.path == "whiteboard watch" {
             schemas.insert("digest", self.schema_id("digest"));
+            schemas.insert("assignment", self.schema_id("assignment"));
         }
         if matches!(
             self.path,
@@ -370,6 +374,9 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                 Some("response") => command.response.map(|source| ("response", source())),
                 Some("digest") if command.path == "whiteboard watch" => {
                     Some(("digest", schema_for!(WhiteboardDigest)))
+                }
+                Some("assignment") if command.path == "whiteboard watch" => {
+                    Some(("assignment", schema_for!(AssignmentEvent)))
                 }
                 Some("error") if command.output.has_error_schema() => {
                     Some(("error", schema::<QueryFailure>()))

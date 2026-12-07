@@ -377,12 +377,17 @@ impl Scratchpad {
             let board_templates = templates.clone();
             let image_cache = Rc::new(RefCell::new(HashMap::new()));
             let thumbnail_image_cache = image_cache.clone();
+            let annotations = block
+                .id
+                .and_then(|row| self.store.assignment_markers(row).ok())
+                .unwrap_or_default();
             board.update(cx, |board, cx| {
                 board.set_native_shortcuts_enabled(false);
                 if let Some(keystroke) = temporary_pan_keystroke.clone() {
                     board.set_temporary_pan_keystroke(keystroke, cx);
                 }
                 board.set_templates(board_templates, cx);
+                board.set_annotations(annotations, cx);
                 let parent = parent.clone();
                 board.set_on_change(Rc::new(move |settled, _, cx| {
                     let parent = parent.clone();
@@ -954,6 +959,23 @@ impl Scratchpad {
         };
         if let Some(id) = block.id {
             self.dirty_block_ids.insert(id);
+            if let Some(board) = &self.whiteboards[index] {
+                self.settled_assignment_bounds
+                    .retain(|fallback| fallback.board != id);
+                self.settled_assignment_bounds
+                    .extend(
+                        board
+                            .read(cx)
+                            .annotation_fallbacks()
+                            .map(|(annotation, bounds)| {
+                                crate::collaboration::assignments::Fallback {
+                                    board: id,
+                                    id: annotation,
+                                    bounds,
+                                }
+                            }),
+                    );
+            }
         }
         self.settled_whiteboards.insert(board_id, settled);
         self.mark_dirty_and_schedule_save(cx);
@@ -1076,6 +1098,7 @@ impl Scratchpad {
             let select_parent = parent.clone();
             let mut hit_area = div()
                 .id(("whiteboard-preview-hit-area", index))
+                .debug_selector(|| format!("whiteboard-preview-hit-area-{index}"))
                 .absolute()
                 .left_0()
                 .right_0()

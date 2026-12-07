@@ -17,6 +17,7 @@ use gpui::{Context, Window};
 
 use crate::{
     app::Scratchpad,
+    collaboration::assignments::{AssignmentEvent, AssignmentReply, MESSAGE_LIMIT},
     collaboration::{EditPermission, ScopedRead, SessionMode, SessionRequest},
     diagnostics_cli::DiagnosticsKind,
     keybind_cli::KeybindingRequest,
@@ -939,6 +940,11 @@ fn run_whiteboards(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> 
         return run_whiteboard_watch(rest, help);
     }
     if let [command, rest @ ..] = args
+        && command == "assignment"
+    {
+        return run_whiteboard_assignment(rest, help);
+    }
+    if let [command, rest @ ..] = args
         && command == "session"
     {
         return run_whiteboard_sessions(rest, help);
@@ -991,6 +997,7 @@ Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
        sp whiteboard suggest --help
        sp whiteboard render --help
        sp whiteboard watch --help
+       sp whiteboard assignment --help
        sp whiteboard session --help
 
 Inspect world coordinates without moving the viewport. Finished edits in the active document are saved before reading.
@@ -1455,6 +1462,71 @@ Example: sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --
     )
 }
 
+fn run_whiteboard_assignment(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    const USAGE:&str = "\
+Usage: sp whiteboard assignment show <assignment> --session <token> [--json]
+       sp whiteboard assignment reply <assignment> --session <token> --file <reply> --idempotency-key <key> [--json]
+
+Use the assignment ID from your scoped Whiteboard watch. Only the assigned
+active session can retrieve its instructions or send a reply. The reply
+stays attached to the assignment on the board. The reported bounds are those
+approved at handoff, not a later position outside your region. Use - for
+stdin and send at most 4096 UTF-8 bytes. Retry the same reply with its original key.
+
+Example: sp whiteboard assignment show assignment_1 --session \"$session\" --json";
+    if args.is_empty() || matches!(args,[flag] | [_,flag] if flag=="--help" || flag=="-h") {
+        writeln!(help, "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (args, json) = match args.split_last() {
+        Some((flag, rest)) if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let parse = || -> Result<Option<DocumentCommand>> {
+        let [action, id, scope, token, rest @ ..] = args else {
+            return Ok(None);
+        };
+        if scope != "--session" {
+            return Ok(None);
+        }
+        let (Some(assignment), Some(token)) = (id.to_str(), token.to_str()) else {
+            return Ok(None);
+        };
+        let reply = match (action.to_str(), rest) {
+            (Some("show"), []) => None,
+            (Some("reply"), [flag, file, idem, key])
+                if flag == "--file" && idem == "--idempotency-key" =>
+            {
+                let Some(key) = key.to_str() else {
+                    return Ok(None);
+                };
+                let bytes = if file == "-" {
+                    read_limited(io::stdin().lock(), MESSAGE_LIMIT)?
+                } else {
+                    read_limited(fs::File::open(file)?, MESSAGE_LIMIT)?
+                };
+                Some(AssignmentReply {
+                    body: String::from_utf8(bytes)?,
+                    key: key.to_owned(),
+                })
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(DocumentCommand::Session(
+            SessionRequest::WhiteboardAssignment {
+                token: token.to_owned(),
+                assignment: assignment.to_owned(),
+                reply,
+            },
+        )))
+    };
+    let response = match parse() {
+        Ok(command) => execute_command(command, USAGE),
+        Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
+    };
+    output_response(response, json)
+}
+
 fn run_whiteboard_watch(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] [--session <token>] --ndjson [--monitor [--trigger <any|added|moved|removed>]]
@@ -1462,9 +1534,9 @@ Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] [--session <tok
 Stream committed edits without moving the viewport or invoking an agent. Stop with Ctrl-C.
 Session watches emit digests of settled human edits after 1.5 s of quiet, or 8 s during continuous edits.
 The ready line provides a baseline; checkpoint a line's cursor only after handling that line.
-For Claude Code Monitor, use --monitor with --session and --since. It emits only settled human digests matching --trigger (default: any). Added and removed refer to entry into or exit from the approved region; moved means changed bounds inside the region.
-While paused it emits nothing. On resume it uses the new approval baseline. See sp docs whiteboard watch --schema digest.
-If a cursor expires, inspect the Whiteboard again and resume from that result's watch_cursor.
+For Claude Code Monitor, use --monitor with --session and --since. It emits settled human digests matching --trigger (default: any), plus explicit assignments to this session. Added and removed refer to entry into or exit from the approved region; moved means changed bounds inside the region.
+While paused it emits nothing. On resume it skips old human edits but can replay assignments after your checkpoint. See sp docs whiteboard watch --schema digest or --schema assignment.
+If a cursor expires or geometry requires a fresh snapshot, inspect again and resume from its watch_cursor. Monitor recovers unanswered handoffs independently of the snapshot cursor.
 
 Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
@@ -1529,11 +1601,14 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
     let mut started = false;
     let mut digest_buffer = session.as_ref().map(|_| DigestBuffer::default());
     let mut digest_epoch = None;
+    let mut assignment_after = None;
     loop {
         let request = WatchRequest::WhiteboardWatchPoll {
             document: document.clone(),
             board: board.clone(),
             since: since.clone(),
+            resume_assignments: monitor,
+            assignment_after,
         };
         let command = match &session {
             Some(token) => DocumentCommand::Session(SessionRequest::AuthorizedWhiteboardRead {
@@ -1548,8 +1623,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
         if let DocumentResult::Error(failure) = &response.result {
             let code = failure.error.code.as_str();
             if monitor && matches!(code, "session_paused" | "session_reset_required") {
-                // Never carry an unhandled digest or replay cursor across approval epochs.
-                since = None;
+                // Keep the private assignment cursor, but never carry a human digest across epochs.
                 digest_epoch = None;
                 digest_buffer = Some(DigestBuffer::default());
                 thread::sleep(Duration::from_millis(250));
@@ -1608,7 +1682,6 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
             };
             if digest_epoch.is_some_and(|previous| previous != epoch) {
                 if monitor {
-                    since = None;
                     digest_epoch = None;
                     *buffer = DigestBuffer::default();
                     continue;
@@ -1627,8 +1700,29 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 .or_else(|| since.clone())
                 .unwrap_or_else(|| watch.cursor.clone());
             let now = chrono::Utc::now().timestamp_millis();
-            for change in watch.changes {
+            for mut change in watch.changes {
                 let next = change.cursor.clone();
+                if let Some(assignment) = change.assignment.take() {
+                    if let Some(digest) = buffer.flush()
+                        && trigger.matches(&digest)
+                        && !write_ndjson(&mut stdout, &digest)?
+                    {
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    if !write_ndjson(
+                        &mut stdout,
+                        &AssignmentEvent::new(
+                            later_whiteboard_cursor(&from, &change.cursor).to_owned(),
+                            change.document,
+                            change.board,
+                            assignment,
+                        ),
+                    )? {
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    from = later_whiteboard_cursor(&from, &next).to_owned();
+                    continue;
+                }
                 let committed = change.committed_at_ms.unwrap_or(now).min(now);
                 if change.origin == "human"
                     && let Some(digest) = buffer.take_due(committed, watch.defer_digest)
@@ -1660,10 +1754,22 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 }
             }
         }
+        assignment_after = watch.assignment_through;
         since = Some(watch.cursor);
         if empty && !watch.has_more {
             thread::sleep(Duration::from_millis(250));
         }
+    }
+}
+
+fn later_whiteboard_cursor<'a>(first: &'a str, second: &'a str) -> &'a str {
+    fn sequence(cursor: &str) -> Option<i64> {
+        cursor.rsplit_once('_')?.1.parse().ok()
+    }
+    if sequence(first) > sequence(second) {
+        first
+    } else {
+        second
     }
 }
 
@@ -1985,6 +2091,10 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
             }
             DocumentResult::Suggestion(suggestion) => {
                 serde_json::to_writer_pretty(&mut stdout, &suggestion)?;
+                writeln!(stdout)?;
+            }
+            DocumentResult::Assignment(reply) => {
+                serde_json::to_writer_pretty(&mut stdout, &reply.assignment)?;
                 writeln!(stdout)?;
             }
             DocumentResult::Watch { .. } => bail!("Whiteboard watch requires --ndjson"),

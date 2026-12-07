@@ -5,8 +5,8 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AsyncWindowContext, Context, IntoElement as _, ParentElement as _, Styled as _, Task,
-    WeakEntity, Window, div,
+    AsyncWindowContext, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    Styled as _, Task, WeakEntity, Window, div,
 };
 use gpui_component::{ActiveTheme as _, Sizable as _, button::Button, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use crate::{
     workspace::{DocumentResponse, DocumentResult, parse_id},
 };
 
+pub(crate) mod assignments;
 mod edits;
 pub(crate) use edits::EditPermission;
 mod suggestions;
@@ -105,6 +106,11 @@ pub(crate) enum SessionRequest {
         epoch: u64,
         request: crate::whiteboard_apply::ApplyRequest,
     },
+    WhiteboardAssignment {
+        token: String,
+        assignment: String,
+        reply: Option<assignments::AssignmentReply>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -127,9 +133,12 @@ impl ScopedRead {
     fn execute(self, store: &Store, permit: &Permit) -> anyhow::Result<DocumentResponse> {
         match self {
             Self::Inspect(request) => request.execute_scoped(store, Some(permit.region)),
-            Self::Watch(request) => {
-                Ok(request.execute_scoped(store, Some((permit.region, &permit.baseline)))?)
-            }
+            Self::Watch(request) => request
+                .execute_scoped(
+                    store,
+                    Some((permit.region, &permit.baseline, &permit.session)),
+                )
+                .map_err(Into::into),
         }
     }
 }
@@ -222,6 +231,7 @@ pub(crate) struct Collaboration {
     grants: Vec<Grant>,
     next_serial: u64,
     error: Option<String>,
+    draft: Option<assignments::Draft>,
 }
 
 struct Permit {
@@ -230,6 +240,7 @@ struct Permit {
     board_row: i64,
     region: Region,
     baseline: String,
+    session: String,
 }
 
 #[derive(Clone, Copy)]
@@ -344,6 +355,15 @@ pub(crate) async fn dispatch_session_request(
             epoch,
             request,
         } => edits::dispatch(&token, epoch, request, view, cx).await,
+        SessionRequest::WhiteboardAssignment {
+            token,
+            assignment,
+            reply,
+        } => view
+            .update(cx, |this, cx| {
+                this.execute_assignment(&token, &assignment, reply, cx)
+            })
+            .map_or_else(|_| unavailable(), |result| result.unwrap_or_else(failed)),
         command => match view.update(cx, |this, cx| this.session_control(command, cx)) {
             Ok(result) => result.unwrap_or_else(failed),
             Err(_) => unavailable(),
@@ -381,6 +401,7 @@ impl Collaboration {
             board_row: grant.board_row,
             region: grant.region,
             baseline: grant.baseline.clone(),
+            session: grant.journal_session().id,
         })
     }
 
@@ -635,17 +656,21 @@ impl Scratchpad {
         {
             let serial = grant.serial;
             let button = |label: &'static str, control: Control, cx: &mut Context<Self>| {
-                Button::new((label, serial))
-                    .small()
-                    .outline()
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.collaboration.error = this
-                            .control_session(serial, control, window, cx)
-                            .err()
-                            .map(|error| error.to_string());
-                        cx.notify();
-                    }))
+                div()
+                    .debug_selector(|| format!("session-{label}-{serial}"))
+                    .child(
+                        Button::new((label, serial))
+                            .small()
+                            .outline()
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.collaboration.error = this
+                                    .control_session(serial, control, window, cx)
+                                    .err()
+                                    .map(|error| error.to_string());
+                                cx.notify();
+                            })),
+                    )
             };
             let [x, y, w, h] = grant.region.0;
             let (status, action, control, end) = match grant.state {
@@ -703,11 +728,28 @@ impl Scratchpad {
                         h_flex()
                             .gap_1()
                             .child(button(action, control, cx))
+                            .children(self.show_assignment_button(grant).then(|| {
+                                div()
+                                    .debug_selector(|| format!("session-Assign-{serial}"))
+                                    .child(
+                                        Button::new(("assign-whiteboard-work", serial))
+                                            .small()
+                                            .label("Assign")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.collaboration.error = this
+                                                    .begin_assignment(serial, window, cx)
+                                                    .err()
+                                                    .map(|error| error.to_string());
+                                                cx.notify();
+                                            })),
+                                    )
+                            }))
                             .child(button(end, Control::End, cx)),
                     ),
             );
             panel = panel.children(Self::render_suggestions(grant, cx));
         }
+        panel = panel.children(self.assignment_form(cx));
         if let Some(error) = &self.collaboration.error {
             panel = panel.child(div().text_color(cx.theme().danger).child(error.clone()));
         }

@@ -68,6 +68,7 @@ pub struct Scratchpad {
     pub(crate) dirty_since: Option<Instant>,
     pub(crate) dirty_block_ids: BTreeSet<i64>,
     pub(crate) settled_whiteboards: HashMap<EntityId, Arc<Scene>>,
+    pub(crate) settled_assignment_bounds: Vec<crate::collaboration::assignments::Fallback>,
     pub(crate) save_generation: u64,
     pub(crate) save_task: Option<Task<()>>,
     pub(crate) spellcheck_enabled: bool,
@@ -259,12 +260,17 @@ impl Scratchpad {
                 let store = quit_store.clone();
                 let blocks = this.blocks.clone();
                 let changed_block_count = this.changed_block_count();
+                let assignment_bounds = this.settled_assignment_bounds.clone();
                 let document_id = this.active_document_id;
                 let sequence = store.reserve_save();
                 cx.background_executor().spawn(async move {
-                    if let Err(error) =
-                        store.save_snapshot(document_id, blocks, changed_block_count, sequence)
-                    {
+                    if let Err(error) = store.save_snapshot(
+                        document_id,
+                        blocks,
+                        changed_block_count,
+                        sequence,
+                        &assignment_bounds,
+                    ) {
                         eprintln!("Scratchpad final save failed: {error}");
                     }
                 })
@@ -292,6 +298,7 @@ impl Scratchpad {
             dirty_since: None,
             dirty_block_ids: BTreeSet::new(),
             settled_whiteboards: HashMap::new(),
+            settled_assignment_bounds: Vec::new(),
             save_generation: 0,
             save_task: None,
             spellcheck_enabled,
@@ -398,8 +405,8 @@ impl Scratchpad {
                         .collect::<Vec<_>>()
                 })
                 .await;
-            let Ok(Some((store, blocks, changed_block_count, sequence))) =
-                this.update(cx, |this, _| {
+            let Ok(Some((store, blocks, changed_block_count, sequence, assignment_bounds))) = this
+                .update(cx, |this, _| {
                     if this.active_document_id != document_id || this.save_generation != generation
                     {
                         return None;
@@ -410,6 +417,7 @@ impl Scratchpad {
                         this.blocks.clone(),
                         this.changed_block_count(),
                         this.store.reserve_save(),
+                        this.settled_assignment_bounds.clone(),
                     ))
                 })
             else {
@@ -418,7 +426,13 @@ impl Scratchpad {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    store.save_snapshot(document_id, blocks, changed_block_count, sequence)
+                    store.save_snapshot(
+                        document_id,
+                        blocks,
+                        changed_block_count,
+                        sequence,
+                        &assignment_bounds,
+                    )
                 })
                 .await;
 
@@ -432,6 +446,7 @@ impl Scratchpad {
                             this.dirty_since = None;
                             this.dirty_block_ids.clear();
                             this.settled_whiteboards.clear();
+                            this.settled_assignment_bounds.clear();
                         }
                     }
                     Ok(None) => {}

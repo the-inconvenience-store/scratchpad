@@ -31,7 +31,7 @@ macro_rules! changes {
     ($query:literal) => {
         concat!(
             "SELECT sequence, document, board, revision, origin, affected_json
-                  FROM whiteboard_change_log ",
+                  FROM whiteboard_change_log WHERE origin != 'assignment' AND ",
             $query
         )
     };
@@ -125,9 +125,8 @@ impl JournalRequest {
                     }
                     None => i64::MAX,
                 };
-                let mut query = snapshot.prepare(changes!(
-                    "WHERE sequence < ?1 ORDER BY sequence DESC LIMIT ?2"
-                ))?;
+                let mut query =
+                    snapshot.prepare(changes!("sequence < ?1 ORDER BY sequence DESC LIMIT ?2"))?;
                 let mut rows = query.query(params![before, limit + 1])?;
                 let mut changes = Vec::new();
                 let mut last = None;
@@ -154,7 +153,7 @@ impl JournalRequest {
                         "use a change ID from sp history list or sp watch",
                     ));
                 };
-                let mut query = snapshot.prepare(changes!("WHERE sequence = ?1"))?;
+                let mut query = snapshot.prepare(changes!("sequence = ?1"))?;
                 let mut rows = query.query([sequence])?;
                 let Some(row) = rows.next()? else {
                     return Ok(DocumentResponse::error(
@@ -199,8 +198,8 @@ impl JournalRequest {
                 let mut changes = Vec::new();
                 let mut has_more = false;
                 if after < latest {
-                    let mut query = snapshot
-                        .prepare(changes!("WHERE sequence > ?1 ORDER BY sequence LIMIT ?2"))?;
+                    let mut query =
+                        snapshot.prepare(changes!("sequence > ?1 ORDER BY sequence LIMIT ?2"))?;
                     let mut rows = query.query(params![after, PAGE + 1])?;
                     while let Some(row) = rows.next()? {
                         if changes.len() == PAGE {

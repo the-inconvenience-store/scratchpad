@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     collaboration::Region,
+    collaboration::assignments::{AssignmentNotice, AssignmentRoute},
     store::{Store, StoreError},
     workspace::{DocumentResponse, DocumentResult, format_revision, parse_id},
 };
@@ -89,6 +90,10 @@ pub(crate) struct BoardChange {
     pub(crate) committed_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<JournalSession>,
+    #[serde(skip)]
+    route: Option<AssignmentRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) assignment: Option<AssignmentNotice>,
 }
 
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -103,6 +108,7 @@ struct JournalMetadata {
     affected: Affected,
     committed_at_ms: Option<i64>,
     session: Option<JournalSession>,
+    assignment: Option<AssignmentRoute>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +124,8 @@ pub(crate) struct WatchBatch {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) assignment_through: Option<i64>,
     #[serde(skip)]
     pub board_row: i64,
 }
@@ -136,6 +144,10 @@ pub(crate) enum WatchRequest {
         document: String,
         board: String,
         since: Option<String>,
+        #[serde(default)]
+        resume_assignments: bool,
+        #[serde(default)]
+        assignment_after: Option<i64>,
     },
 }
 
@@ -147,12 +159,14 @@ impl WatchRequest {
     pub(crate) fn execute_scoped(
         self,
         store: &Store,
-        scoped: Option<(Region, &str)>,
+        scoped: Option<(Region, &str, &str)>,
     ) -> Result<DocumentResponse, StoreError> {
         let Self::WhiteboardWatchPoll {
             document,
             board,
             since,
+            resume_assignments,
+            assignment_after,
         } = self;
         let (Some(document), Some(board)) = (parse_id(&document, "doc_"), parse_id(&board, "blk_"))
         else {
@@ -172,31 +186,49 @@ impl WatchRequest {
         } else {
             None
         };
-        let sequence = if let Some((_, baseline)) = scoped {
+        let human_floor = if let Some((_, baseline, _)) = scoped {
             let Some(floor) = parse_cursor(baseline, board) else {
                 return Ok(DocumentResponse::error(
                     "session_invalid",
                     "the session has no usable watch baseline",
                 ));
             };
-            if sequence.is_some_and(|sequence| sequence < floor) {
+            if !resume_assignments && sequence.is_some_and(|sequence| sequence < floor) {
                 return Ok(DocumentResponse::error(
                     "session_reset_required",
                     "restart this session's watch without --since",
                 ));
             }
-            Some(sequence.unwrap_or(floor))
+            Some(floor)
         } else {
-            sequence
+            None
         };
+        let sequence = sequence.or(human_floor);
         Ok(
             match store.read_whiteboard_changes(document, board, sequence)? {
                 Ok(mut batch) => {
-                    if scoped.is_some() {
-                        batch.changes.retain(|change| change.origin == "human");
-                    }
+                    batch.changes.retain_mut(|change| {
+                        if let Some(route) = change.route.take() {
+                            if resume_assignments {
+                                return false;
+                            }
+                            if scoped.is_some_and(|(region, _, session)| {
+                                route.session == session
+                                    && region.contains(route.notice.anchor.bounds)
+                            }) {
+                                change.assignment = Some(route.notice);
+                                return true;
+                            }
+                            return false;
+                        }
+                        human_floor.is_none_or(|floor| {
+                            change.origin == "human"
+                                && parse_cursor(&change.cursor, board)
+                                    .is_some_and(|sequence| sequence > floor)
+                        })
+                    });
                     for change in &mut batch.changes {
-                        if !change.affected.expose(scoped.map(|(region, _)| region)) {
+                        if !change.affected.expose(scoped.map(|(region, _, _)| region)) {
                             return Ok(DocumentResponse::error(
                                 "snapshot_required",
                                 "a change contains incomplete geometry; inspect the authorized area and resume from its watch_cursor",
@@ -204,9 +236,44 @@ impl WatchRequest {
                         }
                     }
                     if scoped.is_some() {
-                        batch
-                            .changes
-                            .retain(|change| !change.affected.elements.is_empty());
+                        batch.changes.retain(|change| {
+                            change.assignment.is_some() || !change.affected.elements.is_empty()
+                        });
+                    }
+                    if resume_assignments
+                        && let Some((region, _, session)) = scoped
+                        && let Some(through) = parse_cursor(&batch.cursor, board)
+                    {
+                        let after = assignment_after.unwrap_or(0);
+                        if through > after {
+                            for (sequence, notice) in store.pending_assignment_notices(
+                                batch.board_row,
+                                session,
+                                after,
+                                through,
+                            )? {
+                                if !region.contains(notice.anchor.bounds) {
+                                    continue;
+                                }
+                                batch.changes.push(BoardChange {
+                                    cursor: cursor(board, sequence),
+                                    change_id: change_id(sequence),
+                                    document: format!("doc_{document}"),
+                                    board: format!("blk_{board}"),
+                                    revision: batch.revision.clone(),
+                                    origin: "assignment".into(),
+                                    affected: Affected::default(),
+                                    committed_at_ms: None,
+                                    session: None,
+                                    route: None,
+                                    assignment: Some(notice),
+                                });
+                            }
+                            batch
+                                .changes
+                                .sort_by_key(|change| parse_cursor(&change.cursor, board));
+                        }
+                        batch.assignment_through = Some(through.max(after));
                     }
                     DocumentResponse::new(DocumentResult::Watch { watch: batch })
                 }
@@ -381,6 +448,30 @@ pub(crate) fn record_changes(
             }
         }
     }
+    prune_changes(transaction)?;
+    Ok(last)
+}
+
+pub(crate) fn record_assignment(
+    transaction: &Transaction<'_>,
+    board: i64,
+    route: AssignmentRoute,
+) -> Result<i64, StoreError> {
+    let data = serde_json::json!({"elements":[],"truncated":false,"assignment":route});
+    transaction.execute(
+        "INSERT INTO whiteboard_change_log(board,document,revision,origin,affected_json)
+         SELECT bi.public_id,di.id,v.revision,'assignment',?2
+         FROM blocks b JOIN block_identities bi ON bi.block_id=b.id
+         JOIN document_identities di ON di.document_id=b.document_id
+         JOIN document_content_versions v ON v.document_id=b.document_id WHERE b.id=?1",
+        params![board, serde_json::to_string(&data)?],
+    )?;
+    let sequence = transaction.last_insert_rowid();
+    prune_changes(transaction)?;
+    Ok(sequence)
+}
+
+fn prune_changes(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     let cutoff: Option<i64> = transaction
         .query_row(
             "SELECT sequence FROM whiteboard_change_log ORDER BY sequence DESC LIMIT 1 OFFSET ?1",
@@ -398,7 +489,7 @@ pub(crate) fn record_changes(
             [cutoff],
         )?;
     }
-    Ok(last)
+    Ok(())
 }
 
 fn parse_cursor(value: &str, board: i64) -> Option<i64> {
@@ -482,6 +573,7 @@ pub(crate) fn read(
         defer_digest: false,
         has_more,
         session_epoch: None,
+        assignment_through: None,
         board_row,
     }))
 }
@@ -505,6 +597,8 @@ impl BoardChange {
             affected: metadata.affected,
             committed_at_ms: metadata.committed_at_ms,
             session: metadata.session,
+            route: metadata.assignment,
+            assignment: None,
         })
     }
 }
@@ -556,5 +650,135 @@ mod tests {
         };
         assert!(!changes.expose(Some(Region([0.0, 0.0, 10.0, 10.0]))));
         assert!(changes.expose(None));
+    }
+
+    #[test]
+    fn resume_replays_only_targeted_assignments_before_the_new_human_baseline() -> anyhow::Result<()>
+    {
+        use crate::{
+            collaboration::assignments::{AssignmentAnchor, AssignmentTarget},
+            model::{Block, BlockKind},
+        };
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().join("blocks.sqlite3"))?;
+        let mut blocks = store.save(vec![Block {
+            kind: BlockKind::Whiteboard,
+            body: "{}".to_owned(),
+            ..Block::empty_text()
+        }])?;
+        let document = store.load_documents()?[0].public_id;
+        let catalog = store
+            .block_catalog(document)?
+            .ok_or_else(|| anyhow::anyhow!("missing document"))?;
+        let board = parse_id(&catalog.blocks[0].id, "blk_")
+            .ok_or_else(|| anyhow::anyhow!("missing board"))?;
+        let baseline = || -> anyhow::Result<String> {
+            store
+                .read_whiteboard_changes(document, board, None)?
+                .map(|batch| batch.cursor)
+                .map_err(|_| anyhow::anyhow!("cannot read Whiteboard baseline"))
+        };
+        let checkpoint = baseline()?;
+        let bounds = Region([0., 0., 100., 100.]);
+        let anchor: AssignmentAnchor =
+            serde_json::from_value(serde_json::json!({"bounds":bounds.0}))?;
+        let board_row = blocks[0]
+            .id
+            .ok_or_else(|| anyhow::anyhow!("missing board row"))?;
+        store.create_assignment(
+            board_row,
+            "reviewer".into(),
+            "Reviewer",
+            anchor,
+            "Read explicitly.",
+        )?;
+        let (denied, _) = store.access_assignment(
+            AssignmentTarget {
+                board: board_row,
+                document: document + 1,
+                session: "reviewer",
+                id: 1,
+                region: bounds,
+            },
+            None,
+        )?;
+        assert!(
+            matches!(denied.result,DocumentResult::Error(error) if error.error.code=="scope_denied")
+        );
+        blocks[0].body=r#"{"elements":[{"id":1,"kind":{"rect":{"x":10.0,"y":10.0,"w":10.0,"h":10.0,"width":1.0}}}]}"#.to_owned();
+        store.save(blocks)?;
+        let resumed = baseline()?;
+        let request = |since: &str, assignment_after| WatchRequest::WhiteboardWatchPoll {
+            document: format!("doc_{document}"),
+            board: format!("blk_{board}"),
+            since: Some(since.to_owned()),
+            resume_assignments: true,
+            assignment_after,
+        };
+        let DocumentResult::Watch { watch } = request(&checkpoint, None)
+            .execute_scoped(&store, Some((bounds, &resumed, "reviewer")))?
+            .result
+        else {
+            anyhow::bail!("expected scoped watch page");
+        };
+        assert_eq!(watch.changes.len(), 1);
+        assert_eq!(
+            watch.changes[0]
+                .assignment
+                .as_ref()
+                .map(|notice| notice.id.as_str()),
+            Some("assignment_1")
+        );
+        let encoded = serde_json::to_string(&watch)?;
+        assert!(!encoded.contains("Read explicitly."));
+        let DocumentResult::Watch { watch } = request(&resumed, None)
+            .execute_scoped(&store, Some((bounds, &resumed, "another-session")))?
+            .result
+        else {
+            anyhow::bail!("expected second scoped watch page");
+        };
+        assert!(watch.changes.is_empty());
+        let connection = rusqlite::Connection::open(directory.path().join("blocks.sqlite3"))?;
+        let latest = parse_cursor(&resumed, board).ok_or_else(|| anyhow::anyhow!("bad cursor"))?;
+        connection.execute("UPDATE whiteboard_change_log SET affected_json=json_set(affected_json,'$.truncated',json('true')) WHERE origin='human' AND sequence=?1",[latest])?;
+        let no_geometry = request(&checkpoint, None)
+            .execute_scoped(&store, Some((bounds, &checkpoint, "reviewer")))?;
+        assert!(
+            matches!(no_geometry.result,DocumentResult::Error(error) if error.error.code=="snapshot_required")
+        );
+        connection.execute(
+            "DELETE FROM whiteboard_change_log WHERE origin='assignment'",
+            [],
+        )?;
+        connection.execute(
+            "UPDATE whiteboard_change_floor SET discarded_through=?1 WHERE singleton=1",
+            [latest],
+        )?;
+        let old = request(&checkpoint, None)
+            .execute_scoped(&store, Some((bounds, &resumed, "reviewer")))?;
+        assert!(
+            matches!(old.result,DocumentResult::Error(error) if error.error.code=="cursor_expired")
+        );
+        let DocumentResult::Watch { watch } = request(&resumed, None)
+            .execute_scoped(&store, Some((bounds, &resumed, "reviewer")))?
+            .result
+        else {
+            anyhow::bail!("expected recovered private handoffs");
+        };
+        assert_eq!(
+            watch.changes[0]
+                .assignment
+                .as_ref()
+                .map(|notice| notice.id.as_str()),
+            Some("assignment_1")
+        );
+        let DocumentResult::Watch { watch } = request(&resumed, watch.assignment_through)
+            .execute_scoped(&store, Some((bounds, &resumed, "reviewer")))?
+            .result
+        else {
+            anyhow::bail!("expected ongoing Monitor watch page");
+        };
+        assert!(watch.changes.is_empty());
+        Ok(())
     }
 }

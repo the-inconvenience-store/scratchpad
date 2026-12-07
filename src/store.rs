@@ -468,8 +468,63 @@ impl Store {
             ",
         )?;
         connection.execute_batch(whiteboard_watch::SCHEMA)?;
+        connection.execute_batch(crate::collaboration::assignments::SCHEMA)?;
         migrate_legacy_keybinding_ids(&connection)?;
         Ok(store)
+    }
+
+    pub(crate) fn pending_assignment_notices(
+        &self,
+        board: i64,
+        session: &str,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<(i64, crate::collaboration::assignments::AssignmentNotice)>, StoreError> {
+        crate::collaboration::assignments::pending_notices(
+            &self.connect_read_only()?,
+            board,
+            session,
+            after,
+            through,
+        )
+    }
+
+    pub(crate) fn assignment_markers(
+        &self,
+        board: i64,
+    ) -> Result<Vec<gpui_whiteboard::BoardAnnotation>, StoreError> {
+        crate::collaboration::assignments::for_board(&self.connect_read_only()?, board)
+    }
+
+    pub(crate) fn create_assignment(
+        &self,
+        board: i64,
+        session: String,
+        agent: &str,
+        anchor: crate::collaboration::assignments::AssignmentAnchor,
+        instructions: &str,
+    ) -> anyhow::Result<()> {
+        crate::collaboration::assignments::create(
+            &mut self.connect_with_timeout(Duration::ZERO)?,
+            board,
+            session,
+            agent,
+            anchor,
+            instructions,
+        )
+    }
+
+    pub(crate) fn access_assignment(
+        &self,
+        target: crate::collaboration::assignments::AssignmentTarget<'_>,
+        reply: Option<crate::collaboration::assignments::AssignmentReply>,
+    ) -> Result<(DocumentResponse, bool), StoreError> {
+        let mut connection = if reply.is_some() {
+            self.connect_with_timeout(Duration::ZERO)?
+        } else {
+            self.connect_read_only()?
+        };
+        crate::collaboration::assignments::access(&mut connection, target, reply)
     }
 
     pub(crate) fn whiteboard_images_dir(&self) -> Result<PathBuf, StoreError> {
@@ -1933,7 +1988,7 @@ impl Store {
     pub fn save(&self, blocks: Vec<Block>) -> Result<Vec<Block>, StoreError> {
         let document_id = self.active_document_id()?;
         let changed_block_count = blocks.len();
-        self.save_document(document_id, blocks, changed_block_count)
+        self.save_document(document_id, blocks, changed_block_count, &[])
     }
 
     pub fn save_document(
@@ -1941,10 +1996,17 @@ impl Store {
         document_id: i64,
         blocks: Vec<Block>,
         changed_block_count: usize,
+        assignment_bounds: &[crate::collaboration::assignments::Fallback],
     ) -> Result<Vec<Block>, StoreError> {
         let sequence = self.reserve_save();
-        self.save_snapshot(document_id, blocks, changed_block_count, sequence)?
-            .ok_or(StoreError::SupersededSave)
+        self.save_snapshot(
+            document_id,
+            blocks,
+            changed_block_count,
+            sequence,
+            assignment_bounds,
+        )?
+        .ok_or(StoreError::SupersededSave)
     }
 
     // Reserve on the UI thread, before handing the snapshot to a worker.
@@ -1958,6 +2020,7 @@ impl Store {
         mut blocks: Vec<Block>,
         changed_block_count: usize,
         sequence: u64,
+        assignment_bounds: &[crate::collaboration::assignments::Fallback],
     ) -> Result<Option<Vec<Block>>, StoreError> {
         // SQLite serializes writers already. Keeping this cache guard for the
         // transaction makes cloned Store handles observe the same exact scene
@@ -2061,6 +2124,11 @@ impl Store {
                 pending_whiteboard_elements.cache.insert(*block_id, None);
             }
         }
+        crate::collaboration::assignments::persist_fallbacks(
+            &transaction,
+            document_id,
+            assignment_bounds,
+        )?;
         transaction.execute(
             "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
             [document_id],
@@ -2716,6 +2784,7 @@ fn sync_whiteboard_elements(
         )?;
         return Ok(None);
     };
+    crate::collaboration::assignments::refresh_anchors(transaction, block_id, scene)?;
 
     let mut existing_elements = if let Some(cached_elements) = cached_elements {
         cached_elements
@@ -3335,7 +3404,7 @@ mod tests {
         let created = store
             .create_closed_block(1, "insert", ClosedBlockInput::Text("from CLI"))?
             .map_err(|_| anyhow::anyhow!("closed document rejected the Block"))?;
-        store.save_snapshot(1, vec![Block::empty_text()], 1, queued)?;
+        store.save_snapshot(1, vec![Block::empty_text()], 1, queued, &[])?;
         assert_eq!(
             store
                 .get_text_block(1, created)?
@@ -3500,11 +3569,11 @@ mod tests {
 
         let first_changed_block_count = first_blocks.len();
         store
-            .save_document(first, first_blocks, first_changed_block_count)
+            .save_document(first, first_blocks, first_changed_block_count, &[])
             .unwrap_or_else(|error| panic!("first document should save: {error}"));
         let second_changed_block_count = second_blocks.len();
         store
-            .save_document(second.id, second_blocks, second_changed_block_count)
+            .save_document(second.id, second_blocks, second_changed_block_count, &[])
             .unwrap_or_else(|error| panic!("second document should save: {error}"));
 
         assert_eq!(
@@ -3668,7 +3737,7 @@ mod tests {
         saved[0].body = "updated alpha".to_owned();
 
         let updated = store
-            .save_document(document_id, saved, 1)
+            .save_document(document_id, saved, 1, &[])
             .unwrap_or_else(|error| panic!("update failed: {error}"));
 
         assert_eq!(
@@ -3886,6 +3955,7 @@ mod tests {
                 board,
             ],
             2,
+            &[],
         )?;
         let catalog = |document| -> anyhow::Result<BlockCatalog> {
             store
@@ -3916,7 +3986,7 @@ mod tests {
         let mut scene: Scene = serde_json::from_str(&blocks[0].body)?;
         scene.camera.x += 70.;
         blocks[0].body = scene.to_json();
-        store.save_document(source.id, blocks, 1)?;
+        store.save_document(source.id, blocks, 1, &[])?;
         assert_eq!(catalog(source.public_id)?.revision, receipt.source_revision);
         Ok(())
     }
@@ -3974,7 +4044,7 @@ mod tests {
         let mut updated = saved;
         updated[0].body = whiteboard_with_two_elements(1.0);
         store
-            .save_document(document_id, updated, 1)
+            .save_document(document_id, updated, 1, &[])
             .unwrap_or_else(|error| panic!("updated Whiteboard should save: {error}"));
 
         let connection = store

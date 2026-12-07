@@ -141,6 +141,10 @@ impl DigestBuffer {
         {
             return None;
         }
+        self.flush()
+    }
+
+    pub(crate) fn flush(&mut self) -> Option<WhiteboardDigest> {
         let pending = self.0.take()?;
         let elements = pending
             .elements

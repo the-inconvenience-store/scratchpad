@@ -1347,6 +1347,16 @@ fn skill_install_is_offline_repeatable_and_preserves_local_edits() -> anyhow::Re
     let schema: serde_json::Value = serde_json::from_slice(&schema.stdout)?;
     assert!(schema["properties"]["from_cursor"].is_object());
     assert!(schema["properties"]["affected"].is_object());
+    let output = run(&["docs", "whiteboard", "watch", "--schema", "assignment"])?;
+    assert!(output.status.success());
+    let schema: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert!(schema["properties"]["assignment"].is_object());
+    assert!(
+        !output
+            .stdout
+            .windows(b"instructions".len())
+            .any(|window| window == b"instructions")
+    );
     Ok(())
 }
 
