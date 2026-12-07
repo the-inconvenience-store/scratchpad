@@ -144,6 +144,7 @@ struct Grant {
     document_title: String,
     document: i64,
     board: i64,
+    board_row: i64,
     region: Region,
     mode: SessionMode,
     minutes: u32,
@@ -183,6 +184,7 @@ pub(crate) struct Collaboration {
 struct Permit {
     serial: u64,
     epoch: u64,
+    board_row: i64,
     region: Region,
     baseline: String,
 }
@@ -239,10 +241,11 @@ pub(crate) async fn dispatch_session_request(
         |error: anyhow::Error| DocumentResponse::error("workspace_error", format!("{error:#}"));
     match command {
         SessionRequest::AuthorizedWhiteboardRead { token, read } => {
-            let (permit, store) = match view.update(cx, |this, _| {
-                this.collaboration
-                    .permit(&token, &read)
-                    .map(|permit| (permit, this.store.clone()))
+            let (permit, store, pending_before) = match view.update(cx, |this, cx| {
+                this.collaboration.permit(&token, &read).map(|permit| {
+                    let pending = this.defer_whiteboard_digest(permit.board_row, cx);
+                    (permit, this.store.clone(), pending)
+                })
             }) {
                 Ok(Ok(authorized)) => authorized,
                 Ok(Err(error)) => return error.response(),
@@ -264,8 +267,18 @@ pub(crate) async fn dispatch_session_request(
                     (permit, result)
                 })
                 .await;
-            match view.update(cx, |this, _| this.collaboration.revalidate(&permit)) {
-                Ok(Ok(())) => result.unwrap_or_else(failed),
+            match view.update(cx, |this, cx| {
+                this.collaboration
+                    .revalidate(&permit)
+                    .map(|()| this.defer_whiteboard_digest(permit.board_row, cx))
+            }) {
+                Ok(Ok(defer)) => {
+                    let mut response = result.unwrap_or_else(failed);
+                    if let DocumentResult::Watch { watch } = &mut response.result {
+                        watch.defer_digest = pending_before || defer;
+                    }
+                    response
+                }
                 Ok(Err(error)) => error.response(),
                 Err(_) => unavailable(),
             }
@@ -304,6 +317,7 @@ impl Collaboration {
         Ok(Permit {
             serial: grant.serial,
             epoch: grant.epoch,
+            board_row: grant.board_row,
             region: grant.region,
             baseline: grant.baseline.clone(),
         })
@@ -388,16 +402,12 @@ impl Scratchpad {
         else {
             return Ok(DocumentResponse::error("not_found", "document not found"));
         };
-        if self
-            .store
-            .read_whiteboard_changes(document, board, None)?
-            .is_err()
-        {
+        let Ok(board_state) = self.store.read_whiteboard_changes(document, board, None)? else {
             return Ok(DocumentResponse::error(
                 "not_found",
                 "Whiteboard not found in this document",
             ));
-        }
+        };
         let now = Instant::now();
         self.collaboration
             .grants
@@ -425,6 +435,7 @@ impl Scratchpad {
             document_title: document_model.title.clone(),
             document,
             board,
+            board_row: board_state.board_row,
             region: Region(bounds),
             mode,
             minutes,
@@ -615,6 +626,7 @@ mod tests {
                 document: 2,
                 board: 3,
                 region: Region([0., 0., 100., 100.]),
+                board_row: 3,
                 mode: SessionMode::Observe,
                 minutes: 1,
                 state: State::Active,

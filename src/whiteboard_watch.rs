@@ -35,10 +35,10 @@ const PAGE: usize = 32;
 const AFFECTED_LIMIT: usize = 64;
 
 #[derive(Serialize, Deserialize)]
-struct AffectedElement {
-    element: String,
-    before: Option<[f32; 4]>,
-    after: Option<[f32; 4]>,
+pub(crate) struct AffectedElement {
+    pub(crate) element: String,
+    pub(crate) before: Option<[f32; 4]>,
+    pub(crate) after: Option<[f32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     before_edges: Option<(f32, f32, f32, f32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,19 +47,19 @@ struct AffectedElement {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Affected {
-    elements: Vec<AffectedElement>,
-    truncated: bool,
+    pub(crate) elements: Vec<AffectedElement>,
+    pub(crate) truncated: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct BoardChange {
     pub cursor: String,
     change_id: String,
-    document: String,
-    board: String,
-    revision: String,
-    origin: String,
-    affected: Affected,
+    pub(crate) document: String,
+    pub(crate) board: String,
+    pub(crate) revision: String,
+    pub(crate) origin: String,
+    pub(crate) affected: Affected,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +69,10 @@ pub(crate) struct WatchBatch {
     pub cursor: String,
     pub revision: String,
     pub changes: Vec<BoardChange>,
+    #[serde(default)]
+    pub defer_digest: bool,
+    #[serde(skip)]
+    pub board_row: i64,
 }
 
 pub(crate) enum WatchError {
@@ -335,18 +339,18 @@ pub(crate) fn read(
     if !ready {
         return Ok(Err(WatchError::NeedsUpgrade));
     }
-    let revision = snapshot
+    let target = snapshot
         .query_row(
-            "SELECT v.revision FROM blocks b
+            "SELECT v.revision, b.id FROM blocks b
          JOIN block_identities bi ON bi.block_id = b.id
          JOIN document_identities di ON di.document_id = b.document_id
          JOIN document_content_versions v ON v.document_id = b.document_id
          WHERE bi.public_id = ?1 AND di.id = ?2 AND b.kind = 'whiteboard'",
             params![board, document],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(revision) = revision else {
+    let Some((revision, board_row)) = target else {
         return Ok(Err(WatchError::NotFound));
     };
     let floor: i64 = snapshot.query_row(
@@ -394,6 +398,8 @@ pub(crate) fn read(
         cursor: checkpoint,
         revision: format_revision(document, revision),
         changes,
+        defer_digest: false,
+        board_row,
     }))
 }
 

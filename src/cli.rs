@@ -23,6 +23,7 @@ use crate::{
     search_cli::parse_search,
     theme_preferences::ThemeRequest,
     whiteboard_cli::{WhiteboardRequest, parse_inspection, parse_region},
+    whiteboard_digest::DigestBuffer,
     whiteboard_watch::{BoardChange, WatchRequest},
     workspace::{
         DocumentCommand, DocumentDeletion, DocumentQuery, DocumentResponse, DocumentResult,
@@ -636,7 +637,8 @@ fn run_whiteboard_watch(args: &[OsString]) -> Result<ExitCode> {
 Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] [--session <token>] --ndjson
 
 Stream committed edits without moving the viewport or invoking an agent. Stop with Ctrl-C.
-The ready line provides a baseline; checkpoint a change cursor only after handling that change.
+Session watches emit digests of settled human edits after 1.5 s of quiet, or 8 s during continuous edits.
+The ready line provides a baseline; checkpoint a line's cursor only after handling that line.
 If a cursor expires, inspect the Whiteboard again and resume from that result's watch_cursor.
 
 Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
@@ -686,6 +688,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
     };
     let mut stdout = io::stdout().lock();
     let mut started = false;
+    let mut digest_buffer = session.as_ref().map(|_| DigestBuffer::default());
     loop {
         let request = WatchRequest::WhiteboardWatchPoll {
             document: document.clone(),
@@ -742,16 +745,34 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
             change: &'a BoardChange,
         }
         let empty = watch.changes.is_empty();
-        for change in &watch.changes {
-            if !write_ndjson(
-                &mut stdout,
-                &ChangeLine {
-                    version: VERSION,
-                    kind: "change",
-                    change,
-                },
-            )? {
+        if let Some(buffer) = &mut digest_buffer {
+            let mut from = watch
+                .from_cursor
+                .or_else(|| since.clone())
+                .unwrap_or_else(|| watch.cursor.clone());
+            let now = std::time::Instant::now();
+            for change in watch.changes {
+                let next = change.cursor.clone();
+                buffer.observe(now, &from, change);
+                from = next;
+            }
+            if let Some(digest) = buffer.take_due(now, watch.defer_digest)
+                && !write_ndjson(&mut stdout, &digest)?
+            {
                 return Ok(ExitCode::SUCCESS);
+            }
+        } else {
+            for change in &watch.changes {
+                if !write_ndjson(
+                    &mut stdout,
+                    &ChangeLine {
+                        version: VERSION,
+                        kind: "change",
+                        change,
+                    },
+                )? {
+                    return Ok(ExitCode::SUCCESS);
+                }
             }
         }
         since = Some(watch.cursor);

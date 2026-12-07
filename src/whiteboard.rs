@@ -678,6 +678,26 @@ impl Scratchpad {
         }
     }
 
+    pub(crate) fn defer_whiteboard_digest(&self, board_row: i64, cx: &App) -> bool {
+        let Some(active) = self.active_whiteboard() else {
+            return false;
+        };
+        if !active.read(cx).has_pending_content_change()
+            && !self.settled_whiteboards.contains_key(&active.entity_id())
+        {
+            return false;
+        }
+        self.whiteboards
+            .iter()
+            .zip(&self.blocks)
+            .any(|(board, block)| {
+                block.id == Some(board_row)
+                    && board
+                        .as_ref()
+                        .is_some_and(|board| board.entity_id() == active.entity_id())
+            })
+    }
+
     pub(crate) fn settle_content_read(
         &mut self,
         reads_document: impl FnOnce(i64) -> bool,
