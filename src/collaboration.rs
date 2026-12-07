@@ -6,14 +6,14 @@ use std::{
 use chrono::{DateTime, Utc};
 use gpui::{
     AsyncWindowContext, Context, IntoElement as _, ParentElement as _, Styled as _, Task,
-    WeakEntity, div,
+    WeakEntity, Window, div,
 };
 use gpui_component::{ActiveTheme as _, Sizable as _, button::Button, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     app::Scratchpad,
-    store::{Store, StoreError},
+    store::Store,
     whiteboard_cli::{WhiteboardRequest, valid_region},
     whiteboard_watch::WatchRequest,
     workspace::{DocumentResponse, DocumentResult, parse_id},
@@ -248,6 +248,15 @@ pub(crate) async fn dispatch_session_request(
                 Ok(Err(error)) => return error.response(),
                 Err(_) => return unavailable(),
             };
+            if let ScopedRead::Inspect(inspection) = &read {
+                match view.update_in(cx, |this, window, cx| {
+                    this.settle_content_read(|active| inspection.reads_document(active), window, cx)
+                }) {
+                    Ok(Some(error)) => return error,
+                    Ok(None) => {}
+                    Err(_) => return unavailable(),
+                }
+            }
             let (permit, result) = cx
                 .background_executor()
                 .spawn(async move {
@@ -449,8 +458,9 @@ impl Scratchpad {
         &mut self,
         serial: u64,
         control: Control,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), StoreError> {
+    ) -> anyhow::Result<()> {
         let now = Instant::now();
         let Some(index) = self
             .collaboration
@@ -460,6 +470,17 @@ impl Scratchpad {
         else {
             return Ok(());
         };
+        let document = self.collaboration.grants[index].document;
+        let state = self.collaboration.grants[index].state;
+        if matches!(
+            (control, state),
+            (Control::Approve, State::Pending) | (Control::Resume, State::Paused)
+        ) && let Some(response) =
+            self.settle_content_read(|active| active == document, window, cx)
+            && let DocumentResult::Error { error } = response.result
+        {
+            return Err(error.into());
+        }
         let grant = &mut self.collaboration.grants[index];
         match (control, grant.state) {
             (Control::End, _) => {
@@ -510,9 +531,9 @@ impl Scratchpad {
                     .small()
                     .outline()
                     .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.collaboration.error = this
-                            .control_session(serial, control, cx)
+                            .control_session(serial, control, window, cx)
                             .err()
                             .map(|error| error.to_string());
                         cx.notify();
@@ -543,14 +564,25 @@ impl Scratchpad {
                         v_flex()
                             .min_w_0()
                             .child(div().truncate().child(format!(
-                                "{status}: {} ({})",
+                                "{status} ({}): {}",
+                                grant.mode.label(),
                                 grant.agent,
-                                grant.mode.label()
                             )))
-                            .child(div().text_xs().truncate().child(format!(
-                                "{} (blk_{})  [{x}, {y}, {w}, {h}]  {expiry}",
-                                grant.document_title, grant.board
-                            ))),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .child(grant.document_title.clone()),
+                            )
+                            .child(div().text_xs().child(format!(
+                                "blk_{} [{x}, {y}, {w}, {h}] {expiry}",
+                                grant.board
+                            )))
+                            .children((grant.state == State::Pending).then(|| {
+                                div()
+                                    .text_xs()
+                                    .child("The agent may send this area to its model provider.")
+                            })),
                     )
                     .child(
                         h_flex()

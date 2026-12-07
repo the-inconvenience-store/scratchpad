@@ -691,11 +691,13 @@ impl Scratchpad {
         if !reads_document(active.public_id) {
             return None;
         }
-        if self.editor_text_composing(window, cx)
-            || self
-                .active_whiteboard()
-                .is_some_and(|board| board.read(cx).has_pending_content_change())
-        {
+        let content_pending = if let Some(board) = self.active_whiteboard() {
+            board.read(cx).has_pending_content_change()
+        } else {
+            self.editor.focus_handle(cx).is_focused(window)
+                && self.editor_text_composing(window, cx)
+        };
+        if content_pending {
             return Some(DocumentResponse::error(
                 "busy",
                 "finish the current content edit before reading this document",

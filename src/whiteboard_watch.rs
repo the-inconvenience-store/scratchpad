@@ -39,6 +39,10 @@ struct AffectedElement {
     element: String,
     before: Option<[f32; 4]>,
     after: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_edges: Option<(f32, f32, f32, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_edges: Option<(f32, f32, f32, f32)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,7 +64,8 @@ pub(crate) struct BoardChange {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WatchBatch {
-    pub from_cursor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_cursor: Option<String>,
     pub cursor: String,
     pub revision: String,
     pub changes: Vec<BoardChange>,
@@ -136,16 +141,18 @@ impl WatchRequest {
         Ok(
             match store.read_whiteboard_changes(document, board, sequence)? {
                 Ok(mut batch) => {
-                    if let Some((region, _)) = scoped {
-                        batch.changes.retain_mut(|change| {
-                            change.affected.elements.retain_mut(|delta| {
-                                delta.before =
-                                    delta.before.filter(|bounds| region.contains(*bounds));
-                                delta.after = delta.after.filter(|bounds| region.contains(*bounds));
-                                delta.before.is_some() || delta.after.is_some()
-                            });
-                            !change.affected.elements.is_empty()
-                        });
+                    for change in &mut batch.changes {
+                        if !change.affected.expose(scoped.map(|(region, _)| region)) {
+                            return Ok(DocumentResponse::error(
+                                "snapshot_required",
+                                "a change contains incomplete geometry; inspect the authorized area and resume from its watch_cursor",
+                            ));
+                        }
+                    }
+                    if scoped.is_some() {
+                        batch
+                            .changes
+                            .retain(|change| !change.affected.elements.is_empty());
                     }
                     DocumentResponse::new(DocumentResult::Watch { watch: batch })
                 }
@@ -169,13 +176,37 @@ impl WatchRequest {
     }
 }
 
-fn bounds(element: &Element) -> Option<[f32; 4]> {
-    let (left, top, right, bottom) = element.world_bounds();
-    let values = [left, top, right - left, bottom - top];
-    values.into_iter().all(f32::is_finite).then_some(values)
+fn dimensions((left, top, right, bottom): (f32, f32, f32, f32)) -> Option<[f32; 4]> {
+    let dims = [left, top, right - left, bottom - top];
+    dims.into_iter().all(f32::is_finite).then_some(dims)
 }
 
 impl Affected {
+    fn expose(&mut self, scope: Option<Region>) -> bool {
+        if scope.is_some() && self.truncated {
+            return false;
+        }
+        let mut complete = true;
+        self.elements.retain_mut(|element| {
+            let before_edges = element.before_edges.take();
+            let after_edges = element.after_edges.take();
+            if let Some(scope) = scope {
+                complete &= element.before.is_none() || before_edges.is_some();
+                complete &= element.after.is_none() || after_edges.is_some();
+                element.before = element
+                    .before
+                    .filter(|_| before_edges.is_some_and(|edges| scope.contains_edges(edges)));
+                element.after = element
+                    .after
+                    .filter(|_| after_edges.is_some_and(|edges| scope.contains_edges(edges)));
+                element.before.is_some() || element.after.is_some()
+            } else {
+                true
+            }
+        });
+        complete
+    }
+
     pub(crate) fn between(before: &[Arc<Element>], after: &[Arc<Element>]) -> Option<Self> {
         if before.len() == after.len() && before.iter().zip(after).all(|(a, b)| Arc::ptr_eq(a, b)) {
             return None;
@@ -216,8 +247,10 @@ impl Affected {
             self.truncated = true;
             return;
         }
-        let old = before.and_then(bounds);
-        let new = after.and_then(bounds);
+        let before_edges = before.map(Element::world_bounds);
+        let after_edges = after.map(Element::world_bounds);
+        let old = before_edges.and_then(dimensions);
+        let new = after_edges.and_then(dimensions);
         if old.is_none() && before.is_some() || new.is_none() && after.is_some() {
             self.truncated = true;
         }
@@ -225,6 +258,8 @@ impl Affected {
             element: format!("el_{id}"),
             before: old,
             after: new,
+            before_edges: before_edges.filter(|_| old.is_some()),
+            after_edges: after_edges.filter(|_| new.is_some()),
         });
     }
 }
@@ -355,9 +390,42 @@ pub(crate) fn read(
         cursor(board, latest)
     };
     Ok(Ok(WatchBatch {
-        from_cursor: cursor(board, after.unwrap_or(latest)),
+        from_cursor: Some(cursor(board, after.unwrap_or(latest))),
         cursor: checkpoint,
         revision: format_revision(document, revision),
         changes,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_watch_uses_exact_edges_before_rounding_dimensions() {
+        let edges = (-1.0, 0.0, 0.00000001, 1.0);
+        let mut changes = Affected {
+            elements: vec![AffectedElement {
+                element: "el_1".to_owned(),
+                before: None,
+                after: dimensions(edges),
+                before_edges: None,
+                after_edges: Some(edges),
+            }],
+            truncated: false,
+        };
+        assert_eq!(changes.elements[0].after, Some([-1.0, 0.0, 1.0, 1.0]));
+        assert!(changes.expose(Some(Region([-2.0, 0.0, 2.0, 2.0]))));
+        assert!(changes.elements.is_empty());
+    }
+
+    #[test]
+    fn incomplete_scoped_changes_require_a_fresh_snapshot() {
+        let mut changes = Affected {
+            elements: Vec::new(),
+            truncated: true,
+        };
+        assert!(!changes.expose(Some(Region([0.0, 0.0, 10.0, 10.0]))));
+        assert!(changes.expose(None));
+    }
 }

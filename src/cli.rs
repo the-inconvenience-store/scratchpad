@@ -725,7 +725,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 "type": "ready",
                 "document": document,
                 "board": board,
-                "cursor": watch.from_cursor,
+                "cursor": watch.from_cursor.as_deref().or(since.as_deref()).unwrap_or(&watch.cursor),
                 "latest_revision": watch.revision,
             });
             if !write_ndjson(&mut stdout, &ready)? {
