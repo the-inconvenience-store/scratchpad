@@ -68,6 +68,21 @@ pub(crate) struct TextBlockUpdate<'a> {
     pub body: &'a str,
 }
 
+pub(crate) struct DeletionScope {
+    pub revision: i64,
+    pub title: String,
+    pub blocks: usize,
+    pub whiteboards: usize,
+}
+
+pub(crate) enum DeletionOutcome {
+    Deleted(Option<LiveTabs>),
+    Replayed,
+    Missing,
+    Conflict(i64),
+    KeyReused,
+}
+
 pub(crate) struct TextBlockCommit {
     pub revision: i64,
     pub changed: Option<(i64, String)>,
@@ -286,6 +301,15 @@ impl Store {
                 UPDATE document_content_versions SET revision = revision + 1
                   WHERE document_id = (SELECT document_id FROM blocks WHERE id = NEW.block_id);
             END;
+            CREATE TRIGGER IF NOT EXISTS version_document_title AFTER UPDATE OF title ON documents
+            WHEN OLD.title != NEW.title BEGIN
+                UPDATE document_content_versions SET revision = revision + 1 WHERE document_id = NEW.id;
+            END;
+            CREATE TABLE IF NOT EXISTS document_deletion_receipts (
+                request_key TEXT PRIMARY KEY NOT NULL,
+                public_id INTEGER NOT NULL,
+                expected_revision INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS text_block_update_receipts (
                 request_key TEXT PRIMARY KEY NOT NULL,
                 document_id INTEGER NOT NULL,
@@ -929,15 +953,106 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn preview_document_deletion(
+        &self,
+        id: i64,
+    ) -> Result<Option<DeletionScope>, StoreError> {
+        Ok(self
+            .connect_read_only()?
+            .query_row(
+                "SELECT v.revision, d.title,
+                    (SELECT count(*) FROM blocks WHERE document_id = d.id),
+                    (SELECT count(*) FROM blocks WHERE document_id = d.id AND kind = 'whiteboard')
+             FROM document_identities i
+             JOIN documents d ON d.id = i.document_id
+             JOIN document_content_versions v ON v.document_id = d.id
+             WHERE i.id = ?1",
+                [id],
+                |row| {
+                    Ok(DeletionScope {
+                        revision: row.get(0)?,
+                        title: row.get(1)?,
+                        blocks: row.get(2)?,
+                        whiteboards: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn confirm_document_deletion(
+        &self,
+        id: i64,
+        expected: i64,
+        key: &str,
+        live: bool,
+    ) -> Result<DeletionOutcome, StoreError> {
+        // Keep the same lock order as save_snapshot and transition_live_tab.
+        let mut cache = self
+            .whiteboard_elements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let known = transaction.query_row(
+            "SELECT public_id = ?2 AND expected_revision = ?3 FROM document_deletion_receipts WHERE request_key = ?1",
+            params![key, id, expected], |row| row.get::<_, bool>(0),
+        ).optional()?;
+        if let Some(matches) = known {
+            return Ok(if matches {
+                DeletionOutcome::Replayed
+            } else {
+                DeletionOutcome::KeyReused
+            });
+        }
+        let Some((row, revision)) = transaction.query_row(
+            "SELECT i.document_id, v.revision
+             FROM document_identities i JOIN document_content_versions v ON v.document_id = i.document_id
+             WHERE i.id = ?1",
+            [id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()? else {
+            return Ok(DeletionOutcome::Missing);
+        };
+        if revision != expected {
+            return Ok(DeletionOutcome::Conflict(revision));
+        }
+        let retired = {
+            let mut statement = transaction
+                .prepare("SELECT id FROM blocks WHERE document_id = ?1 AND kind = 'whiteboard'")?;
+            statement
+                .query_map([row], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let next = close_tab(&transaction, row)?;
+        remove_document(&transaction, row)?;
+        transaction.execute(
+            "INSERT INTO document_deletion_receipts (request_key, public_id, expected_revision) VALUES (?1, ?2, ?3)",
+            params![key, id, expected],
+        )?;
+        let tabs = if live {
+            let open_editor = next
+                .map(|row| {
+                    Self::read_blocks(&transaction, &mut cache, row).map(|blocks| (row, blocks))
+                })
+                .transpose()?;
+            Some(LiveTabs {
+                documents: Self::read_documents(&transaction)?,
+                open_editor,
+            })
+        } else {
+            None
+        };
+        transaction.commit()?;
+        for row in retired {
+            cache.blocks.remove(&row);
+        }
+        Ok(DeletionOutcome::Deleted(tabs))
+    }
+
     pub fn delete_document(&self, document_id: i64) -> Result<(), StoreError> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "DELETE FROM block_identities WHERE block_id IN (SELECT id FROM blocks WHERE document_id = ?1)",
-            [document_id],
-        )?;
-        transaction.execute("DELETE FROM blocks WHERE document_id = ?1", [document_id])?;
-        transaction.execute("DELETE FROM documents WHERE id = ?1", [document_id])?;
+        remove_document(&transaction, document_id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -1574,6 +1689,16 @@ fn set_active_tab(transaction: &Transaction<'_>, document_id: i64) -> Result<(),
         "UPDATE documents SET active = 1, tab_position = ?2, updated_at = unixepoch() WHERE id = ?1",
         params![document_id, tab_position],
     )?;
+    Ok(())
+}
+
+fn remove_document(transaction: &Transaction<'_>, document_id: i64) -> Result<(), StoreError> {
+    transaction.execute(
+        "DELETE FROM block_identities WHERE block_id IN (SELECT id FROM blocks WHERE document_id = ?1)",
+        [document_id],
+    )?;
+    transaction.execute("DELETE FROM blocks WHERE document_id = ?1", [document_id])?;
+    transaction.execute("DELETE FROM documents WHERE id = ?1", [document_id])?;
     Ok(())
 }
 

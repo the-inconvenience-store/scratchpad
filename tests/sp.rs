@@ -367,6 +367,10 @@ fn tab_lifecycle_keeps_identity_and_text_across_independent_invocations() -> any
     let renamed = run(&["doc", "rename", id, "--title", "  Workbench "])?;
     assert_eq!(renamed["document"]["id"], id);
     assert_eq!(renamed["document"]["title"], "Workbench");
+    let renamed_content = run(&["block", "get", "--doc", id, block])?;
+    assert_eq!(renamed_content["body"], initial["body"]);
+    assert_eq!(renamed_content["block"], initial["block"]);
+    assert_ne!(renamed_content["revision"], initial["revision"]);
     let closed = run(&["doc", "close", id])?;
     assert_eq!(closed["document"]["open"], false);
     assert_eq!(run(&["doc", "get", "doc_1"])?["document"]["active"], true);
@@ -374,7 +378,7 @@ fn tab_lifecycle_keeps_identity_and_text_across_independent_invocations() -> any
     let reopened = run(&["doc", "open", id])?;
     assert_eq!(reopened["document"]["active"], true);
     assert_eq!(reopened["document"]["title"], "Workbench");
-    assert_eq!(run(&["block", "get", "--doc", id, block])?, initial);
+    assert_eq!(run(&["block", "get", "--doc", id, block])?, renamed_content);
 
     run(&["doc", "close", "doc_1"])?;
     run(&["doc", "close", id])?;
@@ -728,5 +732,111 @@ fn detects_and_calculates_a_closed_markdown_block_without_changing_it() -> anyho
     );
     let after = inspect(&["doc", "get", document, "--json"])?;
     assert_eq!(after["document"]["open"], false);
+    Ok(())
+}
+
+#[test]
+fn deletion_preview_guards_against_content_changes_and_replays_the_receipt() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let call = |args: &[&str], error: Option<&str>| -> anyhow::Result<serde_json::Value> {
+        let result = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        anyhow::ensure!(
+            result.status.success() == error.is_none(),
+            "{args:?}: {:?}",
+            result
+        );
+        if let Some(error) = error {
+            let response: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+            assert_eq!(response["error"]["code"], error);
+            Ok(response)
+        } else {
+            Ok(serde_json::from_slice(&result.stdout)?)
+        }
+    };
+    let created = call(
+        &[
+            "doc",
+            "create",
+            "--title",
+            "Delete only this",
+            "--idempotency-key",
+            "target-doc",
+        ],
+        None,
+    )?;
+    let id = created["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+    let first = call(&["doc", "delete", id, "--dry-run"], None)?;
+    assert_eq!(first["deletion_preview"]["blocks"], 0);
+    assert_eq!(first, call(&["doc", "delete", id, "--dry-run"], None)?);
+    let before = first["deletion_preview"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing revision"))?;
+    let update = home.path().join("content.txt");
+    std::fs::write(&update, "must not be deleted by the stale request")?;
+    let path = update
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("expected UTF-8 fixture path"))?;
+    let block = call(
+        &[
+            "block",
+            "create",
+            "--doc",
+            id,
+            "--idempotency-key",
+            "new-block",
+            "--file",
+            path,
+        ],
+        None,
+    )?;
+    let block = block["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing Block ID"))?;
+    let confirm = |revision, key, error| {
+        call(
+            &[
+                "doc",
+                "delete",
+                id,
+                "--if-revision",
+                revision,
+                "--confirm",
+                "--idempotency-key",
+                key,
+            ],
+            error,
+        )
+    };
+    let stale = confirm(before, "delete", Some("conflict"))?;
+    assert_eq!(
+        call(&["block", "get", "--doc", id, block], None)?["body"],
+        "must not be deleted by the stale request"
+    );
+    let current = call(&["doc", "delete", id, "--dry-run"], None)?;
+    assert_eq!(current["deletion_preview"]["blocks"], 1);
+    assert_eq!(
+        current["deletion_preview"]["revision"],
+        stale["error"]["current_revision"]
+    );
+    let after = current["deletion_preview"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing revision"))?;
+    let receipt = confirm(after, "delete", None)?;
+    assert_eq!(receipt["deleted_document"], id);
+    assert_eq!(receipt, confirm(after, "delete", None)?);
+    confirm(before, "delete", Some("idempotency_mismatch"))?;
+    call(&["doc", "get", id], Some("not_found"))?;
+    call(&["block", "get", "--doc", id, block], Some("not_found"))?;
+    assert_eq!(
+        call(&["doc", "get", "doc_1"], None)?["document"]["active"],
+        true
+    );
     Ok(())
 }

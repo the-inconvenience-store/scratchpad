@@ -25,7 +25,8 @@ use crate::{
     documents::Document,
     search_cli::{SearchHit, SearchRequest},
     store::{
-        ClosedBlockInput, DocumentCreation, Store, StoreError, TextBlockError, TextBlockUpdate,
+        ClosedBlockInput, DeletionOutcome, DocumentCreation, LiveTabs, Store, StoreError,
+        TextBlockError, TextBlockUpdate,
     },
     whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
 };
@@ -363,6 +364,137 @@ pub(crate) enum DocumentCommand {
     Whiteboard(WhiteboardRequest),
     Search(SearchRequest),
     Diagnostics(DiagnosticsRequest),
+    Deletion(DocumentDeletion),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub(crate) enum DocumentDeletion {
+    PreviewDocumentDeletion {
+        document: String,
+        revision: Option<String>,
+    },
+    ConfirmDocumentDeletion {
+        document: String,
+        revision: String,
+        key: String,
+    },
+}
+
+pub(crate) enum DeletionMode<'a> {
+    Preview { expected: Option<i64> },
+    Confirm { expected: i64, key: &'a str },
+}
+
+impl DocumentDeletion {
+    pub(crate) fn prepare(&self) -> Result<(i64, DeletionMode<'_>), &'static str> {
+        let document = match self {
+            Self::PreviewDocumentDeletion { document, .. }
+            | Self::ConfirmDocumentDeletion { document, .. } => document,
+        };
+        let id = parse_id(document, "doc_").ok_or("provide a document ID from sp doc list")?;
+        let revision = |value: &str| {
+            parse_revision(value, id)
+                .ok_or("use a revision from sp doc delete --dry-run for this document")
+        };
+        let mode = match self {
+            Self::PreviewDocumentDeletion {
+                revision: expected, ..
+            } => DeletionMode::Preview {
+                expected: expected.as_deref().map(revision).transpose()?,
+            },
+            Self::ConfirmDocumentDeletion {
+                revision: expected,
+                key,
+                ..
+            } => {
+                if key.trim().is_empty() || key.len() > 128 {
+                    return Err("provide a nonempty idempotency key of at most 128 bytes");
+                }
+                DeletionMode::Confirm {
+                    expected: revision(expected)?,
+                    key,
+                }
+            }
+        };
+        Ok((id, mode))
+    }
+}
+
+impl DeletionMode<'_> {
+    pub(crate) fn execute(
+        self,
+        store: &Store,
+        id: i64,
+        live: bool,
+    ) -> Result<(DocumentResponse, Option<LiveTabs>)> {
+        let document = format!("doc_{id}");
+        let missing =
+            || DocumentResponse::error("not_found", "document not found; see sp doc list");
+        let conflict = |revision: i64| {
+            DocumentResponse::new(DocumentResult::Error {
+                error: QueryError {
+                    code: "conflict".to_owned(),
+                    message: "document changed; preview removal again with sp doc delete --dry-run"
+                        .to_owned(),
+                    current_revision: Some(format_revision(id, revision)),
+                    document: Some(format!("doc_{id}")),
+                    block: None,
+                },
+            })
+        };
+        let preview = match self {
+            Self::Preview { expected } => match store.preview_document_deletion(id)? {
+                Some(scope) if expected.is_none_or(|expected| scope.revision == expected) => {
+                    DocumentResponse::new(DocumentResult::DeletionPreview {
+                        deletion_preview: DocumentDeletionPreview {
+                            document,
+                            revision: format_revision(id, scope.revision),
+                            title: scope.title,
+                            blocks: scope.blocks,
+                            whiteboards: scope.whiteboards,
+                        },
+                    })
+                }
+                Some(scope) => conflict(scope.revision),
+                None => missing(),
+            },
+            Self::Confirm { expected, key } => {
+                let tabs = match store.confirm_document_deletion(id, expected, key, live)? {
+                    DeletionOutcome::Deleted(tabs) => tabs,
+                    DeletionOutcome::Replayed => None,
+                    DeletionOutcome::Missing => return Ok((missing(), None)),
+                    DeletionOutcome::Conflict(revision) => return Ok((conflict(revision), None)),
+                    DeletionOutcome::KeyReused => {
+                        return Ok((
+                            DocumentResponse::error(
+                                "idempotency_mismatch",
+                                "the key was already used with a different deletion request",
+                            ),
+                            None,
+                        ));
+                    }
+                };
+                return Ok((
+                    DocumentResponse::new(DocumentResult::DocumentDeleted {
+                        deleted_document: document,
+                        revision: format_revision(id, expected),
+                    }),
+                    tabs,
+                ));
+            }
+        };
+        Ok((preview, None))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DocumentDeletionPreview {
+    pub document: String,
+    pub revision: String,
+    pub title: String,
+    pub blocks: usize,
+    pub whiteboards: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -495,6 +627,13 @@ pub(crate) enum DocumentResult {
     },
     Diagnostics {
         diagnostics: DiagnosticsReport,
+    },
+    DeletionPreview {
+        deletion_preview: DocumentDeletionPreview,
+    },
+    DocumentDeleted {
+        deleted_document: String,
+        revision: String,
     },
     Error {
         error: QueryError,
@@ -724,6 +863,12 @@ impl Workspace {
                     DocumentCommand::Diagnostics(command) => {
                         command.execute(&store, Arc::default())
                     }
+                    DocumentCommand::Deletion(command) => match command.prepare() {
+                        Ok((id, mode)) => mode
+                            .execute(&store, id, false)
+                            .map(|(response, _)| response),
+                        Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
+                    },
                 }
             }
             WorkspaceAccess::Occupied(file) => {
@@ -821,6 +966,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
             TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. },
         ) => Some("retry with the original idempotency key"),
         DocumentCommand::Whiteboard(command) if command.is_write() => {
+            Some("retry with the original idempotency key")
+        }
+        DocumentCommand::Deletion(DocumentDeletion::ConfirmDocumentDeletion { .. }) => {
             Some("retry with the original idempotency key")
         }
         DocumentCommand::Tab(_) => {

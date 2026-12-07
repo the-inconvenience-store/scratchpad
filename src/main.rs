@@ -191,6 +191,9 @@ fn run_app() -> Result<()> {
                         DocumentCommand::Tab(command) => document_view
                             .update_in(cx, |this, window, cx| this.execute_document_tab(command, window, cx))
                             .unwrap_or_else(|_| workspace::DocumentResponse::error("busy", "Scratchpad is closing; retry the tab command")),
+                        DocumentCommand::Deletion(command) => document_view
+                            .update_in(cx, |this, window, cx| this.execute_document_deletion(command, window, cx))
+                            .unwrap_or_else(|_| workspace::DocumentResponse::error("busy", "reopen the Scratchpad window or quit before deleting a document")),
                         DocumentCommand::Whiteboard(command) => {
                             if let Ok(Some(error)) = document_view.update_in(cx, |this, window, cx| this.settle_content_read(|active| command.reads_document(active), window, cx)) {
                                 let _ = reply.send(error);

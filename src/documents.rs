@@ -21,7 +21,7 @@ use crate::{
     language::detect_syntax,
     model::{Block, BlockKind, encode_for_editor, layouts},
     store::{LiveTabs, StoreError, TabTransition},
-    workspace::{DocumentResponse, DocumentTab, TabAction},
+    workspace::{DeletionMode, DocumentDeletion, DocumentResponse, DocumentTab, TabAction},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,6 +40,59 @@ impl Document {
 }
 
 impl Scratchpad {
+    pub(crate) fn execute_document_deletion(
+        &mut self,
+        command: DocumentDeletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
+        let (id, mode) = match command.prepare() {
+            Ok(prepared) => prepared,
+            Err(message) => return DocumentResponse::error("invalid_input", message),
+        };
+        let removes_active = self
+            .documents
+            .iter()
+            .any(|doc| doc.public_id == id && doc.id == self.active_document_id);
+        if removes_active {
+            match &mode {
+                DeletionMode::Preview { .. }
+                    if self.dirty_since.is_some()
+                        || self.editor_interaction_pending(window, cx) =>
+                {
+                    return DocumentResponse::error(
+                        "busy",
+                        "finish the edit and wait for autosave before previewing deletion",
+                    );
+                }
+                DeletionMode::Confirm { .. } => {
+                    if window.has_active_dialog(cx) || self.editor_interaction_pending(window, cx) {
+                        return DocumentResponse::error(
+                            "busy",
+                            "finish the current dialog or editor interaction and retry",
+                        );
+                    }
+                    if let Err(error) = self.settle_active_document(cx) {
+                        return DocumentResponse::error(
+                            "workspace_error",
+                            format!("could not settle pending edits: {error}"),
+                        );
+                    }
+                }
+                DeletionMode::Preview { .. } => {}
+            }
+        }
+        match mode.execute(&self.store, id, true) {
+            Ok((response, tabs)) => {
+                if let Some(tabs) = tabs {
+                    self.publish_live_tabs(tabs, window, cx);
+                }
+                response
+            }
+            Err(error) => DocumentResponse::error("workspace_error", format!("{error:#}")),
+        }
+    }
+
     pub(crate) fn execute_document_tab(
         &mut self,
         command: DocumentTab,

@@ -20,8 +20,9 @@ use crate::{
     search_cli::parse_search,
     whiteboard_cli::{WhiteboardRequest, parse_inspection},
     workspace::{
-        DocumentCommand, DocumentQuery, DocumentResponse, DocumentResult, DocumentSummary,
-        DocumentTab, DocumentWrite, TEXT_LIMIT, TabAction, TextBlockCommand, Workspace,
+        DocumentCommand, DocumentDeletion, DocumentQuery, DocumentResponse, DocumentResult,
+        DocumentSummary, DocumentTab, DocumentWrite, TEXT_LIMIT, TabAction, TextBlockCommand,
+        Workspace,
     },
 };
 
@@ -158,6 +159,11 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
 }
 
 fn run_documents(args: &[OsString]) -> Result<ExitCode> {
+    if let [command, rest @ ..] = args
+        && command == "delete"
+    {
+        return run_document_deletion(rest);
+    }
     const USAGE: &str = "\
 Usage: sp doc list [--json]
        sp doc get <id> [--json]
@@ -165,6 +171,7 @@ Usage: sp doc list [--json]
        sp doc rename <id> --title <title> [--json]
        sp doc open <id> [--json]
        sp doc close <id> [--json]
+       sp doc delete --help
 
 Create leaves the document closed; repeat the same key to recover its receipt.
 Open selects the document tab. Close keeps the document and all its Blocks.
@@ -211,6 +218,62 @@ Example: sp doc open doc_2 --json";
         )
     };
     output_response(execute_command(command, USAGE), json)
+}
+
+fn run_document_deletion(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp doc delete <id> --dry-run [--if-revision <revision>] [--json]
+       sp doc delete <id> --confirm --if-revision <revision> --idempotency-key <key> [--json]
+
+Preview the document and its Block counts without deleting it. Confirm permanently deletes the document and its Blocks.
+Use the revision from the preview. If the outcome is unknown, retry with the same key.
+Deleting the active document selects a remaining tab or opens a new empty one.
+
+Example: sp doc delete doc_2 --dry-run --json";
+    if matches!(args, [help] if help == "--help" || help == "-h") {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let json = args.iter().any(|arg| arg == "--json");
+    let parse = || {
+        let (document, args) = args.split_first()?;
+        let document = document.to_str()?.to_owned();
+        let mut dry_run = false;
+        let mut confirm = false;
+        let mut revision = None;
+        let mut key = None;
+        let mut args = args.iter().filter(|arg| *arg != "--json");
+        while let Some(arg) = args.next() {
+            match arg.to_str()? {
+                "--dry-run" if !dry_run => dry_run = true,
+                "--confirm" if !confirm => confirm = true,
+                "--if-revision" if revision.is_none() => {
+                    revision = Some(args.next()?.to_str()?.to_owned())
+                }
+                "--idempotency-key" if key.is_none() => {
+                    key = Some(args.next()?.to_str()?.to_owned())
+                }
+                _ => return None,
+            }
+        }
+        match (dry_run, confirm, revision, key) {
+            (true, false, revision, None) => {
+                Some(DocumentDeletion::PreviewDocumentDeletion { document, revision })
+            }
+            (false, true, Some(revision), Some(key)) => {
+                Some(DocumentDeletion::ConfirmDocumentDeletion {
+                    document,
+                    revision,
+                    key,
+                })
+            }
+            _ => None,
+        }
+    };
+    output_response(
+        execute_command(parse().map(DocumentCommand::Deletion), USAGE),
+        json,
+    )
 }
 
 fn tab_command(id: &OsString, action: TabAction) -> Option<DocumentCommand> {
@@ -494,6 +557,18 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
             DocumentResult::BlockUpdated { block, revision } => {
                 writeln!(stdout, "{block}\t{revision}")?
             }
+            DocumentResult::DeletionPreview {
+                deletion_preview: scope,
+            } => {
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{:?}\t{} Blocks ({} Whiteboards)",
+                    scope.document, scope.revision, scope.title, scope.blocks, scope.whiteboards
+                )?;
+            }
+            DocumentResult::DocumentDeleted {
+                deleted_document, ..
+            } => writeln!(stdout, "{deleted_document}")?,
             DocumentResult::Search { matches, truncated } => {
                 for hit in matches {
                     writeln!(stdout, "{}\t{}\t{:?}", hit.document, hit.block, hit.snippet)?;
