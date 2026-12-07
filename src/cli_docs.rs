@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::{
     cli::capture_help,
+    collaboration::SuggestionReceipt,
     whiteboard_apply::{ApplyReply, WhiteboardPatch},
     workspace::{BlockUpdateReceipt, QueryFailure, TextBlockRead, VERSION, WireResponse},
 };
@@ -90,6 +91,7 @@ commands! {
     "whiteboard overview": Read, Json, "sp whiteboard overview --doc doc_2 blk_1 --json";
     "whiteboard inspect": Read, Json, "sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
     "whiteboard apply": Write, Json, "sp whiteboard apply --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --dry-run --json" => ApplyReply;
+    "whiteboard suggest": Approval, Json, "sp whiteboard suggest --session \"$session\" --title 'Connect source to sink' --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --idempotency-key review-01 --json" => SuggestionReceipt;
     "whiteboard render": File, Json, "sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,540 --output review.png --json";
     "whiteboard session request": Approval, Json, "sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --agent 'Diagram reviewer' --mode suggest --minutes 30 --json";
     "whiteboard session status": Read, Json, "sp whiteboard session status \"$session\" --json";
@@ -204,7 +206,10 @@ impl Command {
         if self.response.is_some() {
             schemas.insert("response", self.schema_id("response"));
         }
-        if matches!(self.path, "block update" | "whiteboard apply") {
+        if matches!(
+            self.path,
+            "block update" | "whiteboard apply" | "whiteboard suggest"
+        ) {
             schemas.insert("request", self.schema_id("request"));
         }
         Ok(serde_json::json!({
@@ -285,7 +290,10 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
             let kind = args.get(topic_end + 1).map_or_else(
                 || {
                     Some(
-                        if matches!(command.path, "block update" | "whiteboard apply") {
+                        if matches!(
+                            command.path,
+                            "block update" | "whiteboard apply" | "whiteboard suggest"
+                        ) {
                             "request"
                         } else {
                             "response"
@@ -304,7 +312,9 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                     body.insert("description".to_owned(), "Exact UTF-8 body passed to --stdin or --file (not a JSON document); limited to 1 MiB; U+2063 is reserved.".into());
                     Some(("request", body))
                 }
-                Some("request") if command.path == "whiteboard apply" => {
+                Some("request")
+                    if matches!(command.path, "whiteboard apply" | "whiteboard suggest") =>
+                {
                     Some(("request", schema_for!(WhiteboardPatch)))
                 }
                 Some("response") => command.response.map(|source| ("response", source())),

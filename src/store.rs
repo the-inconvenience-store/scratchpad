@@ -757,6 +757,17 @@ impl Store {
             .iter()
             .map(|element| element.as_ref().clone())
             .collect();
+        if let Some(scope) = request.scope
+            && !request.patch.targets_fit(&scene, scope.region)
+        {
+            return Ok((
+                DocumentResponse::error(
+                    "scope_denied",
+                    "a proposal references an element outside the approved region",
+                ),
+                None,
+            ));
+        }
         let applied = match request.patch.apply(&mut scene) {
             Ok(applied) => applied,
             Err(message) => return Ok((DocumentResponse::error("invalid_input", message), None)),
@@ -768,6 +779,29 @@ impl Store {
             .map(Arc::new)
             .collect::<Vec<_>>();
         let mut affected = Affected::between(&before, &after);
+        if let Some(scope) = request.scope {
+            if affected
+                .as_ref()
+                .is_some_and(|affected| !affected.fits_region(scope.region))
+            {
+                return Ok((
+                    DocumentResponse::error(
+                        "scope_denied",
+                        "the proposed change would affect content outside the approved region",
+                    ),
+                    None,
+                ));
+            }
+            if std::time::Instant::now() >= scope.deadline {
+                return Ok((
+                    DocumentResponse::error(
+                        "session_invalid",
+                        "the collaboration session expired before the proposal could be processed",
+                    ),
+                    None,
+                ));
+            }
+        }
         let mut change_id = None;
         let mut publish = None;
         if !preview && let Some(delta) = affected.take() {
@@ -817,6 +851,18 @@ impl Store {
                 plan: preview.then(|| request.patch.clone()),
             },
         };
+        if request
+            .scope
+            .is_some_and(|scope| std::time::Instant::now() >= scope.deadline)
+        {
+            return Ok((
+                DocumentResponse::error(
+                    "session_invalid",
+                    "the collaboration session expired before the proposal could commit",
+                ),
+                None,
+            ));
+        }
         if let Some(key) = request.key {
             transaction.execute(
                 "INSERT INTO whiteboard_batch_receipts (request_key, document_id, board_id, expected_revision, digest, response_json)

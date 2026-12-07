@@ -714,6 +714,58 @@ fn whiteboard_render_captures_known_world_coordinates_and_refuses_stale_output()
 }
 
 #[test]
+fn suggestion_submission_requires_a_running_authorized_workspace() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .output()
+    };
+    let docs = sp(&["docs", "whiteboard", "suggest", "--schema"])?;
+    assert!(docs.status.success());
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&docs.stdout)?["properties"]
+            .get("ops")
+            .is_some()
+    );
+    let patch = home.path().join("suggestion.json");
+    std::fs::write(
+        &patch,
+        r#"{"version":1,"ops":[{"op":"connect","from":{"id":"el_1","side":"right"},"to":{"id":"el_2","side":"left"}}]}"#,
+    )?;
+    let path = patch
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("expected UTF-8 fixture path"))?;
+    let token = "a".repeat(64);
+    let denied = sp(&[
+        "whiteboard",
+        "suggest",
+        "--session",
+        &token,
+        "--title",
+        "Connect the nodes",
+        "--doc",
+        "doc_1",
+        "blk_1",
+        "--if-revision",
+        "rev_1_1",
+        "--file",
+        path,
+        "--idempotency-key",
+        "review-01",
+        "--json",
+    ])?;
+    assert!(!denied.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&denied.stderr)?["error"]["code"],
+        "session_unavailable"
+    );
+    Ok(())
+}
+
+#[test]
 fn whiteboard_apply_previews_atomically_and_persists_native_anchor_ids() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let sp = |args: &[&str]| {

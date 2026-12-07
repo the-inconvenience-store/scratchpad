@@ -19,6 +19,9 @@ use crate::{
     workspace::{DocumentResponse, DocumentResult, parse_id},
 };
 
+mod suggestions;
+pub(crate) use suggestions::SuggestionReceipt;
+
 const MAX_SESSIONS: usize = 8;
 const PENDING_LIFETIME: Duration = Duration::from_secs(120);
 
@@ -85,6 +88,11 @@ pub(crate) enum SessionRequest {
     AuthorizedWhiteboardRead {
         token: String,
         read: ScopedRead,
+    },
+    SubmitWhiteboardSuggestion {
+        token: String,
+        title: String,
+        request: crate::whiteboard_apply::ApplyRequest,
     },
 }
 
@@ -154,9 +162,18 @@ struct Grant {
     expiration: Task<()>,
     epoch: u64,
     baseline: String,
+    suggestions: Vec<suggestions::Suggestion>,
 }
 
 impl Grant {
+    fn authorize_active(&self) -> Result<(), AccessError> {
+        match self.state {
+            State::Pending => Err(AccessError::Pending),
+            State::Paused => Err(AccessError::Paused),
+            State::Active => Ok(()),
+        }
+    }
+
     fn response(&self, include_token: bool) -> DocumentResponse {
         DocumentResponse::new(DocumentResult::Session {
             session: SessionReport {
@@ -284,6 +301,15 @@ pub(crate) async fn dispatch_session_request(
                 Err(_) => unavailable(),
             }
         }
+        SessionRequest::SubmitWhiteboardSuggestion {
+            token,
+            title,
+            request,
+        } => view
+            .update_in(cx, |this, window, cx| {
+                this.submit_whiteboard_suggestion(&token, &title, request, window, cx)
+            })
+            .unwrap_or_else(|_| unavailable()),
         command => match view.update(cx, |this, cx| this.session_control(command, cx)) {
             Ok(result) => result.unwrap_or_else(failed),
             Err(_) => unavailable(),
@@ -302,11 +328,7 @@ impl Collaboration {
 
     fn permit(&self, token: &str, read: &ScopedRead) -> Result<Permit, AccessError> {
         let grant = self.grant(token).ok_or(AccessError::Invalid)?;
-        match grant.state {
-            State::Pending => return Err(AccessError::Pending),
-            State::Paused => return Err(AccessError::Paused),
-            State::Active => {}
-        }
+        grant.authorize_active()?;
         let in_scope = read.target().is_some_and(|(document, board, bounds)| {
             parse_id(document, "doc_") == Some(grant.document)
                 && parse_id(board, "blk_") == Some(grant.board)
@@ -445,6 +467,7 @@ impl Scratchpad {
             deadline: now + PENDING_LIFETIME,
             epoch: 0,
             baseline: String::new(),
+            suggestions: Vec::new(),
             expiration: Self::schedule_session_expiry(PENDING_LIFETIME, cx),
         };
         let response = grant.response(true);
@@ -603,6 +626,7 @@ impl Scratchpad {
                             .child(button(end, Control::End, cx)),
                     ),
             );
+            panel = panel.children(Self::render_suggestions(grant, cx));
         }
         if let Some(error) = &self.collaboration.error {
             panel = panel.child(div().text_color(cx.theme().danger).child(error.clone()));
@@ -636,6 +660,7 @@ mod tests {
                 expiration: Task::ready(()),
                 epoch: 1,
                 baseline: "watch_3_4".to_owned(),
+                suggestions: Vec::new(),
             }],
             ..Default::default()
         };

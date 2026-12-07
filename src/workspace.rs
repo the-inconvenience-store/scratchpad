@@ -21,7 +21,7 @@ use nix::unistd::{geteuid, getpeereid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    collaboration::{SessionReport, SessionRequest},
+    collaboration::{SessionReport, SessionRequest, SuggestionReceipt},
     diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest, SpellingInput},
     documents::Document,
     keybind_cli::{self, KeybindingReport, KeybindingRequest},
@@ -668,6 +668,7 @@ pub(crate) enum DocumentResult {
     Watch {
         watch: WatchBatch,
     },
+    Suggestion(SuggestionReceipt),
     Session {
         session: SessionReport,
     },
@@ -1098,6 +1099,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         DocumentCommand::Session(SessionRequest::RequestWhiteboardSession { .. }) => {
             Some("check the pending requests in Scratchpad before retrying")
         }
+        DocumentCommand::Session(SessionRequest::SubmitWhiteboardSuggestion { .. }) => Some(
+            "retry the suggestion with the original idempotency key while the session is active",
+        ),
         DocumentCommand::Write(_)
         | DocumentCommand::TextBlock(
             TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. },

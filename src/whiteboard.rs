@@ -37,6 +37,7 @@ use crate::{
     },
     language::{PLAIN_TEXT_ID, detect_syntax},
     model::{Block, BlockKind, BlockLayout},
+    whiteboard_apply::ScopeFence,
     whiteboard_apply::{ApplyRequest, PublishedBoard},
     workspace::DocumentResponse,
 };
@@ -703,10 +704,21 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocumentResponse {
-        let request = match command.prepare() {
+        self.execute_scoped_whiteboard_apply(command, None, window, cx)
+    }
+
+    pub(crate) fn execute_scoped_whiteboard_apply(
+        &mut self,
+        command: ApplyRequest,
+        scope: Option<ScopeFence>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
+        let mut request = match command.prepare() {
             Ok(request) => request,
             Err(message) => return DocumentResponse::error("invalid_input", message),
         };
+        request.scope = scope;
         match self.store.whiteboard_apply_receipt(&request) {
             Ok(Some(receipt)) => return receipt,
             Ok(None) => {}

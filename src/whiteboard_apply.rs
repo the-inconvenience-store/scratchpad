@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use gpui_whiteboard::{
     BoxGeom, Element, ElementKind, RelativePlacement, RunStyle, Scene, SegGeom, SegmentAnchor,
@@ -8,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::collaboration::Region;
 use crate::whiteboard_watch::Affected;
 use crate::workspace::{parse_id, parse_revision};
 
@@ -223,6 +225,12 @@ pub(crate) struct PublicAffected {
     truncated: bool,
 }
 
+impl PublicAffected {
+    pub(crate) fn len(&self) -> usize {
+        self.elements.len()
+    }
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct PublicElement {
     element: String,
@@ -252,7 +260,7 @@ pub(crate) struct ApplyReply {
     pub apply: ApplyReport,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ApplyRequest {
     pub document: String,
     pub board: String,
@@ -274,6 +282,13 @@ pub(crate) struct GuardedApply<'a> {
     pub patch: &'a WhiteboardPatch,
     pub key: Option<&'a str>,
     pub digest: [u8; 32],
+    pub scope: Option<ScopeFence>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScopeFence {
+    pub region: Region,
+    pub deadline: Instant,
 }
 
 pub(crate) struct PublishedBoard {
@@ -308,6 +323,7 @@ impl ApplyRequest {
             patch: &self.patch,
             key,
             digest,
+            scope: None,
         })
     }
 }
@@ -318,6 +334,49 @@ pub(crate) struct AppliedPatch {
 }
 
 impl WhiteboardPatch {
+    pub(crate) fn summary(&self) -> String {
+        match self.ops.as_slice() {
+            [Operation::Connect { from, to, .. }] => {
+                format!("Connect {} to {}", from.name(), to.name())
+            }
+            [Operation::Create { .. }] => "Create one element".to_owned(),
+            [Operation::Update { id, .. }] => format!("Update {id}"),
+            [Operation::Delete { id, .. }] => format!("Delete {id}"),
+            [Operation::Reorder { id, .. }] => format!("Reorder {id}"),
+            ops => format!("{} Whiteboard operations", ops.len()),
+        }
+    }
+
+    // Check every named existing dependency before interpreting the proposal.
+    pub(crate) fn targets_fit(&self, scene: &Scene, region: Region) -> bool {
+        self.ops
+            .iter()
+            .flat_map(|operation| match operation {
+                Operation::Create { .. } => [None, None],
+                Operation::Connect { from, to, .. } => [from.existing_id(), to.existing_id()],
+                Operation::Update { id, .. } | Operation::Delete { id, .. } => {
+                    [Some(id.as_str()), None]
+                }
+                Operation::Reorder { id, position } => [
+                    Some(id.as_str()),
+                    Some(
+                        match position {
+                            Reorder::Before { before } => before,
+                            Reorder::After { after } => after,
+                        }
+                        .as_str(),
+                    ),
+                ],
+            })
+            .flatten()
+            .all(|id| {
+                parse_element_id(id)
+                    .ok()
+                    .and_then(|id| scene.elements.iter().find(|element| element.id == id))
+                    .is_some_and(|element| region.contains_edges(element.world_bounds()))
+            })
+    }
+
     pub(crate) fn apply(&self, scene: &mut Scene) -> Result<AppliedPatch, String> {
         if self.version != 1 || self.ops.is_empty() || self.ops.len() > MAX_OPS {
             return Err(format!("use patch version 1 with 1–{MAX_OPS} operations"));
@@ -586,6 +645,22 @@ fn insert(
     }
     scene.elements.push(element);
     Ok(())
+}
+
+impl Endpoint {
+    fn name(&self) -> &str {
+        match self {
+            Self::Existing { id, .. } => id,
+            Self::Created { reference, .. } => reference,
+        }
+    }
+
+    fn existing_id(&self) -> Option<&str> {
+        match self {
+            Self::Existing { id, .. } => Some(id),
+            Self::Created { .. } => None,
+        }
+    }
 }
 
 fn parse_element_id(id: &str) -> Result<u64, &'static str> {

@@ -606,11 +606,17 @@ fn run_whiteboards(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> 
     {
         return run_whiteboard_apply(rest, help);
     }
+    if let [command, rest @ ..] = args
+        && command == "suggest"
+    {
+        return run_whiteboard_suggest(rest, help);
+    }
     const USAGE: &str = "\
 Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --element <id> [--session <token>] [--json]
        sp whiteboard apply --help
+       sp whiteboard suggest --help
        sp whiteboard render --help
        sp whiteboard watch --help
        sp whiteboard session --help
@@ -638,6 +644,50 @@ Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
         _ => parse_inspection(args).map(DocumentCommand::Whiteboard),
     };
     output_response(execute_command(command, USAGE), json)
+}
+
+fn run_whiteboard_suggest(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp whiteboard suggest --session <token> --title <title> --doc <id> <board> --if-revision <revision> --file <patch> --idempotency-key <key> [--json]
+
+Send a typed patch for human review in an approved Suggest or Edit session.
+The board stays unchanged until a human accepts. Use - for stdin. Keep the key for retries.
+Read the patch schema with sp docs whiteboard suggest --schema.
+
+Example: sp whiteboard suggest --session \"$session\" --title 'Connect source to sink' --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --idempotency-key review-01 --json";
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        writeln!(help, "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    let parsed = (|| -> Result<Option<DocumentCommand>> {
+        let [session_flag, token, title_flag, title, rest @ ..] = args else {
+            return Ok(None);
+        };
+        let Some((token, title)) = token.to_str().zip(title.to_str()) else {
+            return Ok(None);
+        };
+        if session_flag != "--session" || title_flag != "--title" {
+            return Ok(None);
+        }
+        let Some(request) = parse_whiteboard_apply(rest)?.filter(|request| request.key.is_some())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(DocumentCommand::Session(
+            SessionRequest::SubmitWhiteboardSuggestion {
+                token: token.to_owned(),
+                title: title.to_owned(),
+                request,
+            },
+        )))
+    })();
+    let response = match parsed {
+        Ok(command) => execute_command(command, USAGE),
+        Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
+    };
+    output_response(response, json)
 }
 
 fn run_whiteboard_apply(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
@@ -1311,6 +1361,10 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
             }
             DocumentResult::Session { session } => {
                 serde_json::to_writer_pretty(&mut stdout, &session)?;
+                writeln!(stdout)?;
+            }
+            DocumentResult::Suggestion(suggestion) => {
+                serde_json::to_writer_pretty(&mut stdout, &suggestion)?;
                 writeln!(stdout)?;
             }
             DocumentResult::Watch { .. } => bail!("Whiteboard watch requires --ndjson"),

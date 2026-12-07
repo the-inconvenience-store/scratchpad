@@ -195,6 +195,16 @@ fn dimensions((left, top, right, bottom): (f32, f32, f32, f32)) -> Option<[f32; 
 }
 
 impl Affected {
+    pub(crate) fn fits_region(&self, region: Region) -> bool {
+        !self.truncated
+            && self.elements.iter().all(|element| {
+                [element.before_edges, element.after_edges]
+                    .into_iter()
+                    .flatten()
+                    .all(|edges| region.contains_edges(edges))
+            })
+    }
+
     fn expose(&mut self, scope: Option<Region>) -> bool {
         if scope.is_some() && self.truncated {
             return false;
