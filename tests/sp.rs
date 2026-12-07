@@ -851,3 +851,38 @@ fn deletion_preview_guards_against_content_changes_and_replays_the_receipt() -> 
     );
     Ok(())
 }
+
+#[test]
+fn theme_selection_rejects_unregistered_names_without_replacing_the_saved_choice()
+-> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let call = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .args(["--scratchpad-cli", "theme"])
+            .args(args)
+            .arg("--json")
+            .output()
+    };
+    let listing = call(&["list"])?;
+    anyhow::ensure!(listing.status.success(), "{:?}", listing.stderr);
+    let listing: serde_json::Value = serde_json::from_slice(&listing.stdout)?;
+    let names = listing["theme"]["available"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing registered themes"))?;
+    assert!(names.contains(&"Default Light".into()));
+    assert!(names.contains(&"Default Dark".into()));
+    assert!(names.iter().any(|name| {
+        name.as_str()
+            .is_some_and(|name| name.contains("Catppuccin"))
+    }));
+    let selection = call(&["set", "Default Dark"])?;
+    anyhow::ensure!(selection.status.success(), "{:?}", selection.stderr);
+    let invalid = call(&["set", "unregistered"])?;
+    assert!(!invalid.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&invalid.stderr)?;
+    assert_eq!(error["error"]["code"], "invalid_input");
+    let saved: serde_json::Value = serde_json::from_slice(&call(&["get"])?.stdout)?;
+    assert_eq!(saved["theme"]["selected"], "Default Dark");
+    Ok(())
+}

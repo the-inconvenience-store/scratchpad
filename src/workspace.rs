@@ -28,6 +28,7 @@ use crate::{
         ClosedBlockInput, DeletionOutcome, DocumentCreation, LiveTabs, Store, StoreError,
         TextBlockError, TextBlockUpdate,
     },
+    theme_preferences::{ThemeReport, ThemeRequest},
     whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
 };
 
@@ -365,6 +366,7 @@ pub(crate) enum DocumentCommand {
     Search(SearchRequest),
     Diagnostics(DiagnosticsRequest),
     Deletion(DocumentDeletion),
+    Theme(ThemeRequest),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -635,6 +637,9 @@ pub(crate) enum DocumentResult {
         deleted_document: String,
         revision: String,
     },
+    Theme {
+        theme: ThemeReport,
+    },
     Error {
         error: QueryError,
     },
@@ -891,6 +896,7 @@ impl Workspace {
                             .map(|(response, _)| response),
                         Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
                     },
+                    DocumentCommand::Theme(command) => command.execute(&store),
                 }
             }
             WorkspaceAccess::Occupied(file) => {
@@ -995,6 +1001,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         }
         DocumentCommand::Tab(_) => {
             Some("inspect the current state with sp doc get before retrying")
+        }
+        DocumentCommand::Theme(ThemeRequest::SetTheme { .. }) => {
+            Some("inspect the saved selection with sp theme get before retrying")
         }
         _ => None,
     };

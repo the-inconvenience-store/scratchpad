@@ -18,6 +18,7 @@ use crate::{
     diagnostics_cli::DiagnosticsRequest,
     language::{detect_syntax, syntax_for_path},
     search_cli::parse_search,
+    theme_preferences::ThemeRequest,
     whiteboard_cli::{WhiteboardRequest, parse_inspection},
     workspace::{
         DocumentCommand, DocumentDeletion, DocumentQuery, DocumentResponse, DocumentResult,
@@ -55,6 +56,7 @@ Usage: sp
        sp search <query> [--doc <id>] [--limit <n>] [--json]
        sp syntax detect --doc <id> <block> [--json]
        sp calculate --doc <id> <block> [--json]
+       sp theme --help
 
 With no arguments, open Scratchpad. With files, import them into the active document.
 
@@ -117,6 +119,16 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
                 },
                 false,
             );
+        }
+        [arg, command, ..]
+            if arg == "theme"
+                && matches!(
+                    command.to_str(),
+                    Some("list" | "get" | "set" | "--help" | "-h")
+                )
+                && !args.iter().all(|path| Path::new(path).is_file()) =>
+        {
+            return run_themes(&args[1..]);
         }
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
@@ -540,6 +552,35 @@ Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
     output_response(execute_command(command, USAGE), json)
 }
 
+fn run_themes(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp theme list [--json]
+       sp theme get [--json]
+       sp theme set <name> [--json]
+
+List registered themes or read the saved selection. Set changes the theme used on the next launch.
+
+Example: sp theme set 'Default Dark' --json";
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let command = match args {
+        [command] if command == "list" => Some(ThemeRequest::ListThemes),
+        [command] if command == "get" => Some(ThemeRequest::GetTheme),
+        [command, name] if command == "set" => name.to_str().map(|name| ThemeRequest::SetTheme {
+            name: name.to_owned(),
+        }),
+        _ => None,
+    };
+    output_response(
+        execute_command(command.map(DocumentCommand::Theme), USAGE),
+        json,
+    )
+}
+
 fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
     if let DocumentResult::Error { error } = &response.result {
         let mut stderr = io::stderr().lock();
@@ -598,6 +639,15 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
             DocumentResult::Diagnostics { diagnostics } => {
                 serde_json::to_writer_pretty(&mut stdout, &diagnostics)?;
                 writeln!(stdout)?;
+            }
+            DocumentResult::Theme { theme } => {
+                if let Some(names) = theme.available {
+                    for name in names {
+                        writeln!(stdout, "{name}")?;
+                    }
+                } else {
+                    writeln!(stdout, "{}", theme.selected)?;
+                }
             }
             DocumentResult::Error { .. } => {}
         }

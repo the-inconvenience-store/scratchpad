@@ -1,10 +1,15 @@
 use anyhow::{Context as _, Result};
 use gpui::{App, BorrowAppContext as _};
 use gpui_component::{Theme, ThemeRegistry};
+use serde::{Deserialize, Serialize};
 
-use crate::store::{Store, StoreError};
+use crate::{
+    store::{Store, StoreError},
+    workspace::{DocumentResponse, DocumentResult},
+};
 
 pub const DEFAULT_THEME_NAME: &str = "Default Light";
+const BUILTIN_THEME_NAMES: &[&str] = &[DEFAULT_THEME_NAME, "Default Dark"];
 const THEME_PREFERENCE_KEY: &str = "appearance.theme";
 
 const BUNDLED_THEMES: &[(&str, &str)] = &[
@@ -93,17 +98,26 @@ impl ThemePreference {
             return Ok(());
         }
 
+        self.persist(theme_name, store)?;
+        self.apply(cx);
+        Ok(())
+    }
+
+    fn persist(&mut self, theme_name: &str, store: &Store) -> Result<(), StoreError> {
         let persisted = (theme_name != DEFAULT_THEME_NAME).then_some(theme_name);
         store.set_preference(THEME_PREFERENCE_KEY, persisted)?;
         self.theme_name = theme_name.to_owned();
-        self.apply(cx);
         Ok(())
     }
 }
 
 pub fn install_bundled_themes(cx: &mut App) -> Result<()> {
+    load_bundled_themes(ThemeRegistry::global_mut(cx))
+}
+
+fn load_bundled_themes(registry: &mut ThemeRegistry) -> Result<()> {
     for (name, content) in BUNDLED_THEMES {
-        ThemeRegistry::global_mut(cx)
+        registry
             .load_themes_from_str(content)
             .with_context(|| format!("failed to load bundled theme set {name}"))?;
     }
@@ -125,6 +139,66 @@ fn apply_theme(theme_name: &str, cx: &mut App) {
 
     cx.update_global::<Theme, _>(|theme, _| theme.apply_config(&config));
     cx.refresh_windows();
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub(crate) enum ThemeRequest {
+    ListThemes,
+    GetTheme,
+    SetTheme { name: String },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ThemeReport {
+    pub selected: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available: Option<Vec<String>>,
+}
+
+impl ThemeRequest {
+    pub(crate) fn execute(self, store: &Store) -> Result<DocumentResponse> {
+        // Register the exact bundled definitions without starting AppKit's GUI lifecycle.
+        let mut registry = ThemeRegistry::default();
+        load_bundled_themes(&mut registry)?;
+        let contains = |name: &str| {
+            BUILTIN_THEME_NAMES.contains(&name) || registry.themes().contains_key(name)
+        };
+        let mut preference = ThemePreference::load(store)?;
+        if !contains(preference.theme_name()) {
+            preference = ThemePreference::default();
+        }
+        let available = match self {
+            Self::ListThemes => {
+                let mut names = BUILTIN_THEME_NAMES
+                    .iter()
+                    .copied()
+                    .chain(registry.themes().keys().map(|name| name.as_ref()))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                names.sort_unstable();
+                names.dedup();
+                Some(names)
+            }
+            Self::GetTheme => None,
+            Self::SetTheme { name } => {
+                if !contains(&name) {
+                    return Ok(DocumentResponse::error(
+                        "invalid_input",
+                        "unknown theme; see sp theme list for registered names",
+                    ));
+                }
+                preference.persist(&name, store)?;
+                None
+            }
+        };
+        Ok(DocumentResponse::new(DocumentResult::Theme {
+            theme: ThemeReport {
+                selected: preference.theme_name,
+                available,
+            },
+        }))
+    }
 }
 
 #[cfg(test)]
