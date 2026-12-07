@@ -1,0 +1,315 @@
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, BufRead as _, BufReader, Read, Seek as _, Write as _},
+    os::unix::{
+        fs::OpenOptionsExt as _,
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, anyhow};
+use directories::ProjectDirs;
+use nix::unistd::{geteuid, getpeereid};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{documents::Document, store::Store};
+
+const TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_LIMIT: u64 = 4096;
+const RESPONSE_LIMIT: u64 = 16 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub(crate) enum DocumentQuery {
+    List,
+    Get { id: String },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DocumentSummary {
+    pub id: String,
+    pub title: String,
+    pub open: bool,
+    pub active: bool,
+}
+
+impl From<&Document> for DocumentSummary {
+    fn from(document: &Document) -> Self {
+        Self {
+            id: format!("doc_{}", document.public_id),
+            title: document.title.clone(),
+            open: document.is_open(),
+            active: document.active,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum DocumentResult {
+    List { documents: Vec<DocumentSummary> },
+    One { document: DocumentSummary },
+    Error { error: QueryError },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DocumentResponse {
+    version: u32,
+    #[serde(flatten)]
+    pub result: DocumentResult,
+}
+
+#[derive(Debug, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct QueryError {
+    code: String,
+    pub message: String,
+}
+
+impl DocumentResponse {
+    fn new(result: DocumentResult) -> Self {
+        Self { version: 1, result }
+    }
+
+    pub fn error(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(DocumentResult::Error {
+            error: QueryError {
+                code: code.to_owned(),
+                message: message.into(),
+            },
+        })
+    }
+}
+
+impl DocumentQuery {
+    pub fn resolve(self, documents: &[Document]) -> DocumentResponse {
+        match self {
+            Self::List => {
+                let mut documents: Vec<_> = documents.iter().collect();
+                documents.sort_unstable_by_key(|document| document.public_id);
+                DocumentResponse::new(DocumentResult::List {
+                    documents: documents.into_iter().map(DocumentSummary::from).collect(),
+                })
+            }
+            Self::Get { id } => {
+                let Some(public_id) = id
+                    .strip_prefix("doc_")
+                    .and_then(|number| number.parse::<i64>().ok())
+                else {
+                    return DocumentResponse::error(
+                        "invalid_input",
+                        "use a document ID from sp doc list",
+                    );
+                };
+                documents
+                    .iter()
+                    .find(|document| document.public_id == public_id)
+                    .map_or_else(
+                        || {
+                            DocumentResponse::error(
+                                "not_found",
+                                format!("document {id} was not found"),
+                            )
+                        },
+                        |document| {
+                            DocumentResponse::new(DocumentResult::One {
+                                document: document.into(),
+                            })
+                        },
+                    )
+            }
+        }
+    }
+}
+
+pub(crate) struct Workspace {
+    directory: PathBuf,
+}
+
+impl Workspace {
+    pub fn discover() -> Result<Self> {
+        let directories = ProjectDirs::from("dev", "Scratchpad", "Scratchpad")
+            .context("could not locate the Scratchpad workspace")?;
+        let directory = directories.data_dir().to_owned();
+        fs::create_dir_all(&directory).context("could not create the Scratchpad workspace")?;
+        Ok(Self { directory })
+    }
+
+    fn lock(&self) -> Result<WorkspaceAccess> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.directory.join("owner.lock"))
+            .context("could not open the workspace owner lock")?;
+        match file.try_lock() {
+            Ok(()) => {
+                file.set_len(0)?;
+                Ok(WorkspaceAccess::Owned(WorkspaceOwner {
+                    directory: self.directory.clone(),
+                    file,
+                }))
+            }
+            Err(TryLockError::WouldBlock) => Ok(WorkspaceAccess::Occupied(file)),
+            Err(TryLockError::Error(error)) => Err(error).context("could not lock the workspace"),
+        }
+    }
+
+    pub fn acquire(&self) -> Result<WorkspaceOwner> {
+        match self.lock()? {
+            WorkspaceAccess::Owned(owner) => Ok(owner),
+            WorkspaceAccess::Occupied(_) => Err(anyhow!(
+                "the Scratchpad workspace already has an owner; try again"
+            )),
+        }
+    }
+
+    pub fn query(&self, query: DocumentQuery) -> Result<DocumentResponse> {
+        match self.lock()? {
+            WorkspaceAccess::Owned(owner) => {
+                let store = owner.open_store()?;
+                let documents = store.load_documents()?;
+                Ok(query.resolve(&documents))
+            }
+            WorkspaceAccess::Occupied(file) => {
+                Ok(query_live(file, &query).unwrap_or_else(|error| {
+                    DocumentResponse::error(
+                        "busy",
+                        format!("workspace owner is not ready; try again ({error:#})"),
+                    )
+                }))
+            }
+        }
+    }
+}
+
+enum WorkspaceAccess {
+    Owned(WorkspaceOwner),
+    Occupied(File),
+}
+
+pub(crate) struct WorkspaceOwner {
+    directory: PathBuf,
+    file: File,
+}
+
+impl WorkspaceOwner {
+    pub fn open_store(&self) -> Result<Store> {
+        Store::open_workspace(&self.directory).context("could not open the Scratchpad database")
+    }
+
+    pub fn listen(&mut self) -> Result<(DocumentServer, async_channel::Receiver<LiveQuery>)> {
+        // Darwin's socket paths are short; advertise a private, short-lived
+        // socket instead of deriving its address from the workspace path.
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let path = directory.path().join("sp");
+        let listener = UnixListener::bind(&path)?;
+        let (send, receive) = async_channel::bounded(8);
+        let stopped = Arc::new(AtomicBool::new(false));
+        self.file.rewind()?;
+        self.file.write_all(path.as_os_str().as_encoded_bytes())?;
+        let stop = stopped.clone();
+        let worker = thread::Builder::new()
+            .name("scratchpad-documents".into())
+            .spawn(move || {
+                while let Ok((stream, _)) = listener.accept() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(error) = serve(stream, &send) {
+                        eprintln!("Scratchpad CLI request failed: {error:#}");
+                    }
+                }
+            })?;
+        Ok((
+            DocumentServer {
+                _directory: directory,
+                path,
+                stopped,
+                worker: Some(worker),
+            },
+            receive,
+        ))
+    }
+}
+
+pub(crate) struct DocumentServer {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    stopped: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for DocumentServer {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.path);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(crate) struct LiveQuery {
+    pub query: DocumentQuery,
+    pub reply: mpsc::SyncSender<DocumentResponse>,
+}
+
+fn query_live(file: File, query: &DocumentQuery) -> Result<DocumentResponse> {
+    let mut path = String::new();
+    file.take(REQUEST_LIMIT).read_to_string(&mut path)?;
+    let mut stream = UnixStream::connect(Path::new(&path))?;
+    verify_peer(&stream)?;
+    write_frame(&mut stream, query)?;
+    read_frame(stream, RESPONSE_LIMIT)
+}
+
+fn serve(mut stream: UnixStream, send: &async_channel::Sender<LiveQuery>) -> Result<()> {
+    verify_peer(&stream)?;
+    let query = read_frame(&stream, REQUEST_LIMIT)?;
+    let (reply, receive) = mpsc::sync_channel(1);
+    send.try_send(LiveQuery { query, reply })
+        .map_err(|_| anyhow!("workspace query queue is unavailable"))?;
+    let response = receive.recv_timeout(TIMEOUT)?;
+    write_frame(&mut stream, &response)
+}
+
+fn verify_peer(stream: &UnixStream) -> Result<()> {
+    anyhow::ensure!(
+        getpeereid(stream)?.0 == geteuid(),
+        "workspace socket peer is not the current user"
+    );
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    Ok(())
+}
+
+fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+    let mut buffer = serde_json::to_vec(value)?;
+    buffer.push(b'\n');
+    stream.write_all(&buffer)?;
+    Ok(())
+}
+
+fn read_frame<T: DeserializeOwned>(stream: impl Read, limit: u64) -> Result<T> {
+    let mut buffer = Vec::new();
+    BufReader::new(stream.take(limit)).read_until(b'\n', &mut buffer)?;
+    if buffer.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete or oversized workspace message",
+        )
+        .into());
+    }
+    serde_json::from_slice(&buffer).context("invalid workspace message")
+}

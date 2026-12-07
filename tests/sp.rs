@@ -19,3 +19,71 @@ fn native_cli_prints_help_and_version() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn headless_document_reads_migrate_legacy_ids_and_preserve_focus() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let directory = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad");
+    std::fs::create_dir_all(&directory)?;
+    let db = rusqlite::Connection::open(directory.join("blocks.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TABLE documents (
+            id INTEGER PRIMARY KEY, title TEXT NOT NULL, tab_position INTEGER,
+            active INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        INSERT INTO documents (id, title, tab_position, active)
+        VALUES (10, 'Active fixture', 0, 1), (20, 'Closed fixture', NULL, 0);",
+    )?;
+    drop(db);
+
+    let run = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let listing = run(&["doc", "list"])?;
+    let closed = &listing["documents"][1];
+    assert_eq!(closed["title"], "Closed fixture");
+    assert_eq!(closed["open"], false);
+    let id = closed["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+    assert_eq!(run(&["doc", "get", id])?["document"], *closed);
+    assert_eq!(run(&["doc", "list"])?["documents"][0]["active"], true);
+    Ok(())
+}
+
+#[test]
+fn headless_document_reads_do_not_open_sqlite_while_owner_is_starting() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let directory = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad");
+    std::fs::create_dir_all(&directory)?;
+    let owner = std::fs::File::create(directory.join("owner.lock"))?;
+    owner.lock()?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+        .env("HOME", home.path())
+        .args(["--scratchpad-cli", "doc", "list", "--json"])
+        .output()?;
+    assert!(!output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stderr)?["error"]["code"],
+        "busy"
+    );
+    assert!(!directory.join("blocks.sqlite3").exists());
+    Ok(())
+}

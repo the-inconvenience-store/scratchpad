@@ -15,6 +15,7 @@ mod spellcheck;
 mod store;
 mod theme_preferences;
 mod whiteboard;
+mod workspace;
 
 use std::process::ExitCode;
 
@@ -31,12 +32,13 @@ use crate::{
     keybinds::{KeybindingConfig, QuitScratchpad},
     settings::install_settings_action,
     spellcheck::install_spellcheck_preference,
-    store::Store,
     theme_preferences::{ThemePreference, install_bundled_themes},
+    workspace::Workspace,
 };
 
 fn run_app() -> Result<()> {
-    let store = Store::open_default().context("failed to open the Scratchpad database")?;
+    let mut owner = Workspace::discover()?.acquire()?;
+    let store = owner.open_store()?;
     let documents = store.load_documents().context("failed to load documents")?;
     let active_document = documents
         .iter()
@@ -56,6 +58,7 @@ fn run_app() -> Result<()> {
         ThemePreference::load(&store).context("failed to load theme preference")?;
 
     let (open_tx, open_rx) = async_channel::unbounded();
+    let (_document_server, document_requests) = owner.listen()?;
     let application = gpui_platform::application().with_assets(Assets);
     application.on_open_urls(move |urls| {
         if let Err(error) = open_tx.try_send(urls) {
@@ -100,6 +103,7 @@ fn run_app() -> Result<()> {
         let theme_preference_for_window = theme_preference.clone();
         let global_capture_for_window = global_capture.clone();
         let open_rx_for_window = open_rx.clone();
+        let document_requests = document_requests.clone();
         if let Err(error) = cx.open_window(window_options, move |window, cx| {
             let view = cx.new(|cx| {
                 let mut scratchpad = Scratchpad::new(
@@ -118,6 +122,17 @@ fn run_app() -> Result<()> {
                     cx,
                 );
                 scratchpad.start_cli_open_task(open_rx_for_window, window, cx);
+                cx.spawn(async move |this, cx| {
+                    while let Ok(request) = document_requests.recv().await {
+                        let Ok(response) =
+                            this.update(cx, |this, _| request.query.resolve(&this.documents))
+                        else {
+                            return;
+                        };
+                        let _ = request.reply.send(response);
+                    }
+                })
+                .detach();
                 scratchpad
             });
             cx.new(|cx| Root::new(view, window, cx))
@@ -134,7 +149,7 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|arg| arg == cli::ENTRY_ARG) {
         return match cli::run(args.collect()) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(status) => status,
             Err(error) => {
                 eprintln!("sp: {error:#}");
                 ExitCode::FAILURE

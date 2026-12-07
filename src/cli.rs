@@ -6,6 +6,7 @@ use std::{
     os::unix::{ffi::OsStringExt as _, fs::PermissionsExt as _},
     path::{Path, PathBuf},
     process::Command,
+    process::ExitCode,
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -15,6 +16,7 @@ use gpui::{Context, Window};
 use crate::{
     app::Scratchpad,
     language::{detect_syntax, syntax_for_path},
+    workspace::{DocumentQuery, DocumentResponse, DocumentResult, DocumentSummary, Workspace},
 };
 
 const BUNDLE_ID: &str = "dev.scratchpad.Scratchpad";
@@ -37,6 +39,8 @@ const HELP: &str = "\
 Usage: sp
        sp <file>...
        sp open [--] <file>...
+       sp doc list [--json]
+       sp doc get <id> [--json]
 
 With no arguments, open Scratchpad. With files, import them into the active document.
 
@@ -46,16 +50,17 @@ Options:
 
 pub(crate) const ENTRY_ARG: &str = "--scratchpad-cli";
 
-pub(crate) fn run(args: Vec<OsString>) -> Result<()> {
+pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
     let paths = match args.as_slice() {
         [arg] if arg == "--help" || arg == "-h" => {
             writeln!(io::stdout().lock(), "{HELP}")?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         [arg] if arg == "--version" || arg == "-V" => {
             writeln!(io::stdout().lock(), "sp {}", env!("CARGO_PKG_VERSION"))?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
+        [arg, rest @ ..] if arg == "doc" && !rest.is_empty() => return run_documents(rest),
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
                 &rest[1..]
@@ -93,7 +98,73 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<()> {
     if !status.success() {
         bail!("macOS open failed ({status})");
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_documents(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "Usage: sp doc list [--json]\n       sp doc get <id> [--json]";
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    if matches!(args, [arg] if arg == "--help" || arg == "-h")
+        || matches!(args, [command, option]
+            if (command == "list" || command == "get") && (option == "--help" || option == "-h"))
+    {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let query = match args {
+        [command] if command == "list" => Some(DocumentQuery::List),
+        [command, id] if command == "get" => id
+            .to_str()
+            .map(|id| DocumentQuery::Get { id: id.to_owned() }),
+        _ => None,
+    };
+    let response = if let Some(query) = query {
+        Workspace::discover()
+            .and_then(|workspace| workspace.query(query))
+            .unwrap_or_else(|error| {
+                DocumentResponse::error("workspace_error", format!("{error:#}"))
+            })
+    } else {
+        DocumentResponse::error("invalid_input", USAGE)
+    };
+    if let DocumentResult::Error { error } = &response.result {
+        let mut stderr = io::stderr().lock();
+        if json {
+            serde_json::to_writer(&mut stderr, &response)?;
+            writeln!(stderr)?;
+        } else {
+            writeln!(stderr, "sp: {error}")?;
+        }
+        return Ok(ExitCode::FAILURE);
+    }
+    let mut stdout = io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut stdout, &response)?;
+        writeln!(stdout)?;
+    } else {
+        match response.result {
+            DocumentResult::List { documents } => {
+                for document in documents {
+                    write_document(&mut stdout, &document)?;
+                }
+            }
+            DocumentResult::One { document } => write_document(&mut stdout, &document)?,
+            DocumentResult::Error { .. } => {}
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_document(out: &mut impl io::Write, document: &DocumentSummary) -> io::Result<()> {
+    let state = if document.active {
+        "active"
+    } else if document.open {
+        "open"
+    } else {
+        "closed"
+    };
+    writeln!(out, "{}\t{}\t{}", document.id, state, document.title)
 }
 
 fn executable_path() -> io::Result<PathBuf> {

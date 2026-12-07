@@ -18,6 +18,7 @@ mod spellcheck;
 mod store;
 mod theme_preferences;
 mod whiteboard;
+mod workspace;
 
 use std::{
     cell::RefCell,
@@ -338,6 +339,7 @@ fn mount_document(
     let blocks = benchmark_blocks(block_count);
     let documents = vec![Document {
         id: 1,
+        public_id: 1,
         title: "Render benchmark".to_owned(),
         tab_position: Some(0),
         active: true,

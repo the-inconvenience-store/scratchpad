@@ -42,6 +42,8 @@ updating from an older release, enable it again to replace the legacy launcher.
 `sp` opens Scratchpad, `sp <file>` imports a file into the active document,
 and `sp --help` and `sp --version` work without opening the app.
 Use `sp open -- <file>` for a filename that looks like an option or command.
+Use `sp doc list --json` to find document IDs, then `sp doc get <id> --json`
+to read metadata without opening or selecting a tab.
 
 ## Performance benchmarks
 

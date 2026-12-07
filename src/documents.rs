@@ -25,6 +25,7 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Document {
     pub id: i64,
+    pub public_id: i64,
     pub title: String,
     pub tab_position: Option<i64>,
     pub active: bool,

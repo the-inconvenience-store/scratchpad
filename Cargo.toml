@@ -39,6 +39,7 @@ axuielement = { version = "0.9.1", default-features = false }
 core-foundation = "0.10.0"
 core-graphics = "0.24.0"
 native-menu-icons = { path = "crates/native-menu-icons" }
+nix = { version = "0.31", features = ["socket", "user"] }
 
 [dev-dependencies]
 criterion = "0.5"

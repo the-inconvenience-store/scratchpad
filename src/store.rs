@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use directories::ProjectDirs;
 use gpui_whiteboard::{Camera, Element, Scene};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use thiserror::Error;
@@ -23,10 +22,6 @@ const BULK_SAVE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
-    #[error("could not determine the application data directory")]
-    MissingDataDirectory,
-    #[error("could not create the application data directory")]
-    CreateDataDirectory(#[source] std::io::Error),
     #[error("could not create the Whiteboard image directory")]
     CreateWhiteboardImageDirectory(#[source] std::io::Error),
     #[error("could not migrate the legacy Scratchpad database")]
@@ -75,11 +70,8 @@ pub struct WhiteboardTemplate {
 }
 
 impl Store {
-    pub fn open_default() -> Result<Self, StoreError> {
-        let project_dirs = ProjectDirs::from("dev", "Scratchpad", "Scratchpad")
-            .ok_or(StoreError::MissingDataDirectory)?;
-        fs::create_dir_all(project_dirs.data_dir()).map_err(StoreError::CreateDataDirectory)?;
-        let path = migrate_legacy_database_file(project_dirs.data_dir())?;
+    pub(crate) fn open_workspace(directory: &Path) -> Result<Self, StoreError> {
+        let path = migrate_legacy_database_file(directory)?;
         Self::open(path)
     }
 
@@ -100,6 +92,17 @@ impl Store {
                 created_at   INTEGER NOT NULL DEFAULT (unixepoch()),
                 updated_at   INTEGER NOT NULL DEFAULT (unixepoch())
             );
+            CREATE TABLE IF NOT EXISTS document_identities (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                document_id INTEGER NOT NULL UNIQUE REFERENCES documents(id) ON DELETE CASCADE
+            );
+            CREATE TRIGGER IF NOT EXISTS assign_document_identity AFTER INSERT ON documents
+            BEGIN
+                INSERT INTO document_identities (document_id) VALUES (NEW.id);
+            END;
+            INSERT INTO document_identities (document_id)
+                SELECT id FROM documents WHERE id NOT IN (SELECT document_id FROM document_identities)
+                ORDER BY id;
             INSERT INTO documents (id, title, tab_position, active)
                 SELECT 1, 'Scratchpad', 0, 1
                 WHERE NOT EXISTS (SELECT 1 FROM documents);
@@ -373,13 +376,13 @@ impl Store {
     pub fn load_documents(&self) -> Result<Vec<Document>, StoreError> {
         let connection = self.connect()?;
         let mut statement = connection.prepare(
-            "SELECT id, title, tab_position, active
-             FROM documents
+            "SELECT documents.id, title, tab_position, active, document_identities.id
+             FROM documents JOIN document_identities ON document_identities.document_id = documents.id
              ORDER BY
                 CASE WHEN tab_position IS NULL THEN 1 ELSE 0 END,
                 tab_position,
                 updated_at DESC,
-                id",
+                documents.id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(Document {
@@ -387,6 +390,7 @@ impl Store {
                 title: row.get(1)?,
                 tab_position: row.get(2)?,
                 active: row.get(3)?,
+                public_id: row.get(4)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -403,8 +407,15 @@ impl Store {
              VALUES (?1, ?2, 1, unixepoch())",
             params![title, tab_position],
         )?;
+        let id = transaction.last_insert_rowid();
+        let public_id = transaction.query_row(
+            "SELECT id FROM document_identities WHERE document_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
         let document = Document {
-            id: transaction.last_insert_rowid(),
+            id,
+            public_id,
             title,
             tab_position: Some(tab_position),
             active: true,
@@ -1008,6 +1019,7 @@ mod tests {
             documents,
             vec![Document {
                 id: 1,
+                public_id: 1,
                 title: "Scratchpad".to_owned(),
                 tab_position: Some(0),
                 active: true,
