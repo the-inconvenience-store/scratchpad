@@ -375,6 +375,7 @@ Use a change ID from sp whiteboard watch. A changed record or connector dependen
 can conflict. Before retrying, inspect the current Whiteboard. Retry an unknown
 outcome with the same key. Inverses are retained for the last 2,048 changes;
 older changes and records that exceeded the recovery size limit cannot be reverted.
+Introduced and resolved text-overlap warnings are returned in revert.layout.
 
 Example: sp history revert chg_3 --dry-run --json";
     if args.is_empty() || matches!(args, [flag] | [_, flag] if flag == "--help" || flag == "-h") {

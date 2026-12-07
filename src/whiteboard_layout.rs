@@ -1,14 +1,12 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use gpui_whiteboard::{Element, Font};
+use gpui_whiteboard::{Element, Font, LayoutFootprint};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::whiteboard_apply::ScopeFence;
 
 const WARNING_LIMIT: usize = 64;
-
-type Bounds = (f32, f32, f32, f32);
 
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct LayoutDelta {
@@ -29,34 +27,6 @@ enum WarningCode {
     TextOverlap,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct Footprint {
-    body: Bounds,
-    text: Option<Bounds>,
-}
-
-impl Footprint {
-    fn new(element: &Element, font: &Font, scope: Option<&ScopeFence>) -> Option<Self> {
-        let (body, text) = element.layout_footprint(font)?;
-        if scope.is_some_and(|scope| {
-            !scope.region.contains_edges(body)
-                || text.is_some_and(|text| !scope.region.contains_edges(text))
-        }) {
-            return None;
-        }
-        Some(Self { body, text })
-    }
-
-    fn collides(self, other: Self) -> bool {
-        self.text.is_some_and(|text| intersects(text, other.body))
-            || other.text.is_some_and(|text| intersects(text, self.body))
-    }
-}
-
-fn intersects((ax, ay, ar, ab): Bounds, (bx, by, br, bb): Bounds) -> bool {
-    ar.min(br) > ax.max(bx) && ab.min(bb) > ay.max(by)
-}
-
 impl LayoutDelta {
     pub(crate) fn between(
         before: &[Arc<Element>],
@@ -70,6 +40,10 @@ impl LayoutDelta {
         for element in after {
             records.entry(element.id).or_insert((None, None)).1 = Some(element.as_ref());
         }
+        records.retain(|_, (before, after)| {
+            before.is_some_and(Element::participates_in_layout)
+                || after.is_some_and(Element::participates_in_layout)
+        });
         let equal = |before: Option<&Element>, after: Option<&Element>| {
             before
                 .zip(after)
@@ -91,7 +65,14 @@ impl LayoutDelta {
         let elements: Vec<_> = records
             .into_iter()
             .filter_map(|(id, (before, after))| {
-                let footprint = |element: &Element| Footprint::new(element, font, scope);
+                let footprint = |element: &Element| {
+                    let footprint = element.layout_footprint(font)?;
+                    scope
+                        .is_none_or(|scope| {
+                            footprint.lies_within(|bounds| scope.region.contains_edges(bounds))
+                        })
+                        .then_some(footprint)
+                };
                 let old = before.and_then(footprint);
                 let new = if equal(before, after) {
                     old
@@ -102,17 +83,18 @@ impl LayoutDelta {
             })
             .collect();
         let mut result = Self::default();
-        let collides = |left: Option<Footprint>, right: Option<Footprint>| {
-            left.zip(right)
-                .is_some_and(|(left, right)| left.collides(right))
+        let collides = |left: &Option<LayoutFootprint>, right: &Option<LayoutFootprint>| {
+            left.as_ref()
+                .zip(right.as_ref())
+                .is_some_and(|(left, right)| left.overlaps_text(right))
         };
         // A changed footprint is compared with every neighbor, not just other
         // changed records. Visit pairs with two changed footprints only once.
-        for &(id, before, after) in &elements {
+        for (id, before, after) in &elements {
             if before == after {
                 continue;
             }
-            for &(other, old, new) in &elements {
+            for (other, old, new) in &elements {
                 if other == id || (other < id && old != new) {
                     continue;
                 }

@@ -88,6 +88,72 @@ impl Scene {
 
 type WorldEdges = (f32, f32, f32, f32);
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct LayoutFootprint {
+    body: LayoutQuad,
+    text: Option<LayoutQuad>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutQuad {
+    corners: [[f32; 2]; 4],
+    bounds: WorldEdges,
+}
+
+impl LayoutQuad {
+    fn new(corners: [[f32; 2]; 4]) -> Self {
+        Self {
+            bounds: crate::geometry::aabb(&corners),
+            corners,
+        }
+    }
+
+    fn intersects(&self, other: &Self) -> bool {
+        let (left, top, right, bottom) = self.bounds;
+        let (other_left, other_top, other_right, other_bottom) = other.bounds;
+        if right.min(other_right) <= left.max(other_left)
+            || bottom.min(other_bottom) <= top.max(other_top)
+        {
+            return false;
+        }
+        // Each rectangle's two edge normals are the only separating axes.
+        [&self.corners, &other.corners]
+            .into_iter()
+            .all(|&[a, b, _, d]| {
+                [[b[0] - a[0], b[1] - a[1]], [d[0] - a[0], d[1] - a[1]]]
+                    .into_iter()
+                    .all(|[dx, dy]| {
+                        let project = |corners: &[[f32; 2]; 4]| {
+                            let points = corners.map(|[x, y]| (y - a[1]) * dx - (x - a[0]) * dy);
+                            (
+                                points.into_iter().fold(f32::INFINITY, f32::min),
+                                points.into_iter().fold(f32::NEG_INFINITY, f32::max),
+                            )
+                        };
+                        let (min, max) = project(&self.corners);
+                        let (other_min, other_max) = project(&other.corners);
+                        max.min(other_max) > min.max(other_min)
+                    })
+            })
+    }
+}
+
+impl LayoutFootprint {
+    pub fn lies_within(&self, contains: impl Fn(WorldEdges) -> bool) -> bool {
+        contains(self.body.bounds) && self.text.is_none_or(|text| contains(text.bounds))
+    }
+
+    pub fn overlaps_text(&self, other: &Self) -> bool {
+        self.text
+            .as_ref()
+            .is_some_and(|text| text.intersects(&other.body))
+            || other
+                .text
+                .as_ref()
+                .is_some_and(|text| text.intersects(&self.body))
+    }
+}
+
 impl Element {
     /// World-space extents as `(min_x, min_y, max_x, max_y)`, using the same
     /// geometry as the canvas, including rotation.
@@ -103,22 +169,40 @@ impl Element {
         }
     }
 
-    /// Occupied bounds and optional measured text bounds for overlap warnings.
-    /// Connectors and freehand are excluded because crossing shapes is common.
-    pub fn layout_footprint(&self, font: &crate::Font) -> Option<(WorldEdges, Option<WorldEdges>)> {
-        use crate::geometry::{aabb, box_like, is_closed_shape, rotate_pt};
-        if let ElementKind::Text(text) = &self.kind {
-            return (!text.content.trim().is_empty()).then(|| {
-                let bounds = self.measured_world_bounds(font);
-                (bounds, Some(bounds))
-            });
-        }
-        if matches!(
+    /// Whether this element can participate in a layout overlap warning.
+    pub fn participates_in_layout(&self) -> bool {
+        !matches!(
             self.kind,
             ElementKind::Draw(_) | ElementKind::Line(_) | ElementKind::Arrow(_)
-        ) {
+        )
+    }
+
+    /// Oriented layout rectangles for the element and optional measured text.
+    /// Connectors and freehand are excluded because crossing shapes is common.
+    pub fn layout_footprint(&self, font: &crate::Font) -> Option<LayoutFootprint> {
+        use crate::geometry::{
+            box_like, box_padded_corners, is_closed_shape, measured_text_corners, rotate_pt,
+        };
+        if let ElementKind::Text(text) = &self.kind {
+            return (!text.content.trim().is_empty()).then(|| {
+                let body = LayoutQuad::new(measured_text_corners(text, font));
+                LayoutFootprint {
+                    body,
+                    text: Some(body),
+                }
+            });
+        }
+        if !self.participates_in_layout() {
             return None;
         }
+        let box_geometry = box_like(&self.kind);
+        let body = LayoutQuad::new(match box_geometry {
+            Some((x, y, w, h, rotation)) => box_padded_corners(x, y, w, h, rotation, 0.),
+            None => {
+                let (left, top, right, bottom) = self.world_bounds();
+                [[left, top], [right, top], [right, bottom], [left, bottom]]
+            }
+        });
         let text = self
             .label
             .as_deref()
@@ -126,22 +210,22 @@ impl Element {
             .filter(|label| !label.is_empty())
             .filter(|_| is_closed_shape(&self.kind))
             .and_then(|label| {
-                let (x, y, w, h, rotation) = box_like(&self.kind)?;
+                let (x, y, w, h, rotation) = box_geometry?;
                 let block = crate::shape_label_block(font, &self.kind, x, y, w, h, label);
                 let (tw, th) = (block.width, block.height);
                 let (left, top) = (block.x, block.y);
                 let corners = [
                     [left, top],
                     [left + tw, top],
-                    [left, top + th],
                     [left + tw, top + th],
+                    [left, top + th],
                 ];
-                Some(aabb(&corners.map(|[px, py]| {
+                Some(LayoutQuad::new(corners.map(|[px, py]| {
                     let (px, py) = rotate_pt(px, py, x + w / 2.0, y + h / 2.0, rotation);
                     [px, py]
                 })))
             });
-        Some((self.world_bounds(), text))
+        Some(LayoutFootprint { body, text })
     }
 
     /// World position of a native connector on this element, including its rotation.

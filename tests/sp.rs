@@ -955,8 +955,67 @@ fn whiteboard_apply_reports_only_overlap_changes() -> anyhow::Result<()> {
         json!({"introduced":[],"resolved":[overlap],"truncated":false})
     );
     assert_eq!(
-        apply(&before, &["--idempotency-key", "cover-label"], moved)?,
+        apply(
+            &before,
+            &["--idempotency-key", "cover-label"],
+            moved.clone()
+        )?,
         covered
+    );
+    let legacy_database = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
+    rusqlite::Connection::open(legacy_database)?.execute(
+        "UPDATE whiteboard_batch_receipts SET response_json = json_remove(response_json, '$.apply.layout')
+         WHERE request_key = 'cover-label'",
+        [],
+    )?;
+    let mut legacy = covered;
+    legacy["apply"]
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("expected apply receipt"))?
+        .remove("layout");
+    assert_eq!(
+        apply(&before, &["--idempotency-key", "cover-label"], moved)?,
+        legacy
+    );
+
+    let rotation = std::f32::consts::FRAC_PI_4;
+    apply(
+        &revision()?,
+        &["--idempotency-key", "seed-rotated"],
+        json!([
+            {"op":"create","element":{"kind":"rect","bounds":{"x":100,"y":300,"width":100,"height":10,"rotation":rotation}}},
+            {"op":"create","element":{"kind":"text","x":113,"y":325,"text":"Hi","size":12}}
+        ]),
+    )?;
+    let tilted = apply(
+        &revision()?,
+        &["--idempotency-key", "cover-rotated"],
+        json!([
+            {"op":"update","id":"el_4","changes":{"bounds":{"x":100,"y":350,"width":100,"height":10,"rotation":rotation}}}
+        ]),
+    )?;
+    let rotated_overlap = json!({"code":"text_overlap","elements":["el_4","el_5"]});
+    assert_eq!(
+        tilted["apply"]["layout"]["introduced"],
+        json!([rotated_overlap.clone()])
+    );
+    let source = tilted["apply"]["change_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing change ID"))?;
+    let preview = run(&["history", "revert", source, "--dry-run"])?;
+    let reverted = run(&[
+        "history",
+        "revert",
+        source,
+        "--idempotency-key",
+        "restore-rotated",
+    ])?;
+    assert_eq!(reverted["revert"]["layout"], preview["revert"]["layout"]);
+    assert_eq!(
+        reverted["revert"]["layout"]["resolved"],
+        json!([rotated_overlap])
     );
     Ok(())
 }

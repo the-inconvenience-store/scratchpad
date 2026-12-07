@@ -34,6 +34,8 @@ pub(crate) struct RevertReport {
     pub change_id: Option<String>,
     pub dry_run: bool,
     pub affected: PublicAffected,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<crate::whiteboard_layout::LayoutDelta>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]

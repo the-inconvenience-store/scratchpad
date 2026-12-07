@@ -985,7 +985,7 @@ impl Store {
                 change_id,
                 references: applied.references,
                 affected: affected.unwrap_or_default().into(),
-                layout,
+                layout: Some(layout),
                 plan: preview.then(|| request.patch.clone()),
             },
         };
@@ -1150,6 +1150,7 @@ impl Store {
                 None,
             ));
         };
+        let layout = LayoutDelta::between(&before, &after, None);
         let mut change_id = None;
         let mut publish = None;
         let affected = if preview {
@@ -1184,6 +1185,7 @@ impl Store {
             change_id,
             dry_run: preview,
             affected: affected.into(),
+            layout: Some(layout),
         };
         if let Some(key) = request.key {
             transaction.execute(

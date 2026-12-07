@@ -216,8 +216,8 @@ pub(crate) struct ApplyReport {
     pub change_id: Option<String>,
     pub references: BTreeMap<String, String>,
     pub affected: PublicAffected,
-    #[serde(default)]
-    pub layout: LayoutDelta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutDelta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<WhiteboardPatch>,
 }

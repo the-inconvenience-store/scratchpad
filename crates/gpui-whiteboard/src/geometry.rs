@@ -293,16 +293,20 @@ pub(crate) fn bbox(kind: &ElementKind) -> (f32, f32, f32, f32) {
 }
 
 pub(crate) fn measured_text_bounds(text: &TextGeom, font: &crate::Font) -> (f32, f32, f32, f32) {
+    aabb(&measured_text_corners(text, font))
+}
+
+pub(crate) fn measured_text_corners(text: &TextGeom, font: &crate::Font) -> [[f32; 2]; 4] {
     let (width, height) = font.measure(&text.content, text.size);
     // Include glyph overhang and decoration strokes around the advance box.
-    aabb(&box_padded_corners(
+    box_padded_corners(
         text.x,
         text.y,
         width,
         height,
         text.rotation,
         text.size * 0.3,
-    ))
+    )
 }
 
 /// The collective bounding-box size `(w, h)` of a group of elements (0×0 if
