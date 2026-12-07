@@ -25,24 +25,28 @@ use crate::{
         self, BINDING_DEFINITIONS, BindingDefinition, BindingId, KeybindingConfig, OpenSettings,
         definition_categories, display_binding,
     },
+    preferences_cli::PreferenceRequest,
     spellcheck::set_spellcheck_enabled,
-    store::Store,
+    store::{Store, StoreError},
     theme_preferences::{DEFAULT_THEME_NAME, ThemePreference, available_theme_names},
+    workspace::DocumentResponse,
 };
 
 #[derive(Clone, Copy)]
-enum EditorControl {
+pub(crate) enum EditorControl {
     Toggle,
     Choice(&'static [usize]),
 }
 
 #[derive(Clone, Copy)]
-struct EditorSettingDefinition {
-    id: EditorPreferenceId,
+pub(crate) struct EditorSettingDefinition {
+    pub(crate) id: EditorPreferenceId,
+    pub(crate) cli_name: &'static str,
+    pub(crate) restart_required: bool,
     group: &'static str,
     title: &'static str,
-    description: &'static str,
-    control: EditorControl,
+    pub(crate) description: &'static str,
+    pub(crate) control: EditorControl,
 }
 
 #[derive(Clone)]
@@ -81,9 +85,11 @@ struct ThemeRowSnapshot {
 const TAB_WIDTHS: &[usize] = &[2, 4, 8];
 const SCROLL_MARGINS: &[usize] = &[0, 2, 4, 8, 12];
 const CURSOR_MARGINS: &[usize] = &[0, 1, 2, 4, 8];
-const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
+pub(crate) const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     EditorSettingDefinition {
         id: EditorPreferenceId::CaptureSelectedText,
+        cli_name: "capture-selected-text",
+        restart_required: false,
         group: "Writing",
         title: "Capture selected text globally",
         description: "When Scratchpad is open, use the global capture shortcut in any app to append its selected text as a new Block. macOS requires Input Monitoring and Accessibility permission.",
@@ -91,6 +97,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::Calculations,
+        cli_name: "calculations",
+        restart_required: false,
         group: "Writing",
         title: "Inline calculations",
         description: "Calculate formulas, variables, units, temperatures, and currencies in Plain Text and Markdown blocks.",
@@ -98,6 +106,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::Spellcheck,
+        cli_name: "spellcheck",
+        restart_required: false,
         group: "Writing",
         title: "Spellcheck",
         description: "Underline possible misspellings in Plain Text and Markdown blocks.",
@@ -105,6 +115,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::Replaceable,
+        cli_name: "replaceable",
+        restart_required: true,
         group: "Search",
         title: "Search and replace",
         description: "Show replacement controls in the Cmd/Ctrl+F search panel. Takes effect next launch.",
@@ -112,6 +124,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::ShowWhitespaces,
+        cli_name: "show-whitespaces",
+        restart_required: false,
         group: "Display",
         title: "Whitespace markers",
         description: "Show spaces and tabs as visible markers.",
@@ -119,6 +133,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::SoftWrap,
+        cli_name: "soft-wrap",
+        restart_required: false,
         group: "Display",
         title: "Wrap long lines",
         description: "Visually wrap long lines without inserting newline characters.",
@@ -126,6 +142,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::Folding,
+        cli_name: "folding",
+        restart_required: false,
         group: "Display",
         title: "Code folding",
         description: "Show fold controls for syntax-aware regions when the active syntax supports them.",
@@ -133,6 +151,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::IndentGuides,
+        cli_name: "indent-guides",
+        restart_required: false,
         group: "Display",
         title: "Indentation guides",
         description: "Draw vertical guides at indentation levels.",
@@ -140,6 +160,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::TabWidth,
+        cli_name: "tab-width",
+        restart_required: true,
         group: "Indentation",
         title: "Tab width",
         description: "Number of columns represented by a tab. Takes effect next launch.",
@@ -147,6 +169,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::HardTabs,
+        cli_name: "hard-tabs",
+        restart_required: true,
         group: "Indentation",
         title: "Use hard tabs",
         description: "Insert tab characters instead of spaces. Takes effect next launch.",
@@ -154,6 +178,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::ScrollBeyondLastLine,
+        cli_name: "scroll-beyond-last-line",
+        restart_required: false,
         group: "Scrolling",
         title: "Scroll beyond last line",
         description: "Number of empty rows available below the final line.",
@@ -161,6 +187,8 @@ const EDITOR_SETTINGS: &[EditorSettingDefinition] = &[
     },
     EditorSettingDefinition {
         id: EditorPreferenceId::CursorSurroundingLines,
+        cli_name: "cursor-surrounding-lines",
+        restart_required: false,
         group: "Scrolling",
         title: "Cursor scroll margin",
         description: "Minimum visible rows kept above and below the cursor.",
@@ -501,31 +529,50 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match next.persist(&self.store, id) {
-            Ok(()) => {
-                self.editor_preferences = next;
-                self.editor_error = None;
-                if id == EditorPreferenceId::Spellcheck {
-                    set_spellcheck_enabled(self.editor_preferences.spellcheck, cx);
-                }
-                if id == EditorPreferenceId::Calculations {
-                    set_calculations_enabled(self.editor_preferences.calculations, cx);
-                }
-                if id == EditorPreferenceId::CaptureSelectedText {
-                    self.global_capture
-                        .set_enabled(self.editor_preferences.capture_selected_text);
-                }
-                self.folding_enabled.set(self.editor_preferences.folding);
-                let preferences = self.editor_preferences.clone();
-                self.editor.update(cx, |state, cx| {
-                    preferences.apply_live(state, window, cx);
-                });
-            }
-            Err(error) => {
-                self.editor_error = Some((id, format!("Could not save this setting: {error}")));
-            }
+        if let Err(error) = self.persist_editor_preferences(id, next, window, cx) {
+            self.editor_error = Some((id, format!("Could not save this setting: {error}")));
+            cx.notify();
         }
+    }
+
+    pub(crate) fn execute_preference(
+        &mut self,
+        command: PreferenceRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<DocumentResponse, StoreError> {
+        let current = self.editor_preferences.clone();
+        command.execute(&current, |id, next| {
+            self.persist_editor_preferences(id, next, window, cx)
+        })
+    }
+
+    fn persist_editor_preferences(
+        &mut self,
+        id: EditorPreferenceId,
+        next: EditorPreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), StoreError> {
+        next.persist(&self.store, id)?;
+        self.editor_preferences = next;
+        self.editor_error = None;
+        if id == EditorPreferenceId::Spellcheck {
+            set_spellcheck_enabled(self.editor_preferences.spellcheck, cx);
+        }
+        if id == EditorPreferenceId::Calculations {
+            set_calculations_enabled(self.editor_preferences.calculations, cx);
+        }
+        if id == EditorPreferenceId::CaptureSelectedText {
+            self.global_capture
+                .set_enabled(self.editor_preferences.capture_selected_text);
+        }
+        self.folding_enabled.set(self.editor_preferences.folding);
+        let preferences = &self.editor_preferences;
+        self.editor
+            .update(cx, |state, cx| preferences.apply_live(state, window, cx));
         cx.notify();
+        Ok(())
     }
 
     fn select_theme(&mut self, theme_name: &str, cx: &mut Context<Self>) {

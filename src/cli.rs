@@ -20,6 +20,7 @@ use crate::{
     collaboration::{ScopedRead, SessionMode, SessionRequest},
     diagnostics_cli::DiagnosticsKind,
     language::{detect_syntax, syntax_for_path},
+    preferences_cli::PreferenceRequest,
     search_cli::parse_search,
     theme_preferences::ThemeRequest,
     whiteboard_cli::{WhiteboardRequest, parse_inspection, parse_region},
@@ -63,6 +64,7 @@ Usage: sp
        sp calculate --doc <id> <block> [--json]
        sp spellcheck --doc <id> <block> [--json]
        sp theme --help
+       sp prefs --help
 
 With no arguments, open Scratchpad. With files, import them into the active document.
 
@@ -137,6 +139,11 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
                 && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
             return run_themes(rest);
+        }
+        [arg, rest @ ..]
+            if arg == "prefs" && !args.iter().all(|path| Path::new(path).is_file()) =>
+        {
+            return run_preferences(rest);
         }
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
@@ -859,6 +866,52 @@ Example: sp theme set 'Default Dark' --json";
     )
 }
 
+fn run_preferences(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp prefs list [--json]
+       sp prefs get <name> [--json]
+       sp prefs set <name> <value> [--json]
+       sp prefs reset <name> [--json]
+
+List editor preferences with their current values, defaults, choices and restart requirements.
+Use true or false for a toggle. Reset removes the override and restores the default.
+
+Example: sp prefs set spellcheck false --json";
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let command = match args {
+        [command] if command == "list" => Some(PreferenceRequest::ListPreferences),
+        [command, name] if command == "get" => {
+            name.to_str().map(|name| PreferenceRequest::GetPreference {
+                name: name.to_owned(),
+            })
+        }
+        [command, name] if command == "reset" => {
+            name.to_str()
+                .map(|name| PreferenceRequest::ResetPreference {
+                    name: name.to_owned(),
+                })
+        }
+        [command, name, value] if command == "set" => {
+            name.to_str().zip(value.to_str()).map(|(name, value)| {
+                PreferenceRequest::SetPreference {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                }
+            })
+        }
+        _ => None,
+    };
+    output_response(
+        execute_command(command.map(DocumentCommand::Preferences), USAGE),
+        json,
+    )
+}
+
 fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
     if matches!(response.result, DocumentResult::SpellingInput { .. }) {
         bail!("unexpected internal spelling input");
@@ -928,6 +981,14 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
                     }
                 } else {
                     writeln!(stdout, "{}", theme.selected)?;
+                }
+            }
+            DocumentResult::Preference { preference } => {
+                writeln!(stdout, "{}\t{}", preference.name, preference.value())?
+            }
+            DocumentResult::Preferences { preferences } => {
+                for preference in preferences {
+                    writeln!(stdout, "{}\t{}", preference.name, preference.value())?;
                 }
             }
             DocumentResult::Session { session } => {

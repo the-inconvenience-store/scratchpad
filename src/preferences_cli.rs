@@ -1,0 +1,169 @@
+use gpui::WeakEntity;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    app::Scratchpad,
+    editor_preferences::{EditorPreferenceId, EditorPreferences},
+    settings::{EDITOR_SETTINGS, EditorControl, EditorSettingDefinition},
+    store::{Store, StoreError},
+    workspace::{DocumentResponse, DocumentResult},
+};
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub(crate) enum PreferenceRequest {
+    ListPreferences,
+    GetPreference { name: String },
+    SetPreference { name: String, value: String },
+    ResetPreference { name: String },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PreferenceValue {
+    Toggle(bool),
+    Choice(usize),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PreferenceReport {
+    pub(crate) name: String,
+    description: String,
+    value: PreferenceValue,
+    default: PreferenceValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    choices: Option<Vec<usize>>,
+    restart_required: bool,
+}
+
+impl PreferenceReport {
+    pub(crate) fn value(&self) -> String {
+        match self.value {
+            PreferenceValue::Toggle(value) => value.to_string(),
+            PreferenceValue::Choice(value) => value.to_string(),
+        }
+    }
+
+    fn new(
+        definition: &EditorSettingDefinition,
+        current: &EditorPreferences,
+        defaults: &EditorPreferences,
+    ) -> Self {
+        let id = definition.id;
+        let read = |preferences: &EditorPreferences| match definition.control {
+            EditorControl::Toggle => {
+                PreferenceValue::Toggle(preferences.bool_value(id).unwrap_or_default())
+            }
+            EditorControl::Choice(_) => {
+                PreferenceValue::Choice(preferences.usize_value(id).unwrap_or_default())
+            }
+        };
+        Self {
+            name: definition.cli_name.to_owned(),
+            description: definition.description.to_owned(),
+            value: read(current),
+            default: read(defaults),
+            choices: match definition.control {
+                EditorControl::Choice(values) => Some(values.to_vec()),
+                EditorControl::Toggle => None,
+            },
+            restart_required: definition.restart_required,
+        }
+    }
+}
+
+impl PreferenceRequest {
+    pub(crate) fn execute_stored(self, store: &Store) -> Result<DocumentResponse, StoreError> {
+        self.execute(&EditorPreferences::load(store)?, |id, next| {
+            next.persist(store, id)
+        })
+    }
+
+    pub(crate) fn execute(
+        self,
+        current: &EditorPreferences,
+        save: impl FnOnce(EditorPreferenceId, EditorPreferences) -> Result<(), StoreError>,
+    ) -> Result<DocumentResponse, StoreError> {
+        let (name, change) = match &self {
+            Self::ListPreferences => {
+                let defaults = EditorPreferences::default();
+                let preferences = EDITOR_SETTINGS
+                    .iter()
+                    .map(|definition| PreferenceReport::new(definition, current, &defaults))
+                    .collect();
+                return Ok(DocumentResponse::new(DocumentResult::Preferences {
+                    preferences,
+                }));
+            }
+            Self::GetPreference { name } => (name, None),
+            Self::ResetPreference { name } => (name, Some(None)),
+            Self::SetPreference { name, value } => (name, Some(Some(value.as_str()))),
+        };
+        let Some(definition) = EDITOR_SETTINGS
+            .iter()
+            .find(|definition| definition.cli_name == name)
+        else {
+            return Ok(DocumentResponse::error(
+                "invalid_input",
+                "unknown preference; see sp prefs list",
+            ));
+        };
+        let defaults = EditorPreferences::default();
+        let preference = match change {
+            None => PreferenceReport::new(definition, current, &defaults),
+            Some(value) => {
+                let mut next = current.clone();
+                let id = definition.id;
+                match (definition.control, value) {
+                    (_, None) => next.reset(id),
+                    (EditorControl::Toggle, Some("true")) => next.set_bool(id, true),
+                    (EditorControl::Toggle, Some("false")) => next.set_bool(id, false),
+                    (EditorControl::Toggle, Some(_)) => {
+                        return Ok(DocumentResponse::error(
+                            "invalid_input",
+                            format!("{name} expects true or false"),
+                        ));
+                    }
+                    (EditorControl::Choice(choices), Some(value)) => {
+                        let Some(value) = value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|value| choices.contains(value))
+                        else {
+                            return Ok(DocumentResponse::error(
+                                "invalid_input",
+                                format!("{name} must be one of {choices:?}"),
+                            ));
+                        };
+                        next.set_usize(id, value);
+                    }
+                }
+                let preference = PreferenceReport::new(definition, &next, &defaults);
+                save(id, next)?;
+                preference
+            }
+        };
+        Ok(DocumentResponse::new(DocumentResult::Preference {
+            preference,
+        }))
+    }
+}
+
+pub(crate) fn dispatch_preference(
+    command: PreferenceRequest,
+    app: &WeakEntity<Scratchpad>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> DocumentResponse {
+    match app.update_in(cx, |this, window, cx| {
+        this.settings.update(cx, |settings, cx| {
+            settings.execute_preference(command, window, cx)
+        })
+    }) {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => DocumentResponse::error("workspace_error", format!("{error:#}")),
+        Err(_) => DocumentResponse::error(
+            "busy",
+            "reopen the Scratchpad window or quit to manage preferences headlessly",
+        ),
+    }
+}

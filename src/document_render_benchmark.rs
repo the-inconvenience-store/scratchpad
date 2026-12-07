@@ -15,6 +15,7 @@ mod global_capture;
 mod keybinds;
 mod language;
 mod model;
+mod preferences_cli;
 mod search_cli;
 mod settings;
 mod spellcheck;

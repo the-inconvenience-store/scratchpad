@@ -12,6 +12,7 @@ mod global_capture;
 mod keybinds;
 mod language;
 mod model;
+mod preferences_cli;
 mod search_cli;
 mod settings;
 mod spellcheck;
@@ -221,6 +222,8 @@ fn run_app() -> Result<()> {
                                 command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
                             }).await
                         }
+                        DocumentCommand::Preferences(command) =>
+                            preferences_cli::dispatch_preference(command, &document_view, cx),
                         DocumentCommand::Diagnostics(command) => {
                             let store = query_store.clone();
                             let rates = document_view.update(cx, |_, cx| calculation::calculation_snapshot(cx).1).unwrap_or_default();

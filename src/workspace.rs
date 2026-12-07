@@ -24,6 +24,7 @@ use crate::{
     collaboration::{SessionReport, SessionRequest},
     diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest, SpellingInput},
     documents::Document,
+    preferences_cli::{PreferenceReport, PreferenceRequest},
     search_cli::{SearchHit, SearchRequest},
     store::{
         ClosedBlockInput, DeletionOutcome, DocumentCreation, LiveTabs, Store, StoreError,
@@ -369,6 +370,7 @@ pub(crate) enum DocumentCommand {
     Diagnostics(DiagnosticsRequest),
     Deletion(DocumentDeletion),
     Theme(ThemeRequest),
+    Preferences(PreferenceRequest),
     Watch(WatchRequest),
     Session(SessionRequest),
 }
@@ -647,6 +649,12 @@ pub(crate) enum DocumentResult {
     Theme {
         theme: ThemeReport,
     },
+    Preference {
+        preference: PreferenceReport,
+    },
+    Preferences {
+        preferences: Vec<PreferenceReport>,
+    },
     Watch {
         watch: WatchBatch,
     },
@@ -918,6 +926,9 @@ impl Workspace {
                         Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
                     },
                     DocumentCommand::Theme(command) => command.execute(&store),
+                    DocumentCommand::Preferences(command) => {
+                        command.execute_stored(&store).map_err(Into::into)
+                    }
                     DocumentCommand::Watch(command) => command.execute(&store).map_err(Into::into),
                     DocumentCommand::Session(_) => unreachable!("sessions require the live owner"),
                 }

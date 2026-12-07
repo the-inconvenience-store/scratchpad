@@ -1005,3 +1005,58 @@ fn theme_selection_rejects_unregistered_names_without_replacing_the_saved_choice
     assert_eq!(saved["theme"]["selected"], "Default Dark");
     Ok(())
 }
+
+#[test]
+fn preferences_use_typed_values_and_reset_to_the_listed_default() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let call = |args: &[&str], expected_error: Option<&str>| -> anyhow::Result<serde_json::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .args(["--scratchpad-cli", "prefs"])
+            .args(args)
+            .arg("--json")
+            .output()?;
+        if let Some(code) = expected_error {
+            assert!(!output.status.success());
+            let reply: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(reply["error"]["code"], code);
+            Ok(reply)
+        } else {
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(serde_json::from_slice(&output.stdout)?)
+        }
+    };
+    let listing = call(&["list"], None)?;
+    let rows = listing["preferences"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing preference list"))?;
+    let default = rows
+        .iter()
+        .find(|row| row["name"] == "spellcheck")
+        .ok_or_else(|| anyhow::anyhow!("missing spellcheck default"))?;
+    assert_eq!(default["default"], true);
+    assert_eq!(
+        call(&["set", "spellcheck", "false"], None)?["preference"]["value"],
+        false
+    );
+    call(&["set", "spellcheck", "invalid"], Some("invalid_input"))?;
+    assert_eq!(
+        call(&["get", "spellcheck"], None)?["preference"]["value"],
+        false
+    );
+    assert_eq!(
+        call(&["reset", "spellcheck"], None)?["preference"],
+        *default
+    );
+    assert_eq!(
+        call(&["set", "tab-width", "8"], None)?["preference"]["value"],
+        8
+    );
+    call(&["set", "tab-width", "17"], Some("invalid_input"))?;
+    assert_eq!(call(&["get", "tab-width"], None)?["preference"]["value"], 8);
+    Ok(())
+}
