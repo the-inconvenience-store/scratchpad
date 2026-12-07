@@ -230,6 +230,12 @@ fn run_app() -> Result<()> {
                                 command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
                             }).await
                         }
+                        DocumentCommand::Journal(command) => {
+                            let store = query_store.clone();
+                            cx.background_executor().spawn(async move {
+                                command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
+                            }).await
+                        }
                         DocumentCommand::Theme(command) => {
                             let store = query_store.clone();
                             cx.background_executor().spawn(async move {

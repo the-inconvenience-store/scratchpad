@@ -2299,6 +2299,13 @@ impl Store {
         whiteboard_watch::read(&mut self.connect_read_only()?, document, board, cursor)
     }
 
+    pub(crate) fn read_workspace_journal(
+        &self,
+        request: whiteboard_watch::journal::JournalRequest,
+    ) -> Result<DocumentResponse, StoreError> {
+        request.read(&mut self.connect_read_only()?)
+    }
+
     fn connect_read_only(&self) -> Result<Connection, StoreError> {
         Ok(Connection::open_with_flags(
             &self.path,

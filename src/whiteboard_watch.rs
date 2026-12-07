@@ -13,6 +13,8 @@ use crate::{
     workspace::{DocumentResponse, DocumentResult, format_revision, parse_id},
 };
 
+pub(crate) mod journal;
+
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS whiteboard_change_log (
         sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -40,6 +42,10 @@ pub(crate) const SCHEMA: &str = "
     CREATE TRIGGER IF NOT EXISTS purge_whiteboard_change_log AFTER DELETE ON block_identities BEGIN
         DELETE FROM whiteboard_change_log WHERE board = OLD.public_id;
     END;
+    CREATE TRIGGER IF NOT EXISTS advance_whiteboard_change_floor AFTER DELETE ON whiteboard_change_log BEGIN
+        UPDATE whiteboard_change_floor SET discarded_through = OLD.sequence
+        WHERE singleton = 1 AND discarded_through < OLD.sequence;
+    END;
 ";
 
 const RETAINED_CHANGES: usize = 2048;
@@ -63,7 +69,7 @@ pub(crate) struct Affected {
     pub(crate) truncated: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct BoardChange {
     pub cursor: String,
     change_id: String,
@@ -360,10 +366,6 @@ pub(crate) fn record_changes(
             "DELETE FROM whiteboard_change_log WHERE sequence <= ?1",
             [cutoff],
         )?;
-        transaction.execute(
-            "UPDATE whiteboard_change_floor SET discarded_through = ?1 WHERE singleton = 1",
-            [cutoff],
-        )?;
     }
     Ok(last)
 }
@@ -396,13 +398,7 @@ pub(crate) fn read(
     after: Option<i64>,
 ) -> Result<Result<WatchBatch, WatchError>, StoreError> {
     let snapshot = connection.transaction()?;
-    let ready: bool = snapshot.query_row(
-        "SELECT count(*) = 2 FROM sqlite_schema WHERE type = 'table'
-         AND name IN ('whiteboard_change_log', 'whiteboard_change_floor')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !ready {
+    if !change_log_ready(&snapshot)? {
         return Ok(Err(WatchError::NeedsUpgrade));
     }
     let target = snapshot
@@ -419,11 +415,7 @@ pub(crate) fn read(
     let Some((revision, board_row)) = target else {
         return Ok(Err(WatchError::NotFound));
     };
-    let floor: i64 = snapshot.query_row(
-        "SELECT discarded_through FROM whiteboard_change_floor WHERE singleton = 1",
-        [],
-        |row| row.get(0),
-    )?;
+    let floor = retained_floor(&snapshot)?;
     let latest = latest_sequence(&snapshot)?;
     let mut changes = Vec::new();
     if let Some(after) = after {
@@ -434,22 +426,12 @@ pub(crate) fn read(
             return Ok(Err(WatchError::Future));
         }
         let mut statement = snapshot.prepare(
-            "SELECT sequence, revision, origin, affected_json, json_extract(affected_json, '$.committed_at_ms') FROM whiteboard_change_log
+            "SELECT sequence, document, board, revision, origin, affected_json, json_extract(affected_json, '$.committed_at_ms') FROM whiteboard_change_log
              WHERE board = ?1 AND document = ?2 AND sequence > ?3 ORDER BY sequence LIMIT ?4",
         )?;
         let mut rows = statement.query(params![board, document, after, PAGE])?;
         while let Some(row) = rows.next()? {
-            let sequence: i64 = row.get(0)?;
-            changes.push(BoardChange {
-                cursor: cursor(board, sequence),
-                change_id: change_id(sequence),
-                document: format!("doc_{document}"),
-                board: format!("blk_{board}"),
-                revision: format_revision(document, row.get(1)?),
-                origin: row.get(2)?,
-                affected: serde_json::from_str(&row.get::<_, String>(3)?)?,
-                committed_at_ms: row.get(4)?,
-            });
+            changes.push(BoardChange::read(row, |sequence| cursor(board, sequence))?);
         }
     }
     // Only jump over unrelated events when no matching event remains in this snapshot.
@@ -471,6 +453,44 @@ pub(crate) fn read(
         session_epoch: None,
         board_row,
     }))
+}
+
+impl BoardChange {
+    fn read(
+        row: &rusqlite::Row<'_>,
+        cursor: impl FnOnce(i64) -> String,
+    ) -> Result<Self, StoreError> {
+        let sequence = row.get(0)?;
+        let document: i64 = row.get(1)?;
+        let board: i64 = row.get(2)?;
+        Ok(Self {
+            cursor: cursor(sequence),
+            change_id: change_id(sequence),
+            document: format!("doc_{document}"),
+            board: format!("blk_{board}"),
+            revision: format_revision(document, row.get(3)?),
+            origin: row.get(4)?,
+            affected: serde_json::from_str(&row.get::<_, String>(5)?)?,
+            committed_at_ms: row.get(6)?,
+        })
+    }
+}
+
+fn change_log_ready(connection: &Connection) -> Result<bool, StoreError> {
+    Ok(connection.query_row(
+        "SELECT count(*) = 2 FROM sqlite_schema WHERE type = 'table'
+         AND name IN ('whiteboard_change_log', 'whiteboard_change_floor')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn retained_floor(connection: &Connection) -> Result<i64, StoreError> {
+    Ok(connection.query_row(
+        "SELECT discarded_through FROM whiteboard_change_floor WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 #[cfg(test)]

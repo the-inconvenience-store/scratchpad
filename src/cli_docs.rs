@@ -16,6 +16,7 @@ use crate::{
     whiteboard_apply::{ApplyReply, Diagram, WhiteboardPatch},
     whiteboard_digest::WhiteboardDigest,
     whiteboard_revert::RevertReply,
+    whiteboard_watch::journal::{HistoryDetail, HistoryList, WorkspaceEvent},
     workspace::{BlockUpdateReceipt, QueryFailure, TextBlockRead, VERSION, WireResponse},
 };
 
@@ -105,6 +106,9 @@ commands! {
     "whiteboard session status": Read, Json, "sp whiteboard session status \"$session\" --json";
     "whiteboard watch": Stream, Ndjson, "sp whiteboard watch --doc doc_2 blk_1 --session \"$session\" --since \"$cursor\" --ndjson --monitor --trigger moved";
     "history revert": Write, Json, "sp history revert chg_3 --dry-run --json" => RevertReply;
+    "history list": Read, Json, "sp history list --limit 10 --json" => HistoryList;
+    "history show": Read, Json, "sp history show chg_3 --json" => HistoryDetail;
+    "watch": Stream, Ndjson, "sp watch --since \"$cursor\" --ndjson" => WorkspaceEvent<'static>;
     "skills list": Offline, Json, "sp skills list --json";
     "skills show": Offline, Json, "sp skills show whiteboard-collab";
     "skills install": File, Json, "sp skills install whiteboard-collab --client claude-code --scope user";

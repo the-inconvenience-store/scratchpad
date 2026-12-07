@@ -27,7 +27,10 @@ use crate::{
     whiteboard_apply::{ApplyCommand, ApplyRequest, Diagram, MAX_PATCH_BYTES},
     whiteboard_cli::{WhiteboardRequest, parse_inspection, parse_region},
     whiteboard_digest::{DigestBuffer, DigestTrigger},
-    whiteboard_watch::{BoardChange, WatchRequest},
+    whiteboard_watch::{
+        BoardChange, WatchRequest,
+        journal::{DEFAULT_HISTORY_PAGE, JournalRequest, POLL_INTERVAL, WorkspaceEvent},
+    },
     workspace::{
         DocumentCommand, DocumentDeletion, DocumentQuery, DocumentResponse, DocumentResult,
         DocumentSummary, DocumentTab, DocumentWrite, TEXT_LIMIT, TabAction, TextBlockCommand,
@@ -63,6 +66,7 @@ Usage: sp
        sp block --help
        sp whiteboard --help
        sp history --help
+       sp watch [--since <cursor>] --ndjson
        sp skills --help
        sp search <query> [--doc <id>] [--limit <n>] [--json]
        sp syntax detect --doc <id> <block> [--json]
@@ -138,6 +142,9 @@ fn run_with_help(args: &[OsString], help: &mut dyn Write, capture: bool) -> Resu
             return run_whiteboards(&args[1..], help);
         }
         [arg, rest @ ..] if arg == "history" && !files_only() => return run_history(rest, help),
+        [arg, rest @ ..] if arg == "watch" && !files_only() => {
+            return run_workspace_watch(rest, help);
+        }
         [arg, rest @ ..] if arg == "search" && !files_only() => {
             return run_search(rest, help);
         }
@@ -370,23 +377,146 @@ fn execute_command(command: Option<DocumentCommand>, usage: &str) -> DocumentRes
 
 fn run_history(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
-Usage: sp history revert <change> (--dry-run | --idempotency-key <key>) [--json]
+Usage: sp history list [--before <change>] [--limit <n>] [--json]
+       sp history show <change> [--json]
+       sp history revert <change> (--dry-run | --idempotency-key <key>) [--json]
 
-Reverse one Whiteboard change without undoing later edits to unrelated records.
-Use a change ID from sp whiteboard watch. A changed record or connector dependency
-can conflict. Before retrying, inspect the current Whiteboard. Retry an unknown
-outcome with the same key. Inverses are retained for the last 2,048 changes;
-older changes and records that exceeded the recovery size limit cannot be reverted.
-Introduced and resolved text-overlap warnings are returned in revert.layout.
+List committed Whiteboard changes across documents, newest first. List pages
+default to 25 changes (maximum 100); pass next_before to read older entries.
+Show reports the recorded document, Block, origin and affected element bounds.
+Only the last 2,048 changes are retained. Deleting a Whiteboard removes its history.
+Revert reverses a single Whiteboard change without undoing unrelated edits.
+Preview with --dry-run. On conflict, inspect the current Whiteboard; on an
+unknown outcome, retry with the original key.
 
-Example: sp history revert chg_3 --dry-run --json";
+Example: sp history list --limit 10 --json";
     if args.is_empty() || matches!(args, [flag] | [_, flag] if flag == "--help" || flag == "-h") {
         writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
-    let json = args.last().is_some_and(|flag| flag == "--json");
-    let command = crate::whiteboard_revert::parse_cli(args).map(DocumentCommand::History);
+    let (command_args, json) = match args.split_last() {
+        Some((flag, rest)) if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let command = match command_args {
+        [action, rest @ ..] if action == "list" => {
+            let mut before = None;
+            let mut limit = None;
+            let mut rest = rest;
+            while let [flag, value, tail @ ..] = rest {
+                if flag == "--limit" && limit.is_none() {
+                    let Some(value) = value.to_str().and_then(|value| value.parse::<usize>().ok())
+                    else {
+                        break;
+                    };
+                    limit = Some(value);
+                } else if flag == "--before" && before.is_none() {
+                    let Some(value) = value.to_str() else {
+                        break;
+                    };
+                    before = Some(value.to_owned());
+                } else {
+                    break;
+                }
+                rest = tail;
+            }
+            rest.is_empty().then_some(DocumentCommand::Journal(
+                JournalRequest::ListWorkspaceHistory {
+                    before,
+                    limit: limit.unwrap_or(DEFAULT_HISTORY_PAGE),
+                },
+            ))
+        }
+        [action, id] if action == "show" => id.to_str().map(|id| {
+            DocumentCommand::Journal(JournalRequest::ShowWorkspaceChange {
+                change: id.to_owned(),
+            })
+        }),
+        _ => crate::whiteboard_revert::parse_cli(args).map(DocumentCommand::History),
+    };
     output_response(execute_command(command, USAGE), json)
+}
+
+fn run_workspace_watch(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp watch [--since <cursor>] --ndjson
+
+Follow committed Whiteboard edits across all documents. Without --since, start
+at the current head. The first line is ready; each change line has a workspace
+cursor. Save the last processed cursor to resume without replaying it. Whiteboard
+cursors are not interchangeable with workspace cursors. If the cursor expired,
+inspect current state with sp history list and start a new watch.
+Only the last 2,048 changes are retained. Deleting a Whiteboard removes its history.
+
+Example: sp watch --since \"$cursor\" --ndjson";
+    if args.is_empty() || matches!(args,[flag] if flag == "--help" || flag == "-h") {
+        writeln!(help, "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut since = match args {
+        [flag] if flag == "--ndjson" => None,
+        [after, cursor, ndjson] | [ndjson, after, cursor]
+            if after == "--since" && ndjson == "--ndjson" && cursor.to_str().is_some() =>
+        {
+            cursor.to_str().map(str::to_owned)
+        }
+        _ => return output_response(DocumentResponse::error("invalid_input", USAGE), true),
+    };
+    let workspace = Workspace::discover()?;
+    let mut stdout = io::stdout().lock();
+    let mut started = false;
+    loop {
+        let command = DocumentCommand::Journal(JournalRequest::PollWorkspaceWatch {
+            since: since.clone(),
+        });
+        let response = workspace.execute(command).unwrap_or_else(|error| {
+            DocumentResponse::error("workspace_error", format!("{error:#}"))
+        });
+        let page = match response.result {
+            DocumentResult::WorkspaceWatch { workspace_watch } => workspace_watch,
+            DocumentResult::Error(ref error) if started && error.error.code == "busy" => {
+                thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+            DocumentResult::Error(_) => return output_response(response, true),
+            _ => {
+                return output_response(
+                    DocumentResponse::error(
+                        "unsupported_version",
+                        "workspace owner did not return a workspace watch page",
+                    ),
+                    true,
+                );
+            }
+        };
+        if !started
+            && !write_ndjson(
+                &mut stdout,
+                &WorkspaceEvent::Ready {
+                    version: VERSION,
+                    cursor: &page.from_cursor,
+                },
+            )?
+        {
+            return Ok(ExitCode::SUCCESS);
+        }
+        started = true;
+        for change in &page.changes {
+            if !write_ndjson(
+                &mut stdout,
+                &WorkspaceEvent::Change {
+                    version: VERSION,
+                    change,
+                },
+            )? {
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+        since = Some(page.cursor);
+        if !page.has_more {
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
 }
 
 fn run_blocks(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
@@ -1525,6 +1655,15 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
                 writeln!(stdout)?;
             }
             DocumentResult::Watch { .. } => bail!("Whiteboard watch requires --ndjson"),
+            DocumentResult::WorkspaceWatch { .. } => bail!("workspace watch requires --ndjson"),
+            DocumentResult::HistoryList(reply) => {
+                serde_json::to_writer_pretty(&mut stdout, &reply.history)?;
+                writeln!(stdout)?;
+            }
+            DocumentResult::HistoryDetail(reply) => {
+                serde_json::to_writer_pretty(&mut stdout, &reply.change)?;
+                writeln!(stdout)?;
+            }
             DocumentResult::AppliedWhiteboard(reply) => {
                 serde_json::to_writer_pretty(&mut stdout, &reply.apply)?;
                 writeln!(stdout)?;

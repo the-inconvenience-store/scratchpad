@@ -4,6 +4,174 @@ use std::{
 };
 
 #[test]
+fn workspace_watch_resumes_across_documents_and_resolves_recorded_changes() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead as _, BufReader},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let home = tempfile::tempdir()?;
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_scratchpad"));
+        cmd.env("HOME", home.path())
+            .current_dir(home.path())
+            .arg("--scratchpad-cli");
+        cmd
+    };
+    let sp = |args: &[&str]| -> anyhow::Result<Value> {
+        let output = command().args(args).arg("--json").output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let docs = sp(&["docs", "history", "list"])?;
+    assert_eq!(docs["commands"][0]["path"], "history list");
+    let watch = |since: Option<&str>, take: usize| -> anyhow::Result<Vec<Value>> {
+        let mut cmd = command();
+        cmd.args(["watch", "--ndjson"]).stdout(Stdio::piped());
+        if let Some(since) = since {
+            cmd.args(["--since", since]);
+        }
+        let mut child = cmd.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing watch output"))?;
+        let (send, recv) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let rows = BufReader::new(stdout)
+                .lines()
+                .take(take)
+                .collect::<Result<Vec<_>, _>>();
+            let _ = send.send(rows);
+        });
+        let observed = recv.recv_timeout(Duration::from_secs(8));
+        let _ = child.kill();
+        child.wait()?;
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("watch reader panicked"))?;
+        let lines = observed??;
+        anyhow::ensure!(lines.len() == take, "incomplete feed: {lines:?}");
+        Ok(lines
+            .iter()
+            .map(|line| serde_json::from_str(line))
+            .collect::<Result<_, _>>()?)
+    };
+    let value = |record: &Value, field: &str| {
+        record[field]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("missing {field}"))
+    };
+    let setup = |key: &str| -> anyhow::Result<(String, String)> {
+        let document = sp(&["doc", "create", "--idempotency-key", key])?;
+        let id = value(&document["document"], "id")?;
+        let board = sp(&[
+            "block",
+            "create",
+            "--doc",
+            &id,
+            "--kind",
+            "whiteboard",
+            "--idempotency-key",
+            key,
+        ])?;
+        Ok((id, value(&board, "block")?))
+    };
+    let (alpha, first) = setup("alpha")?;
+    let (beta, second) = setup("beta")?;
+    let ready = watch(None, 1)?;
+    let cursor = value(&ready[0], "cursor")?;
+    let patch = home.path().join("change.json");
+    let filename = patch
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("path isn't UTF-8"))?;
+    let apply = |document, board, key, x| -> anyhow::Result<Value> {
+        let current = sp(&["whiteboard", "overview", "--doc", document, board])?;
+        let revision = value(&current["whiteboard"], "revision")?;
+        std::fs::write(
+            &patch,
+            serde_json::to_vec(&json!({"version":1,"ops":[
+                {"op":"create","element":{"kind":"rect","bounds":{"x":x,"y":10,"width":30,"height":40}}}
+            ]}))?,
+        )?;
+        sp(&[
+            "whiteboard",
+            "apply",
+            "--doc",
+            document,
+            board,
+            "--if-revision",
+            &revision,
+            "--file",
+            filename,
+            "--idempotency-key",
+            key,
+        ])
+    };
+    let alpha_change = apply(&alpha, &first, "edit-alpha", 30)?;
+    let beta_change = apply(&beta, &second, "edit-beta", 180)?;
+    let resumed = watch(Some(&cursor), 3)?;
+    assert_eq!(resumed[1]["document"], alpha);
+    assert_eq!(resumed[2]["document"], beta);
+    let checkpoint = value(&resumed[1], "cursor")?;
+    assert_eq!(watch(Some(&checkpoint), 2)?[1], resumed[2]);
+    for (receipt, event) in [(alpha_change, &resumed[1]), (beta_change, &resumed[2])] {
+        let change_id = value(&receipt["apply"], "change_id")?;
+        let shown = sp(&["history", "show", &change_id])?;
+        for field in ["change_id", "document", "board", "affected", "revision"] {
+            assert_eq!(shown["change"][field], event[field]);
+        }
+        assert_eq!(shown["change"]["affected"], receipt["apply"]["affected"]);
+    }
+    let latest = sp(&["history", "list", "--limit", "1"])?;
+    let before = value(&latest["history"], "next_before")?;
+    assert_eq!(
+        latest["history"]["changes"][0]["change_id"],
+        resumed[2]["change_id"]
+    );
+    let earlier = sp(&["history", "list", "--before", &before, "--limit", "1"])?;
+    assert_eq!(
+        earlier["history"]["changes"][0]["change_id"],
+        resumed[1]["change_id"]
+    );
+    let invalid = command()
+        .args(["watch", "--since", "watch_1_0", "--ndjson"])
+        .output()?;
+    assert!(!invalid.status.success());
+    let invalid: Value = serde_json::from_slice(&invalid.stderr)?;
+    assert_eq!(invalid["error"]["code"], "invalid_input");
+    let source = sp(&["block", "list", "--doc", &alpha])?;
+    let revision = value(&source, "revision")?;
+    sp(&[
+        "block",
+        "delete",
+        "--doc",
+        &alpha,
+        &first,
+        "--confirm",
+        "--if-revision",
+        &revision,
+        "--idempotency-key",
+        "delete-alpha",
+    ])?;
+    let expired = command()
+        .args(["watch", "--since", &cursor, "--ndjson"])
+        .output()?;
+    assert!(!expired.status.success());
+    let expired: Value = serde_json::from_slice(&expired.stderr)?;
+    assert_eq!(expired["error"]["code"], "cursor_expired");
+    assert_eq!(watch(Some(&checkpoint), 2)?[1], resumed[2]);
+    Ok(())
+}
+
+#[test]
 fn native_cli_prints_help_and_version() -> anyhow::Result<()> {
     let run = |arg| {
         Command::new(env!("CARGO_BIN_EXE_scratchpad"))

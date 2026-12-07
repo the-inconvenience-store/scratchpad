@@ -37,7 +37,10 @@ use crate::{
     whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
     whiteboard_render::{WhiteboardRenderReady, WhiteboardRenderReport},
     whiteboard_revert::{HistoryRequest, RevertReply},
-    whiteboard_watch::{WatchBatch, WatchRequest},
+    whiteboard_watch::{
+        WatchBatch, WatchRequest,
+        journal::{HistoryDetail, HistoryList, JournalRequest, WorkspaceWatchPage},
+    },
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -391,6 +394,7 @@ pub(crate) enum DocumentCommand {
     Preferences(PreferenceRequest),
     Keybindings(KeybindingRequest),
     Watch(WatchRequest),
+    Journal(JournalRequest),
     Session(SessionRequest),
 }
 
@@ -662,6 +666,11 @@ pub(crate) enum DocumentResult {
     },
     AppliedWhiteboard(ApplyReply),
     RevertedWhiteboard(RevertReply),
+    HistoryList(HistoryList),
+    HistoryDetail(HistoryDetail),
+    WorkspaceWatch {
+        workspace_watch: WorkspaceWatchPage,
+    },
     Diagnostics {
         diagnostics: DiagnosticsReport,
     },
@@ -982,6 +991,7 @@ impl Workspace {
                     &command,
                     DocumentCommand::Deletion(DocumentDeletion::PreviewDocumentDeletion { .. })
                         | DocumentCommand::Watch(_)
+                        | DocumentCommand::Journal(_)
                         | DocumentCommand::Diagnostics(DiagnosticsRequest::SpellcheckBlock { .. })
                         | DocumentCommand::Whiteboard(WhiteboardRequest::WhiteboardRender { .. })
                 ) || matches!(&command, DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(request)) if request.key.is_none())
@@ -1051,6 +1061,9 @@ impl Workspace {
                     }
                     DocumentCommand::Keybindings(command) => Ok(command.execute_stored(&store)),
                     DocumentCommand::Watch(command) => command.execute(&store).map_err(Into::into),
+                    DocumentCommand::Journal(command) => {
+                        command.execute(&store).map_err(Into::into)
+                    }
                     DocumentCommand::Session(_) => unreachable!("sessions require the live owner"),
                 }
             }
