@@ -564,7 +564,7 @@ Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] --ndjson
 
 Stream committed edits without moving the viewport or invoking an agent. Stop with Ctrl-C.
 The ready line provides a baseline; checkpoint a change cursor only after handling that change.
-If a cursor expires, inspect the Whiteboard again and start without --since.
+If a cursor expires, inspect the Whiteboard again and resume from that result's watch_cursor.
 
 Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
@@ -641,7 +641,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 "document": document,
                 "board": board,
                 "cursor": since.as_deref().unwrap_or(&watch.cursor),
-                "revision": watch.revision,
+                "latest_revision": watch.revision,
             });
             if !write_ndjson(&mut stdout, &ready)? {
                 return Ok(ExitCode::SUCCESS);

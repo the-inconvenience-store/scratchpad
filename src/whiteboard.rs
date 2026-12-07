@@ -363,11 +363,12 @@ impl Scratchpad {
                 }
                 board.set_templates(board_templates, cx);
                 let parent = parent.clone();
-                board.set_on_change(Rc::new(move |_, cx| {
+                board.set_on_change(Rc::new(move |settled, _, cx| {
                     let parent = parent.clone();
+                    let settled = Arc::new(settled.clone());
                     cx.defer(move |cx| {
                         let _ = parent.update(cx, |scratchpad, cx| {
-                            scratchpad.whiteboard_changed(board_id, cx);
+                            scratchpad.whiteboard_changed(board_id, settled, cx);
                         });
                     });
                 }));
@@ -448,7 +449,9 @@ impl Scratchpad {
                                 });
                                 if changed {
                                     let _ = picker_parent.update(cx, |scratchpad, cx| {
-                                        scratchpad.whiteboard_changed(board_id, cx);
+                                        let settled =
+                                            Arc::new(picked_board.read(cx).scene().clone());
+                                        scratchpad.whiteboard_changed(board_id, settled, cx);
                                     });
                                 }
                             })
@@ -706,7 +709,12 @@ impl Scratchpad {
         })
     }
 
-    fn whiteboard_changed(&mut self, board_id: EntityId, cx: &mut Context<Self>) {
+    fn whiteboard_changed(
+        &mut self,
+        board_id: EntityId,
+        settled: Arc<Scene>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self.whiteboards.iter().position(|candidate| {
             candidate
                 .as_ref()
@@ -720,20 +728,20 @@ impl Scratchpad {
         if let Some(id) = block.id {
             self.dirty_block_ids.insert(id);
         }
-        self.dirty_whiteboard_ids.insert(board_id);
+        self.settled_whiteboards.insert(board_id, settled);
         self.mark_dirty_and_schedule_save(cx);
         cx.notify();
     }
 
-    pub(crate) fn dirty_whiteboard_snapshots(&self, cx: &App) -> Vec<(usize, Scene)> {
+    pub(crate) fn dirty_whiteboard_snapshots(&self) -> Vec<(usize, Arc<Scene>)> {
         self.whiteboards
             .iter()
             .enumerate()
             .filter_map(|(index, board)| {
                 let board = board.as_ref()?;
-                self.dirty_whiteboard_ids
-                    .contains(&board.entity_id())
-                    .then(|| (index, board.read(cx).scene().clone()))
+                self.settled_whiteboards
+                    .get(&board.entity_id())
+                    .map(|scene| (index, Arc::clone(scene)))
             })
             .collect()
     }
@@ -749,9 +757,9 @@ impl Scratchpad {
         }
     }
 
-    pub(crate) fn serialize_dirty_whiteboards_now(&mut self, cx: &App) {
+    pub(crate) fn serialize_dirty_whiteboards_now(&mut self) {
         let serialized = self
-            .dirty_whiteboard_snapshots(cx)
+            .dirty_whiteboard_snapshots()
             .into_iter()
             .map(|(index, scene)| (index, scene.to_json()))
             .collect();
@@ -1087,7 +1095,7 @@ impl Scratchpad {
             return;
         }
 
-        self.serialize_dirty_whiteboards_now(cx);
+        self.serialize_dirty_whiteboards_now();
         if !remove_block_and_keep_document_nonempty(&mut self.blocks, index) {
             return;
         }
@@ -1099,7 +1107,7 @@ impl Scratchpad {
         }
         self.selected_whiteboard = None;
         self.editing_whiteboard = None;
-        self.dirty_whiteboard_ids.clear();
+        self.settled_whiteboards.clear();
         self.rebuild_whiteboards(cx);
         let target = index.min(self.blocks.len().saturating_sub(1));
         self.apply_block_structure_change(target, 0, window, cx);

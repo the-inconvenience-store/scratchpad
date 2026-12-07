@@ -468,9 +468,8 @@ pub struct WhiteboardStyle {
 /// tracks theme changes without the host pushing updates.
 pub type WhiteboardStyleFn = Rc<dyn Fn() -> WhiteboardStyle>;
 
-/// Called when the board changes (an element committed/moved/deleted, the camera
-/// moved), with the serialized scene JSON, so the host can persist it.
-pub type ChangeFn = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Called with the settled scene before another interaction can mutate it.
+pub type ChangeFn = Rc<dyn Fn(&Scene, &mut Window, &mut App)>;
 
 /// Called when the page-card tool is clicked at world `(x, y)` — the host picks
 /// a page and calls [`WhiteboardView::add_embed`].
@@ -2563,6 +2562,7 @@ impl WhiteboardView {
             || self.group_resizing.is_some()
             || self.endpoint.is_some()
             || self.rotating.is_some()
+            || self.picker_drag.is_some()
             || self.marked_range.is_some()
     }
 
@@ -3046,12 +3046,12 @@ impl WhiteboardView {
 
     /// Flush pending changes through the host's persistence hook.
     fn flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dirty {
+        if !self.dirty || self.has_pending_content_change() {
             return;
         }
         self.dirty = false;
         if let Some(f) = self.on_change.clone() {
-            f(window, cx);
+            f(&self.scene, window, cx);
         }
     }
 
@@ -4946,6 +4946,18 @@ impl WhiteboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.replace_range_without_flush(id, s, e, ins, cx);
+        self.flush(window, cx);
+    }
+
+    fn replace_range_without_flush(
+        &mut self,
+        id: u64,
+        s: usize,
+        e: usize,
+        ins: &str,
+        cx: &mut Context<Self>,
+    ) {
         let pending = self.pending_style;
         let Some(el) = self.scene.elements.iter_mut().find(|el| el.id == id) else {
             return;
@@ -4974,7 +4986,6 @@ impl WhiteboardView {
             self.geometry_changed();
             self.dirty = true;
             cx.notify();
-            self.flush(window, cx);
         }
     }
 
@@ -5051,14 +5062,7 @@ impl WhiteboardView {
             return;
         };
         let insert_start = visible_range.start;
-        self.replace_range(
-            id,
-            visible_range.start,
-            visible_range.end,
-            new_text,
-            window,
-            cx,
-        );
+        self.replace_range_without_flush(id, visible_range.start, visible_range.end, new_text, cx);
 
         self.marked_range = if mark_inserted_text && !new_text.is_empty() {
             Some(insert_start..insert_start + new_text.len())
@@ -5075,6 +5079,7 @@ impl WhiteboardView {
             .as_ref()
             .map(|range| range.start)
             .unwrap_or(self.caret);
+        self.flush(window, cx);
         cx.notify();
     }
 

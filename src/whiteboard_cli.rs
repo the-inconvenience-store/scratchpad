@@ -42,6 +42,7 @@ pub(crate) struct WhiteboardReport {
     document: String,
     board: String,
     revision: String,
+    watch_cursor: String,
     #[serde(flatten)]
     result: Inspection,
 }
@@ -339,13 +340,14 @@ impl WhiteboardRequest {
                 "provide a document ID and Whiteboard Block ID",
             ));
         };
-        let Some((revision, scene)) = store.get_whiteboard(document_id, board_id)? else {
+        let Some(snapshot) = store.get_whiteboard(document_id, board_id)? else {
             return Ok(DocumentResponse::error(
                 "not_found",
                 "Whiteboard Block not found in the selected document",
             ));
         };
-        let revision = format_revision(document_id, revision);
+        let revision = format_revision(document_id, snapshot.revision);
+        let scene = snapshot.scene;
         let result = match &self {
             Self::WhiteboardOverview { .. } => overview(&scene),
             Self::WhiteboardInspectElement { element, .. } => {
@@ -390,6 +392,7 @@ impl WhiteboardRequest {
                 document: document.clone(),
                 board: board.clone(),
                 revision,
+                watch_cursor: snapshot.watch_cursor,
                 result,
             },
         }))

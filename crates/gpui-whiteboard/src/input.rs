@@ -46,8 +46,9 @@ impl EntityInputHandler for WhiteboardView {
             .map(|range| Self::utf8_range_to_utf16_in(&text, range))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.flush(window, cx);
     }
 
     fn replace_text_in_range(

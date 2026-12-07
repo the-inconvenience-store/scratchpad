@@ -1,7 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -18,7 +19,7 @@ use gpui_component::{
     popover::Popover,
     v_flex,
 };
-use gpui_whiteboard::{BoardThumbnailView, WhiteboardStyle, WhiteboardView};
+use gpui_whiteboard::{BoardThumbnailView, Scene, WhiteboardStyle, WhiteboardView};
 
 use crate::{
     calculation::{
@@ -65,7 +66,7 @@ pub struct Scratchpad {
     pub(crate) store: Store,
     pub(crate) dirty_since: Option<Instant>,
     pub(crate) dirty_block_ids: BTreeSet<i64>,
-    pub(crate) dirty_whiteboard_ids: HashSet<EntityId>,
+    pub(crate) settled_whiteboards: HashMap<EntityId, Arc<Scene>>,
     pub(crate) save_generation: u64,
     pub(crate) save_task: Option<Task<()>>,
     pub(crate) spellcheck_enabled: bool,
@@ -252,7 +253,7 @@ impl Scratchpad {
             }),
             cx.on_app_quit(move |this, cx| {
                 this.save_task.take();
-                this.serialize_dirty_whiteboards_now(cx);
+                this.serialize_dirty_whiteboards_now();
                 let store = quit_store.clone();
                 let blocks = this.blocks.clone();
                 let changed_block_count = this.changed_block_count();
@@ -288,7 +289,7 @@ impl Scratchpad {
             store,
             dirty_since: None,
             dirty_block_ids: BTreeSet::new(),
-            dirty_whiteboard_ids: HashSet::new(),
+            settled_whiteboards: HashMap::new(),
             save_generation: 0,
             save_task: None,
             spellcheck_enabled,
@@ -376,11 +377,11 @@ impl Scratchpad {
     fn start_save_task(&mut self, delay: Duration, cx: &mut Context<Self>) {
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let Ok((document_id, generation, snapshots)) = this.update(cx, |this, cx| {
+            let Ok((document_id, generation, snapshots)) = this.update(cx, |this, _| {
                 (
                     this.active_document_id,
                     this.save_generation,
-                    this.dirty_whiteboard_snapshots(cx),
+                    this.dirty_whiteboard_snapshots(),
                 )
             }) else {
                 return;
@@ -427,7 +428,7 @@ impl Scratchpad {
                             this.blocks = saved;
                             this.dirty_since = None;
                             this.dirty_block_ids.clear();
-                            this.dirty_whiteboard_ids.clear();
+                            this.settled_whiteboards.clear();
                         }
                     }
                     Ok(None) => {}

@@ -24,6 +24,9 @@ pub(crate) const SCHEMA: &str = "
         discarded_through INTEGER NOT NULL DEFAULT 0
     );
     INSERT OR IGNORE INTO whiteboard_change_floor (singleton) VALUES (1);
+    CREATE TRIGGER IF NOT EXISTS purge_whiteboard_change_log AFTER DELETE ON block_identities BEGIN
+        DELETE FROM whiteboard_change_log WHERE board = OLD.public_id;
+    END;
 ";
 
 const RETAINED_CHANGES: usize = 2048;
@@ -65,6 +68,7 @@ pub(crate) enum WatchError {
     NotFound,
     Expired,
     Future,
+    NeedsUpgrade,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,7 +114,11 @@ impl WatchRequest {
                 }
                 Err(WatchError::Expired) => DocumentResponse::error(
                     "cursor_expired",
-                    "inspect the Whiteboard again and start without --since",
+                    "inspect the Whiteboard again and resume from the result's watch_cursor",
+                ),
+                Err(WatchError::NeedsUpgrade) => DocumentResponse::error(
+                    "workspace_upgrade_required",
+                    "open Scratchpad to upgrade the workspace before starting watch",
                 ),
                 Err(WatchError::Future) => DocumentResponse::error(
                     "invalid_input",
@@ -225,8 +233,15 @@ fn parse_cursor(value: &str, board: i64) -> Option<i64> {
     (scope.parse::<i64>().ok()? == board && sequence >= 0).then_some(sequence)
 }
 
-fn cursor(board: i64, sequence: i64) -> String {
+pub(crate) fn cursor(board: i64, sequence: i64) -> String {
     format!("watch_{board}_{sequence}")
+}
+
+pub(crate) fn latest_sequence(connection: &Connection) -> Result<i64, StoreError> {
+    Ok(connection.query_row(
+        "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'whiteboard_change_log'), 0)",
+        [], |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn read(
@@ -236,6 +251,15 @@ pub(crate) fn read(
     after: Option<i64>,
 ) -> Result<Result<WatchBatch, WatchError>, StoreError> {
     let snapshot = connection.transaction()?;
+    let ready: bool = snapshot.query_row(
+        "SELECT count(*) = 2 FROM sqlite_schema WHERE type = 'table'
+         AND name IN ('whiteboard_change_log', 'whiteboard_change_floor')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !ready {
+        return Ok(Err(WatchError::NeedsUpgrade));
+    }
     let revision = snapshot
         .query_row(
             "SELECT v.revision FROM blocks b
@@ -250,12 +274,12 @@ pub(crate) fn read(
     let Some(revision) = revision else {
         return Ok(Err(WatchError::NotFound));
     };
-    let (floor, latest): (i64, i64) = snapshot.query_row(
-        "SELECT discarded_through, coalesce((SELECT max(sequence) FROM whiteboard_change_log), 0)
-         FROM whiteboard_change_floor WHERE singleton = 1",
+    let floor: i64 = snapshot.query_row(
+        "SELECT discarded_through FROM whiteboard_change_floor WHERE singleton = 1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     )?;
+    let latest = latest_sequence(&snapshot)?;
     let mut changes = Vec::new();
     if let Some(after) = after {
         if after < floor {

@@ -512,7 +512,7 @@ impl Scratchpad {
             self.save_task.take();
             self.dirty_since = None;
             self.dirty_block_ids.clear();
-            self.dirty_whiteboard_ids.clear();
+            self.settled_whiteboards.clear();
         }
         if let Err(error) = self.store.delete_document(document_id) {
             eprintln!("Could not delete document: {error}");
@@ -573,7 +573,7 @@ impl Scratchpad {
         self.pending_block_boundary_move = None;
         self.dirty_since = None;
         self.dirty_block_ids.clear();
-        self.dirty_whiteboard_ids.clear();
+        self.settled_whiteboards.clear();
         self.save_task.take();
         self.clear_calculations(cx);
         self.refresh_syntax_decorations(cx);
@@ -591,7 +591,7 @@ impl Scratchpad {
             return Ok(());
         }
         self.save_task.take();
-        self.serialize_dirty_whiteboards_now(cx);
+        self.serialize_dirty_whiteboards_now();
         let changed_block_count = self.changed_block_count();
         let saved = match self.store.save_document(
             self.active_document_id,
@@ -607,7 +607,7 @@ impl Scratchpad {
         self.blocks = saved;
         self.dirty_since = None;
         self.dirty_block_ids.clear();
-        self.dirty_whiteboard_ids.clear();
+        self.settled_whiteboards.clear();
         Ok(())
     }
 

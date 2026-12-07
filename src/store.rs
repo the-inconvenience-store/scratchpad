@@ -88,6 +88,12 @@ pub(crate) enum DeletionOutcome {
     KeyReused,
 }
 
+pub(crate) struct WhiteboardSnapshot {
+    pub revision: i64,
+    pub scene: Scene,
+    pub watch_cursor: String,
+}
+
 pub(crate) struct TextBlockCommit {
     pub revision: i64,
     pub changed: Option<(i64, String)>,
@@ -574,7 +580,7 @@ impl Store {
         &self,
         document: i64,
         block: i64,
-    ) -> Result<Option<(i64, Scene)>, StoreError> {
+    ) -> Result<Option<WhiteboardSnapshot>, StoreError> {
         let mut connection = self.connect_read_only()?;
         let snapshot = connection.transaction()?;
         let board = snapshot
@@ -602,7 +608,13 @@ impl Store {
         if !elements.is_empty() {
             scene.elements = elements;
         }
-        Ok(Some((revision, scene)))
+        let watch_cursor =
+            whiteboard_watch::cursor(block, whiteboard_watch::latest_sequence(&snapshot)?);
+        Ok(Some(WhiteboardSnapshot {
+            revision,
+            scene,
+            watch_cursor,
+        }))
     }
 
     pub(crate) fn create_closed_block(
@@ -2419,7 +2431,11 @@ mod tests {
         };
         let baseline = read(1, None)?;
         assert!(baseline.changes.is_empty());
-        let saved_sequence = sequence(&baseline.cursor)?;
+        let snapshot = store
+            .get_whiteboard(1, 1)?
+            .ok_or_else(|| anyhow::anyhow!("expected saved Whiteboard"))?;
+        assert_eq!(snapshot.watch_cursor, baseline.cursor);
+        let saved_sequence = sequence(&snapshot.watch_cursor)?;
 
         let mut first: Scene = serde_json::from_str(&blocks[0].body)?;
         first.camera.x += 70.;
@@ -2429,7 +2445,7 @@ mod tests {
         assert!(read(1, Some(saved_sequence))?.changes.is_empty());
 
         blocks[0].body = whiteboard_with_two_elements(12.);
-        store.save(blocks)?;
+        let mut blocks = store.save(blocks)?;
         let resumed = read(1, Some(saved_sequence))?;
         let changes = serde_json::to_value(&resumed.changes)?;
         assert_eq!(changes.as_array().map(Vec::len), Some(1));
@@ -2446,6 +2462,36 @@ mod tests {
                 .changes
                 .is_empty()
         );
+        blocks.remove(0);
+        store.save(blocks)?;
+        let connection = store.connect_read_only()?;
+        let old_records: i64 = connection.query_row(
+            "SELECT count(*) FROM whiteboard_change_log WHERE board = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(old_records, 0);
+        assert_eq!(
+            sequence(&read(2, None)?.cursor)?,
+            sequence(&resumed.cursor)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn headless_watch_needs_an_explicit_upgrade_for_a_pre_journal_workspace() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("watch.sqlite3"))?;
+        store.connect()?.execute_batch(
+            "DROP TRIGGER purge_whiteboard_change_log;
+             DROP TABLE whiteboard_change_log;
+             DROP TABLE whiteboard_change_floor;",
+        )?;
+        assert!(matches!(
+            store.read_whiteboard_changes(1, 1, Some(0))?,
+            Err(WatchError::NeedsUpgrade)
+        ));
         Ok(())
     }
 
