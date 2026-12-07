@@ -955,7 +955,8 @@ Usage: sp whiteboard template list [--before <page>] [--json]
        sp whiteboard template place <template> --doc <id> <board> --at <x,y> --if-revision <revision> --idempotency-key <key> [--json]
 
 List stored Whiteboard templates, newest first. Pass next_before to read older
-templates. A null ID means the template cannot be placed by the CLI.
+templates. Long names are shortened for display. A null ID means the template
+cannot be placed by the CLI.
 Place independently editable native elements at a world-space origin. Internal
 connectors attach to the new copies; connectors to elements outside the template
 are detached. The source template and focus do not change. The receipt maps each
@@ -989,6 +990,10 @@ Example: sp whiteboard template list --json";
                 return None;
             }
             let (x, y) = point.to_str()?.split_once(',')?;
+            let at = [x.parse::<f32>().ok()?, y.parse::<f32>().ok()?];
+            if !at.into_iter().all(f32::is_finite) {
+                return None;
+            }
             Some(DocumentCommand::Apply(
                 ApplyCommand::PlaceWhiteboardTemplate(PlaceTemplate {
                     template: template.to_str()?.to_owned(),
@@ -996,7 +1001,7 @@ Example: sp whiteboard template list --json";
                     board: board.to_str()?.to_owned(),
                     revision: expected.to_str()?.to_owned(),
                     key: key.to_str()?.to_owned(),
-                    at: [x.parse().ok()?, y.parse().ok()?],
+                    at,
                 }),
             ))
         }

@@ -327,6 +327,22 @@ impl Store {
                 elements_json TEXT NOT NULL,
                 created_at    INTEGER NOT NULL DEFAULT (unixepoch())
             );
+            CREATE TABLE IF NOT EXISTS whiteboard_template_identities (
+                public_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                template_id INTEGER UNIQUE NOT NULL REFERENCES whiteboard_templates(id) ON DELETE CASCADE
+            );
+            INSERT INTO whiteboard_template_identities(template_id)
+                SELECT id FROM whiteboard_templates
+                WHERE id NOT IN (SELECT template_id FROM whiteboard_template_identities)
+                ORDER BY id;
+            CREATE TRIGGER IF NOT EXISTS assign_whiteboard_template_identity
+            AFTER INSERT ON whiteboard_templates BEGIN
+                INSERT INTO whiteboard_template_identities(template_id) VALUES (NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS purge_whiteboard_template_identity
+            AFTER DELETE ON whiteboard_templates BEGIN
+                DELETE FROM whiteboard_template_identities WHERE template_id = OLD.id;
+            END;
             CREATE TABLE IF NOT EXISTS whiteboard_elements (
                 block_id     INTEGER NOT NULL,
                 element_id   TEXT NOT NULL,

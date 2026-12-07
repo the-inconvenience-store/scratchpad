@@ -581,33 +581,63 @@ pub fn duplicate_elements(
     next: &mut u64,
 ) -> Option<Vec<Element>> {
     let end = next.checked_add(u64::try_from(elements.len()).ok()?)?;
-    let ids = elements
+    let indices = elements
         .iter()
-        .zip(*next..end)
-        .map(|(element, id)| (element.id, id))
+        .enumerate()
+        .map(|(index, element)| (element.id, index))
         .collect::<HashMap<_, _>>();
-    if ids.len() != elements.len() {
+    if indices.len() != elements.len() {
         return None;
     }
     let retarget = |anchor: SegmentAnchor| {
-        ids.get(&anchor.element_id).map(|id| SegmentAnchor {
-            element_id: *id,
+        let index = *indices.get(&anchor.element_id)?;
+        elements[index].connector_position(anchor.connector)?;
+        Some(SegmentAnchor {
+            element_id: *next + index as u64,
             ..anchor
         })
     };
+    let parents = elements
+        .iter()
+        .any(|element| element.mindmap.is_some())
+        .then(|| {
+            let mut parents = elements
+                .iter()
+                .map(|element| {
+                    let index = *indices.get(&element.mindmap?.parent?)?;
+                    elements[index].mindmap.is_some().then_some(index)
+                })
+                .collect::<Vec<_>>();
+            let mut visited = vec![usize::MAX; parents.len()];
+            for start in 0..parents.len() {
+                let mut cursor = Some(start);
+                while let Some(index) = cursor.filter(|&index| visited[index] == usize::MAX) {
+                    visited[index] = start;
+                    cursor = parents[index];
+                }
+                if let Some(index) = cursor.filter(|&index| visited[index] == start) {
+                    // Legacy clipboard data could retain a self-parent or cycle.
+                    parents[index] = None;
+                }
+            }
+            parents
+        });
     let copies = elements
         .iter()
-        .zip(*next..end)
-        .map(|(element, id)| {
+        .enumerate()
+        .map(|(index, element)| {
             let mut copy = element.clone();
-            copy.id = id;
+            copy.id = *next + index as u64;
             translate(&mut copy.kind, offset[0], offset[1]);
             if let ElementKind::Line(segment) | ElementKind::Arrow(segment) = &mut copy.kind {
                 segment.start_anchor = segment.start_anchor.and_then(retarget);
                 segment.end_anchor = segment.end_anchor.and_then(retarget);
             }
             if let Some(meta) = &mut copy.mindmap {
-                meta.parent = meta.parent.and_then(|id| ids.get(&id).copied());
+                meta.parent = parents
+                    .as_ref()
+                    .and_then(|parents| parents[index])
+                    .map(|parent| *next + parent as u64);
             }
             copy
         })
@@ -8278,6 +8308,33 @@ impl Render for WhiteboardView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_detaches_legacy_anchors_and_breaks_mind_map_cycles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let elements: Vec<Element> = serde_json::from_str(
+            r#"[
+            {"id":1,"kind":{"rect":{"x":0,"y":0,"w":20,"h":20,"width":2}},"mindmap":{"parent":2,"side":"right"}},
+            {"id":2,"kind":{"rect":{"x":40,"y":0,"w":20,"h":20,"width":2}},"mindmap":{"parent":1,"side":"left"}},
+            {"id":3,"kind":{"arrow":{"x1":20,"y1":10,"x2":40,"y2":10,"width":2,"start_anchor":{"element_id":3,"connector":1},"end_anchor":{"element_id":2,"connector":99}}}}
+        ]"#,
+        )?;
+        let mut next = 100;
+        let copies = duplicate_elements(&elements, [20., 30.], &mut next)
+            .ok_or("expected copied elements")?;
+        assert_eq!(copies[0].mindmap.and_then(|node| node.parent), None);
+        assert_eq!(copies[1].mindmap.and_then(|node| node.parent), Some(100));
+        let ElementKind::Arrow(arrow) = copies[2].kind else {
+            return Err("expected copied arrow".into());
+        };
+        assert_eq!((arrow.start_anchor, arrow.end_anchor), (None, None));
+        assert_eq!(
+            [arrow.x1, arrow.y1, arrow.x2, arrow.y2],
+            [40., 40., 60., 40.]
+        );
+        assert_eq!(elements[0].mindmap.and_then(|node| node.parent), Some(2));
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

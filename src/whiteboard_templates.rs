@@ -32,10 +32,23 @@ pub(crate) fn list(
     connection: &Connection,
     before: Option<i64>,
 ) -> Result<DocumentResponse, StoreError> {
+    let ready: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'whiteboard_template_identities')",
+        [], |row|row.get(0),
+    )?;
+    if !ready {
+        return Ok(DocumentResponse::error(
+            "workspace_upgrade_required",
+            "open Scratchpad to upgrade the template catalog",
+        ));
+    }
     let mut statement = connection.prepare(
-        "SELECT id, name,
-                CASE WHEN length(CAST(elements_json AS BLOB)) <= ?2 THEN elements_json END
-         FROM whiteboard_templates WHERE id < ?1 ORDER BY id DESC LIMIT ?3",
+        "SELECT t.public_id, substr(w.name,1,256),
+                CASE WHEN length(CAST(w.elements_json AS BLOB)) <= ?2 AND json_valid(w.elements_json)
+                     THEN CASE WHEN json_type(w.elements_json) = 'array' THEN json_array_length(w.elements_json) END
+                END
+         FROM whiteboard_template_identities t JOIN whiteboard_templates w ON w.id = t.template_id
+         WHERE t.public_id < ?1 ORDER BY t.public_id DESC LIMIT ?3",
     )?;
     let mut rows = statement.query(params![
         before.unwrap_or(i64::MAX),
@@ -52,16 +65,10 @@ pub(crate) fn list(
         }
         let id: i64 = row.get(0)?;
         let name: String = row.get(1)?;
-        let elements: Option<String> = row.get(2)?;
-        let element_count = elements
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Vec<serde::de::IgnoredAny>>(raw).ok())
-            .map(|elems| elems.len());
-        let template = elements
-            .as_deref()
-            .zip(element_count)
-            .filter(|(_, count)| (1..=MAX_TEMPLATE_ELEMENTS).contains(count))
-            .map(|(elements, _)| format!("tpl_{id}_{:016x}", fingerprint(&name, elements)));
+        let element_count: Option<usize> = row.get(2)?;
+        let template = element_count
+            .filter(|count| (1..=MAX_TEMPLATE_ELEMENTS).contains(count))
+            .map(|_| format!("tpl_{id}"));
         templates.push(TemplateSummary {
             id: template,
             name,
@@ -77,15 +84,6 @@ pub(crate) fn list(
     )))
 }
 
-fn fingerprint(name: &str, elements: &str) -> u64 {
-    let mut hash = Sha256::new();
-    hash.update(name.len().to_le_bytes());
-    hash.update(name.as_bytes());
-    hash.update(elements.as_bytes());
-    let hash = hash.finalize();
-    u64::from_be_bytes(std::array::from_fn(|index| hash[index]))
-}
-
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PlaceTemplate {
     pub(crate) template: String,
@@ -99,7 +97,6 @@ pub(crate) struct PlaceTemplate {
 #[derive(Clone, Copy)]
 pub(crate) struct TemplatePlan {
     template: i64,
-    expected: u64,
     at: [f32; 2],
 }
 
@@ -109,14 +106,8 @@ impl PlaceTemplate {
         let board = parse_id(&self.board, "blk_").ok_or("provide the Whiteboard Block ID")?;
         let revision = parse_revision(&self.revision, document)
             .ok_or("use the revision from Whiteboard overview")?;
-        let (row, stamp) = self
-            .template
-            .rsplit_once('_')
+        let template = parse_id(&self.template, "tpl_")
             .ok_or("use a template ID from sp whiteboard template list")?;
-        let template =
-            parse_id(row, "tpl_").ok_or("use a template ID from sp whiteboard template list")?;
-        let expected = u64::from_str_radix(stamp, 16)
-            .map_err(|_| "use a template ID from sp whiteboard template list")?;
         if !self.at.into_iter().all(valid_position)
             || self.key.trim().is_empty()
             || self.key.len() > 128
@@ -124,7 +115,7 @@ impl PlaceTemplate {
             return Err("provide bounded coordinates and an idempotency key of 1–128 bytes");
         }
         let digest = Sha256::digest(
-            serde_json::to_vec(&("place_template", template, expected, self.at))
+            serde_json::to_vec(&("place_template", template, self.at))
                 .map_err(|_| "could not normalize placement")?,
         )
         .into();
@@ -134,7 +125,6 @@ impl PlaceTemplate {
             revision,
             plan: BoardPlan::Template(TemplatePlan {
                 template,
-                expected,
                 at: self.at,
             }),
             key: Some(&self.key),
@@ -155,23 +145,18 @@ impl TemplatePlan {
         scene: &mut Scene,
     ) -> Result<Result<AppliedPatch, (&'static str, &'static str)>, StoreError> {
         let template = connection.query_row(
-            "SELECT name, CASE WHEN length(CAST(elements_json AS BLOB)) <= ?2 THEN elements_json END
-             FROM whiteboard_templates WHERE id = ?1",
+            "SELECT CASE WHEN length(CAST(w.elements_json AS BLOB)) <= ?2 THEN w.elements_json END
+             FROM whiteboard_template_identities t JOIN whiteboard_templates w ON w.id = t.template_id
+             WHERE t.public_id = ?1",
             params![self.template,MAX_TEMPLATE_BYTES],
-            |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<String>>(1)?)),
+            |row| row.get::<_,Option<String>>(0),
         ).optional()?;
-        let Some((name, Some(raw))) = template else {
+        let Some(Some(raw)) = template else {
             return Ok(Err((
                 "not_found",
                 "template is missing or exceeds the placement limit; list templates again",
             )));
         };
-        if fingerprint(&name, &raw) != self.expected {
-            return Ok(Err((
-                "not_found",
-                "template changed or was replaced; list templates again",
-            )));
-        }
         let Ok(elements) = serde_json::from_str::<Vec<Element>>(&raw) else {
             return Ok(Err((
                 "invalid_input",

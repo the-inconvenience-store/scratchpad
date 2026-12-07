@@ -1433,20 +1433,30 @@ fn suggestion_submission_requires_a_running_authorized_workspace() -> anyhow::Re
 fn whiteboard_template_placement_gives_each_copy_its_own_native_anchors() -> anyhow::Result<()> {
     use serde_json::Value;
     let home = tempfile::tempdir()?;
-    let sp = |args: &[&str]| -> anyhow::Result<Value> {
-        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scratchpad"))
             .env("HOME", home.path())
             .current_dir(home.path())
             .arg("--scratchpad-cli")
             .args(args)
             .arg("--json")
-            .output()?;
+            .output()
+    };
+    let sp = |args: &[&str]| -> anyhow::Result<Value> {
+        let output = invoke(args)?;
         anyhow::ensure!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let reject = |args: &[&str], expected| -> anyhow::Result<()> {
+        let output = invoke(args)?;
+        assert!(!output.status.success());
+        let error: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["error"]["code"], expected);
+        Ok(())
     };
     sp(&["docs", "whiteboard", "template", "place"])?;
     let document = sp(&["doc", "create", "--idempotency-key", "template-doc"])?;
@@ -1469,7 +1479,9 @@ fn whiteboard_template_placement_gives_each_copy_its_own_native_anchors() -> any
     let database = home
         .path()
         .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
-    let connection = rusqlite::Connection::open(database)?;
+    let connection = rusqlite::Connection::open(&database)?;
+    connection.execute_batch("DROP TRIGGER assign_whiteboard_template_identity;
+        DROP TRIGGER purge_whiteboard_template_identity; DROP TABLE whiteboard_template_identities;")?;
     connection.execute("INSERT INTO whiteboard_templates(name,elements_json) VALUES (?1,?2)",
         ["Link pair",r#"[
             {"id":9,"kind":{"rect":{"x":0,"y":0,"w":100,"h":50,"width":2}},"label":"Input"},
@@ -1477,6 +1489,11 @@ fn whiteboard_template_placement_gives_each_copy_its_own_native_anchors() -> any
             {"id":17,"kind":{"arrow":{"x1":100,"y1":25,"x2":140,"y2":25,"width":2,"start_anchor":{"element_id":9,"connector":1},"end_anchor":{"element_id":13,"connector":3}}}}
         ]"#])?;
     drop(connection);
+    reject(
+        &["whiteboard", "template", "list"],
+        "workspace_upgrade_required",
+    )?;
+    sp(&["prefs", "set", "capture-selected-text", "false"])?;
     let discover = || sp(&["whiteboard", "template", "list"]);
     let listed = discover()?;
     let entry = &listed["templates"][0];
@@ -1536,6 +1553,57 @@ fn whiteboard_template_placement_gives_each_copy_its_own_native_anchors() -> any
         );
     }
     assert_eq!(discover()?, listed);
+    let current = sp(&["whiteboard", "overview", "--doc", doc, board])?;
+    let revision = current["whiteboard"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing revision"))?;
+    let reject_place = |position, expected| {
+        reject(
+            &[
+                "whiteboard",
+                "template",
+                "place",
+                template,
+                "--doc",
+                doc,
+                board,
+                "--at",
+                position,
+                "--if-revision",
+                revision,
+                "--idempotency-key",
+                "rejected",
+            ],
+            expected,
+        )
+    };
+    reject_place("NaN,90", "invalid_input")?;
+    let connection = rusqlite::Connection::open(&database)?;
+    let raw: String = connection.query_row(
+        "SELECT elements_json FROM whiteboard_templates",
+        [],
+        |row| row.get(0),
+    )?;
+    connection.execute("DELETE FROM whiteboard_templates", [])?;
+    connection.execute(
+        "INSERT INTO whiteboard_templates (name,elements_json) VALUES (?1,?2)",
+        ["Link pair", &raw],
+    )?;
+    assert_ne!(discover()?["templates"][0]["id"], template);
+    reject_place("80,90", "not_found")?;
+    connection.execute(
+        "UPDATE whiteboard_templates SET name = ?1",
+        ["τ".repeat(350_000)],
+    )?;
+    let catalog = discover()?;
+    let shown = catalog["templates"][0]["name"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing display name"))?;
+    assert_eq!(shown, "τ".repeat(256));
+    assert_eq!(
+        sp(&["whiteboard", "overview", "--doc", doc, board])?,
+        current
+    );
     Ok(())
 }
 
