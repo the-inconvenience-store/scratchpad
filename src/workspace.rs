@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     collaboration::{SessionReport, SessionRequest},
-    diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest},
+    diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest, SpellingInput},
     documents::Document,
     search_cli::{SearchHit, SearchRequest},
     store::{
@@ -634,6 +634,9 @@ pub(crate) enum DocumentResult {
     Diagnostics {
         diagnostics: DiagnosticsReport,
     },
+    SpellingInput {
+        spelling_input: SpellingInput,
+    },
     DeletionPreview {
         deletion_preview: DocumentDeletionPreview,
     },
@@ -875,6 +878,7 @@ impl Workspace {
                     command,
                     DocumentCommand::Deletion(DocumentDeletion::PreviewDocumentDeletion { .. })
                         | DocumentCommand::Watch(_)
+                        | DocumentCommand::Diagnostics(DiagnosticsRequest::SpellcheckBlock { .. })
                 ) {
                     match Store::open_existing_workspace(&owner.directory) {
                         Ok(Some(store)) => store,
@@ -904,9 +908,9 @@ impl Workspace {
                     DocumentCommand::Tab(command) => command.execute_stored(&store),
                     DocumentCommand::Whiteboard(command) => command.execute(&store),
                     DocumentCommand::Search(command) => command.execute(&store, None),
-                    DocumentCommand::Diagnostics(command) => command
-                        .prepare(&store, Arc::default())
-                        .map(crate::diagnostics_cli::PreparedDiagnostics::finish),
+                    DocumentCommand::Diagnostics(command) => {
+                        command.execute(&store, Arc::default())
+                    }
                     DocumentCommand::Deletion(command) => match command.prepare() {
                         Ok((id, mode)) => mode
                             .execute(&store, id, false)

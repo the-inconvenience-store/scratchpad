@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, ops::Range, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use anyhow::Result;
 use os_spellcheck::SpellChecker;
@@ -11,7 +11,7 @@ use crate::{
     },
     editor_preferences::EditorPreferences,
     language::detect_syntax,
-    spellcheck::{misspellings, supports_spellcheck},
+    spellcheck::{SpellingExclusions, misspellings, supports_spellcheck},
     store::{Store, StoreError},
     workspace::{DocumentResponse, DocumentResult, TEXT_LIMIT, parse_id},
 };
@@ -60,6 +60,7 @@ pub(crate) enum DiagnosticsReport {
         supported: bool,
         results: Vec<SpellingFinding>,
         truncated: bool,
+        calculation_exclusions_complete: bool,
     },
 }
 
@@ -68,50 +69,35 @@ pub(crate) struct SpellingFinding {
     range_bytes: [usize; 2],
 }
 
-pub(crate) enum PreparedDiagnostics {
-    Report(DiagnosticsReport),
-    Error {
-        code: &'static str,
-        message: Cow<'static, str>,
-    },
-    Spellcheck {
-        body: String,
-        excluded: Vec<Range<usize>>,
-    },
+// Internal IPC result. Only the requesting CLI process invokes NSSpellChecker,
+// on its own main thread, so an inspection cannot block the GUI event loop.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SpellingInput {
+    body: String,
+    excluded: Vec<Range<usize>>,
+    calculation_exclusions_complete: bool,
 }
 
-impl PreparedDiagnostics {
-    fn error(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
-        Self::Error {
-            code,
-            message: message.into(),
-        }
-    }
-
-    // Called by the standalone CLI or by the live owner on GPUI's foreground executor.
-    pub(crate) fn finish(self) -> DocumentResponse {
-        match self {
-            Self::Report(diagnostics) => report(diagnostics),
-            Self::Error { code, message } => DocumentResponse::error(code, message),
-            Self::Spellcheck { body, excluded } => {
-                const MAX_FINDINGS: usize = 100;
-                let mut ranges = misspellings(&SpellChecker::new(), &body, 0, &excluded);
-                let results = ranges
-                    .by_ref()
-                    .take(MAX_FINDINGS)
-                    .map(|range| SpellingFinding {
-                        range_bytes: [range.start, range.end],
-                    })
-                    .collect();
-                let truncated = ranges.next().is_some();
-                report(DiagnosticsReport::Spellcheck {
-                    enabled: true,
-                    supported: true,
-                    results,
-                    truncated,
-                })
-            }
-        }
+impl SpellingInput {
+    pub(crate) fn check(self) -> DocumentResponse {
+        const MAX_FINDINGS: usize = 100;
+        let excluded = SpellingExclusions::new(self.excluded);
+        let mut ranges = misspellings(&SpellChecker::new(), &self.body, 0, &excluded);
+        let results = ranges
+            .by_ref()
+            .take(MAX_FINDINGS)
+            .map(|range| SpellingFinding {
+                range_bytes: [range.start, range.end],
+            })
+            .collect();
+        let truncated = ranges.next().is_some();
+        report(DiagnosticsReport::Spellcheck {
+            enabled: true,
+            supported: true,
+            results,
+            truncated,
+            calculation_exclusions_complete: self.calculation_exclusions_complete,
+        })
     }
 }
 
@@ -119,13 +105,13 @@ fn report(diagnostics: DiagnosticsReport) -> DocumentResponse {
     DocumentResponse::new(DocumentResult::Diagnostics { diagnostics })
 }
 
-fn calculation_error(error: CalculationInspectionError) -> PreparedDiagnostics {
+fn calculation_error(error: CalculationInspectionError) -> DocumentResponse {
     match error {
-        CalculationInspectionError::Timeout => PreparedDiagnostics::error(
+        CalculationInspectionError::Timeout => DocumentResponse::error(
             "calculation_timeout",
             "inspect a smaller Block or simplify its formulas",
         ),
-        CalculationInspectionError::FormulaTooLong => PreparedDiagnostics::error(
+        CalculationInspectionError::FormulaTooLong => DocumentResponse::error(
             "input_too_large",
             format!(
                 "split formulas longer than {MAX_CLI_FORMULA_BYTES} bytes into smaller formulas"
@@ -135,11 +121,11 @@ fn calculation_error(error: CalculationInspectionError) -> PreparedDiagnostics {
 }
 
 impl DiagnosticsRequest {
-    pub(crate) fn prepare(
+    pub(crate) fn execute(
         self,
         store: &Store,
         rates: Arc<HashMap<String, f64>>,
-    ) -> Result<PreparedDiagnostics> {
+    ) -> Result<DocumentResponse> {
         let (document, block, kind) = match self {
             Self::DetectSyntax { document, block } => (document, block, DiagnosticsKind::Syntax),
             Self::CalculateBlock { document, block } => {
@@ -152,7 +138,7 @@ impl DiagnosticsRequest {
         let (Some(document_id), Some(block_id)) =
             (parse_id(&document, "doc_"), parse_id(&block, "blk_"))
         else {
-            return Ok(PreparedDiagnostics::error(
+            return Ok(DocumentResponse::error(
                 "invalid_input",
                 "provide a document ID and Block ID",
             ));
@@ -160,13 +146,13 @@ impl DiagnosticsRequest {
         let snapshot = match store.get_text_block_bounded(document_id, block_id, Some(TEXT_LIMIT)) {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => {
-                return Ok(PreparedDiagnostics::error(
+                return Ok(DocumentResponse::error(
                     "not_found",
                     "text Block not found in this document",
                 ));
             }
             Err(StoreError::TextBlockTooLarge) => {
-                return Ok(PreparedDiagnostics::error(
+                return Ok(DocumentResponse::error(
                     "input_too_large",
                     "inspect a text Block of at most 1 MiB",
                 ));
@@ -204,27 +190,28 @@ impl DiagnosticsRequest {
                 let preferences = EditorPreferences::load(store)?;
                 let supported = supports_spellcheck(syntax.id);
                 if preferences.spellcheck && supported {
-                    let excluded = if preferences.calculations {
-                        match saved_spelling_exclusions(&snapshot.body, rates) {
-                            Ok(excluded) => excluded,
-                            Err(error) => return Ok(calculation_error(error)),
-                        }
+                    let (excluded, calculation_exclusions_complete) = if preferences.calculations {
+                        saved_spelling_exclusions(&snapshot.body, rates)
                     } else {
-                        Vec::new()
+                        (Vec::new(), true)
                     };
-                    return Ok(PreparedDiagnostics::Spellcheck {
-                        body: snapshot.body,
-                        excluded,
-                    });
+                    return Ok(DocumentResponse::new(DocumentResult::SpellingInput {
+                        spelling_input: SpellingInput {
+                            body: snapshot.body,
+                            excluded,
+                            calculation_exclusions_complete,
+                        },
+                    }));
                 }
                 DiagnosticsReport::Spellcheck {
                     enabled: preferences.spellcheck,
                     supported,
                     results: Vec::new(),
                     truncated: false,
+                    calculation_exclusions_complete: true,
                 }
             }
         };
-        Ok(PreparedDiagnostics::Report(diagnostics))
+        Ok(report(diagnostics))
     }
 }

@@ -738,6 +738,26 @@ fn detects_and_calculates_a_closed_markdown_block_without_changing_it() -> anyho
 #[test]
 fn spellchecks_only_supported_saved_blocks_without_opening_the_document() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
+    let fixture_db = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
+    let missing = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+        .env("HOME", home.path())
+        .args([
+            "--scratchpad-cli",
+            "spellcheck",
+            "--doc",
+            "doc_1",
+            "blk_1",
+            "--json",
+        ])
+        .output()?;
+    assert!(!missing.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&missing.stderr)?["error"]["code"],
+        "not_found"
+    );
+    assert!(!fixture_db.exists());
     let call = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
         let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
             .env("HOME", home.path())
@@ -777,18 +797,23 @@ fn spellchecks_only_supported_saved_blocks_without_opening_the_document() -> any
             .map(str::to_owned)
             .ok_or_else(|| anyhow::anyhow!("missing Block ID"))
     };
-    let fixture = "# Café budget\n\n🧪 zzzxqvword\n\nqqqzzvar = 2\n";
-    let markdown = create("fixture.md", fixture)?;
+    let fixture = format!(
+        "# Café budget\n\n🧪 zzzxqvword\n\nqqqzzvar = 2\n\n>   = plain prose\n\n{}= plain prose\n",
+        "some words ".repeat(30)
+    );
+    let markdown = create("fixture.md", &fixture)?;
     let rust = create(
         "fixture.rs",
         "use std::collections::HashMap;\n\nfn main() {\n    let mut map = HashMap::<String, String>::new();\n    map.insert(String::from(\"zzzxqvword\"), String::new());\n}\n",
     )?;
     let spellcheck = |block| call(&["spellcheck", "--doc", document, block]);
     let checked = spellcheck(&markdown)?;
+    assert!(checked.get("spelling_input").is_none());
     let spelling = &checked["diagnostics"];
     assert_eq!(spelling["kind"], "spellcheck");
     assert_eq!(spelling["enabled"], true);
     assert_eq!(spelling["supported"], true);
+    assert_eq!(spelling["calculation_exclusions_complete"], false);
     let offset = fixture
         .find("zzzxqvword")
         .ok_or_else(|| anyhow::anyhow!("missing spelling fixture"))?;
@@ -813,9 +838,6 @@ fn spellchecks_only_supported_saved_blocks_without_opening_the_document() -> any
     let unsupported = spellcheck(&rust)?;
     assert_eq!(unsupported["diagnostics"]["supported"], false);
     assert_eq!(unsupported["diagnostics"]["results"], serde_json::json!([]));
-    let fixture_db = home
-        .path()
-        .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
     rusqlite::Connection::open(fixture_db)?.execute(
         "INSERT OR REPLACE INTO preferences (key, value) VALUES ('editor.spellcheck', 'false')",
         [],

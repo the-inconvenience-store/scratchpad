@@ -1146,7 +1146,7 @@ impl Store {
     }
 
     pub fn load_preferences(&self) -> Result<BTreeMap<String, String>, StoreError> {
-        let connection = self.connect()?;
+        let connection = self.connect_read_only()?;
         let mut statement =
             connection.prepare("SELECT key, value FROM preferences ORDER BY key")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;

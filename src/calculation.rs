@@ -773,23 +773,30 @@ pub(crate) fn inspect_calculations(
 pub(crate) fn saved_spelling_exclusions(
     body: &str,
     rates: Arc<HashMap<String, f64>>,
-) -> Result<Vec<Range<usize>>, CalculationInspectionError> {
+) -> (Vec<Range<usize>>, bool) {
     let deadline = CalculationDeadline(Instant::now() + Duration::from_millis(750));
     let formulas = formula_lines(body);
     if formulas.is_empty() {
-        return Ok(Vec::new());
+        return (Vec::new(), true);
     }
-    if formulas
-        .iter()
-        .any(|formula| formula.expression.len() > MAX_CLI_FORMULA_BYTES)
-    {
-        return Err(CalculationInspectionError::FormulaTooLong);
-    }
-    let mut context = context_for_formulas(body, &formulas, rates, Some(&deadline));
+    let fits = |formula: &FormulaLine| formula.expression.len() <= MAX_CLI_FORMULA_BYTES;
+    let mut complete = formulas.iter().all(|formula| {
+        (formula.assignment.is_none() && formula.existing_output.is_none()) || fits(formula)
+    });
+    let mut context = context_for_formulas(
+        body,
+        formulas.iter().filter(|formula| fits(formula)),
+        rates,
+        Some(&deadline),
+    );
     let mut outputs = Vec::new();
-    for formula in formulas.iter().filter(|formula| formula.displays_result) {
+    for formula in formulas
+        .iter()
+        .filter(|formula| formula.displays_result && fits(formula))
+    {
         if deadline.should_interrupt() {
-            return Err(CalculationInspectionError::Timeout);
+            complete = false;
+            break;
         }
         if let Some(output) = &formula.existing_output
             && displayed_value(
@@ -807,11 +814,8 @@ pub(crate) fn saved_spelling_exclusions(
         .filter_map(|formula| formula.assignment.as_deref())
         .collect::<Vec<_>>();
     let mut variables = variable_ranges(body, &names, &outputs, Some(&deadline));
-    if deadline.should_interrupt() {
-        return Err(CalculationInspectionError::Timeout);
-    }
     outputs.append(&mut variables);
-    Ok(outputs)
+    (outputs, complete && !deadline.should_interrupt())
 }
 
 fn evaluate_formula(
@@ -918,14 +922,14 @@ fn context_with_assignments(body: &str, rates: Arc<HashMap<String, f64>>) -> Fen
     context_for_formulas(body, &formulas, rates, None)
 }
 
-fn context_for_formulas(
+fn context_for_formulas<'a>(
     body: &str,
-    formulas: &[FormulaLine],
+    formulas: impl IntoIterator<Item = &'a FormulaLine>,
     rates: Arc<HashMap<String, f64>>,
     deadline: Option<&CalculationDeadline>,
 ) -> FendContext {
     let assignments = formulas
-        .iter()
+        .into_iter()
         .filter(|formula| formula.assignment.is_some())
         .collect::<Vec<_>>();
     let mut context = calculator_context(rates);
@@ -1034,9 +1038,9 @@ fn is_calculation_equal(content: &str, offset: usize) -> bool {
 
 fn trim_byte_range(text: &str, range: Range<usize>) -> Range<usize> {
     let slice = &text[range.clone()];
-    let leading = slice.len() - slice.trim_start().len();
-    let trailing = slice.len() - slice.trim_end().len();
-    range.start + leading..range.end.saturating_sub(trailing)
+    let trimmed_start = slice.trim_start();
+    let start = range.start + slice.len() - trimmed_start.len();
+    start..start + trimmed_start.trim_end().len()
 }
 
 fn normalize_expression(expression: &str) -> String {

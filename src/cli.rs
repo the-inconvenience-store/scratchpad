@@ -490,6 +490,7 @@ Usage: sp spellcheck --doc <id> <block> [--json]
 
 Check spelling in saved Plain Text or Markdown using the same preference and system dictionary as the editor.
 Ranges are UTF-8 byte offsets in the saved body. Returns at most 100 findings per Block.
+If calculation exclusions cannot be fully determined, calculation_exclusions_complete is false.
 
 Example: sp spellcheck --doc doc_2 blk_3 --json";
     let usage = match kind {
@@ -515,7 +516,12 @@ Example: sp spellcheck --doc doc_2 blk_3 --json";
                 }),
             _ => None,
         };
-    output_response(execute_command(command, usage), json)
+    let response = execute_command(command, usage);
+    let response = match response.result {
+        DocumentResult::SpellingInput { spelling_input } => spelling_input.check(),
+        _ => response,
+    };
+    output_response(response, json)
 }
 
 fn run_search(args: &[OsString]) -> Result<ExitCode> {
@@ -854,6 +860,9 @@ Example: sp theme set 'Default Dark' --json";
 }
 
 fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
+    if matches!(response.result, DocumentResult::SpellingInput { .. }) {
+        bail!("unexpected internal spelling input");
+    }
     if let DocumentResult::Error { error } = &response.result {
         let mut stderr = io::stderr().lock();
         if json {
@@ -926,6 +935,7 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
                 writeln!(stdout)?;
             }
             DocumentResult::Watch { .. } => bail!("Whiteboard watch requires --ndjson"),
+            DocumentResult::SpellingInput { .. } => bail!("unexpected internal spelling input"),
             DocumentResult::Error { .. } => {}
         }
     }

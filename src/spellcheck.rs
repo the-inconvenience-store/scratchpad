@@ -30,18 +30,42 @@ pub(crate) fn supports_spellcheck(syntax: &str) -> bool {
     matches!(syntax, PLAIN_TEXT_ID | MARKDOWN_ID)
 }
 
+#[derive(Default)]
+pub(crate) struct SpellingExclusions(Vec<Range<usize>>);
+
+impl SpellingExclusions {
+    pub(crate) fn new(mut ranges: Vec<Range<usize>>) -> Self {
+        ranges.sort_unstable_by_key(|range| range.start);
+        ranges.dedup_by(|current, previous| {
+            if current.start > previous.end {
+                return false;
+            }
+            previous.end = previous.end.max(current.end);
+            true
+        });
+        Self(ranges)
+    }
+
+    fn overlaps(&self, range: &Range<usize>) -> bool {
+        let next = self.0.partition_point(|other| other.end <= range.start);
+        self.0
+            .get(next)
+            .is_some_and(|other| other.start < range.end)
+    }
+}
+
 // NSSpellChecker runs on the main thread in both the native app and the CLI.
 pub(crate) fn misspellings<'a>(
     checker: &SpellChecker,
     body: &str,
     offset: usize,
-    excluded: &'a [Range<usize>],
+    excluded: &'a SpellingExclusions,
 ) -> impl Iterator<Item = Range<usize>> + use<'a> {
     checker
         .check(body)
         .into_iter()
         .map(move |range| offset + range.start..offset + range.end)
-        .filter(move |range| !excluded.iter().any(|other| ranges_overlap(range, other)))
+        .filter(move |range| !excluded.overlaps(range))
 }
 
 impl Scratchpad {
@@ -68,16 +92,17 @@ impl Scratchpad {
         // NSSpellChecker must be called from the main thread. This method runs
         // on GPUI's foreground executor after the debounce timer completes.
         let checker = SpellChecker::new();
-        let calculation_ranges = self
-            .calculation_variables
-            .iter()
-            .cloned()
-            .chain(
-                self.calculation_results
-                    .iter()
-                    .map(|result| result.output.clone()),
-            )
-            .collect::<Vec<_>>();
+        let calculation_ranges = SpellingExclusions::new(
+            self.calculation_variables
+                .iter()
+                .cloned()
+                .chain(
+                    self.calculation_results
+                        .iter()
+                        .map(|result| result.output.clone()),
+                )
+                .collect(),
+        );
         let misspellings = self
             .blocks
             .iter()
@@ -117,10 +142,6 @@ impl Scratchpad {
     }
 }
 
-fn ranges_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
-    left.start < right.end && right.start < left.end
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +152,15 @@ mod tests {
         assert!(supports_spellcheck("markdown"));
         assert!(!supports_spellcheck("rust"));
         assert!(!supports_spellcheck("javascript"));
+    }
+
+    #[test]
+    fn overlapping_nested_exclusions_do_not_hide_adjacent_spellings() {
+        let excluded = SpellingExclusions::new(vec![20..32, 21..25, 7..10, 28..40]);
+        assert!(excluded.overlaps(&(26..27)));
+        assert!(excluded.overlaps(&(9..12)));
+        assert!(excluded.overlaps(&(31..41)));
+        assert!(!excluded.overlaps(&(10..20)));
+        assert!(!excluded.overlaps(&(40..45)));
     }
 }
