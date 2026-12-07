@@ -1028,7 +1028,7 @@ impl Workspace {
                     }
                     DocumentCommand::History(command) => match command.prepare() {
                         Ok(request) => store
-                            .revert_whiteboard(request)
+                            .revert_whiteboard(request, None)
                             .map(|(response, _)| response)
                             .map_err(Into::into),
                         Err(message) => Ok(DocumentResponse::error("invalid_input", message)),

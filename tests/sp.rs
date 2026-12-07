@@ -2087,7 +2087,10 @@ fn selective_revert_preserves_unrelated_whiteboard_edits_and_rejects_changed_rec
     )?;
     let edited = apply(
         "edit-source",
-        json!([{"op":"update","id":"el_0","changes":{"label":{"set":"edited source"}}}]),
+        json!([
+            {"op":"update","id":"el_0","changes":{"label":{"set":"edited source"}}},
+            {"op":"reorder","id":"el_1","position":{"after":"el_0"}}
+        ]),
     )?;
     sp(
         &["history", "revert", legacy, "--dry-run"],

@@ -338,8 +338,13 @@ impl ScopeFence {
 pub(crate) struct PublishedBoard {
     pub row: i64,
     pub scene: Scene,
-    pub placements: Vec<RelativePlacement>,
+    pub order: PublishedOrder,
     pub body: String,
+}
+
+pub(crate) enum PublishedOrder {
+    Relative(Vec<RelativePlacement>),
+    Restored(crate::whiteboard_revert::RestoredOrder),
 }
 
 impl ApplyRequest {
@@ -375,6 +380,7 @@ impl ApplyRequest {
 pub(crate) struct AppliedPatch {
     pub references: BTreeMap<String, String>,
     pub placements: Vec<RelativePlacement>,
+    pub order_subjects: Vec<u64>,
 }
 
 impl WhiteboardPatch {
@@ -532,6 +538,10 @@ impl WhiteboardPatch {
                 .into_iter()
                 .filter(|(_, id)| !deleted.contains(id))
                 .map(|(key, id)| (key, format!("el_{id}")))
+                .collect(),
+            order_subjects: placements
+                .iter()
+                .map(|placement| placement.element)
                 .collect(),
             placements: placements
                 .into_iter()

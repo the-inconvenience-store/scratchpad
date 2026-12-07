@@ -108,7 +108,8 @@ impl Element {
             .copied()
     }
 
-    pub(crate) fn content_eq(&self, other: &Self) -> bool {
+    /// Compare persistent content without transient text measurements.
+    pub fn content_eq(&self, other: &Self) -> bool {
         let (ElementKind::Text(left), ElementKind::Text(right)) = (&self.kind, &other.kind) else {
             return self == other;
         };

@@ -2997,8 +2997,22 @@ impl WhiteboardView {
     /// Older snapshots retain the external change until they overlap its edits.
     pub fn publish_external_scene(
         &mut self,
-        mut scene: Scene,
+        scene: Scene,
         placements: &[RelativePlacement],
+        cx: &mut Context<Self>,
+    ) {
+        self.publish_external_scene_projected(
+            scene,
+            |elements| placements.iter().all(|placement| placement.apply(elements)),
+            cx,
+        );
+    }
+
+    /// Project a persisted order into surviving Undo and Redo snapshots.
+    pub fn publish_external_scene_projected(
+        &mut self,
+        mut scene: Scene,
+        project_order: impl Fn(&mut Vec<Element>) -> bool,
         cx: &mut Context<Self>,
     ) {
         let old = self
@@ -3054,10 +3068,7 @@ impl WhiteboardView {
                 snapshot
                     .elements
                     .extend(added.iter().map(|&element| element.clone()));
-                if placements
-                    .iter()
-                    .any(|placement| !placement.apply(&mut snapshot.elements))
-                {
+                if !project_order(&mut snapshot.elements) {
                     retain_from = index + 1;
                     break;
                 }

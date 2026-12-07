@@ -22,7 +22,7 @@ use crate::{
     documents::Document,
     model::{Block, BlockKind},
     search_cli::{SearchHit, SearchOverlay},
-    whiteboard_apply::{ApplyReply, ApplyReport, GuardedApply, PublishedBoard},
+    whiteboard_apply::{ApplyReply, ApplyReport, GuardedApply, PublishedBoard, PublishedOrder},
     whiteboard_revert::{Recovery, RevertReply, RevertReport, RevertRequest},
     whiteboard_watch::{self, Affected, JournalChange, WatchBatch, WatchError},
     workspace::{DocumentResponse, DocumentResult, format_revision, revision_conflict},
@@ -947,7 +947,7 @@ impl Store {
         let mut change_id = None;
         let mut publish = None;
         if !preview && let Some(delta) = affected.take() {
-            let recovery = Recovery::encode(&before, &after, Some(&applied.placements))?;
+            let recovery = Recovery::encode(&before, &after, Some(&applied.order_subjects))?;
             let change = JournalChange {
                 row,
                 affected: delta,
@@ -965,7 +965,7 @@ impl Store {
                 row,
                 scene,
                 body,
-                placements: applied.placements,
+                order: PublishedOrder::Relative(applied.placements),
             });
             affected = Some(change.affected);
         }
@@ -1018,20 +1018,20 @@ impl Store {
         ))
     }
 
-    pub(crate) fn whiteboard_revert_document(
+    pub(crate) fn whiteboard_revert_target(
         &self,
         change: i64,
-    ) -> Result<Option<i64>, StoreError> {
+    ) -> Result<Option<(i64, i64)>, StoreError> {
         Ok(self
             .connect_read_only()?
             .query_row(
-                "SELECT di.id FROM whiteboard_change_log entry
+                "SELECT b.id, di.id FROM whiteboard_change_log entry
              JOIN block_identities bi ON bi.public_id = entry.board
              JOIN blocks b ON b.id = bi.block_id
              JOIN document_identities di ON di.document_id = b.document_id
              WHERE entry.sequence = ?1",
                 [change],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?)
     }
@@ -1049,6 +1049,7 @@ impl Store {
     pub(crate) fn revert_whiteboard(
         &self,
         request: RevertRequest<'_>,
+        live_preview: Option<(i64, &Scene)>,
     ) -> Result<(DocumentResponse, Option<PublishedBoard>), StoreError> {
         let preview = request.key.is_none();
         let mut cache = (!preview).then(|| {
@@ -1110,10 +1111,20 @@ impl Store {
                 None,
             ));
         };
-        let (mut scene, before) = load_whiteboard_candidate(&transaction, row, &metadata)?;
+        let (mut scene, before) = if let Some((live_row, live_scene)) = live_preview
+            && preview
+            && live_row == row
+        {
+            (
+                live_scene.clone(),
+                live_scene.elements.iter().cloned().map(Arc::new).collect(),
+            )
+        } else {
+            load_whiteboard_candidate(&transaction, row, &metadata)?
+        };
         let inverse: Recovery = serde_json::from_str(&recovery)?;
-        let placements = match inverse.reverse(&mut scene) {
-            Ok(placements) => placements,
+        let order = match inverse.reverse(&mut scene) {
+            Ok(order) => order,
             Err(message) => {
                 return Ok((
                     revision_conflict(document, Some(format!("blk_{board}")), revision, &message),
@@ -1141,7 +1152,7 @@ impl Store {
         let affected = if preview {
             delta
         } else {
-            let recovery = Recovery::encode(&before, &after, Some(&placements))?;
+            let recovery = Recovery::encode(&before, &after, Some(&order.subjects()))?;
             let change = JournalChange {
                 row,
                 affected: delta,
@@ -1158,7 +1169,7 @@ impl Store {
                 row,
                 body: serde_json::to_string(&scene)?,
                 scene,
-                placements,
+                order: PublishedOrder::Restored(order),
             });
             change.affected
         };

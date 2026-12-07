@@ -39,7 +39,7 @@ use crate::{
     model::{Block, BlockKind, BlockLayout},
     store::StoreError,
     whiteboard_apply::ScopeFence,
-    whiteboard_apply::{ApplyRequest, PublishedBoard},
+    whiteboard_apply::{ApplyRequest, PublishedBoard, PublishedOrder},
     whiteboard_revert::HistoryRequest,
     workspace::DocumentResponse,
 };
@@ -745,29 +745,43 @@ impl Scratchpad {
             Ok(request) => request,
             Err(message) => return DocumentResponse::error("invalid_input", message),
         };
-        if request.key.is_some() {
-            match self.store.whiteboard_revert_receipt(&request) {
-                Ok(Some(receipt)) => return receipt,
-                Err(error) => {
-                    return DocumentResponse::error("workspace_error", format!("{error:#}"));
-                }
-                Ok(None) => {}
-            }
-            match self.store.whiteboard_revert_document(request.change) {
-                Ok(Some(document)) => {
-                    if let Some(error) =
-                        self.settle_content_read(|active| active == document, window, cx)
-                    {
-                        return error;
-                    }
-                }
-                Err(error) => {
-                    return DocumentResponse::error("workspace_error", format!("{error:#}"));
-                }
-                Ok(None) => {}
-            }
+        match self.store.whiteboard_revert_receipt(&request) {
+            Ok(Some(receipt)) => return receipt,
+            Err(error) => return DocumentResponse::error("workspace_error", format!("{error:#}")),
+            Ok(None) => {}
         }
-        let result = self.store.revert_whiteboard(request);
+        let target = match self.store.whiteboard_revert_target(request.change) {
+            Ok(target) => target,
+            Err(error) => return DocumentResponse::error("workspace_error", format!("{error:#}")),
+        };
+        if request.key.is_some()
+            && let Some((_, document)) = target
+            && let Some(error) = self.settle_content_read(|active| active == document, window, cx)
+        {
+            return error;
+        }
+        let live = if request.key.is_none() {
+            target.and_then(|(row, _)| {
+                self.blocks
+                    .iter()
+                    .zip(&self.whiteboards)
+                    .find_map(|(block, board)| {
+                        (block.id == Some(row)).then_some(board.as_ref()).flatten()
+                    })
+                    .map(|board| (row, board.read(cx)))
+            })
+        } else {
+            None
+        };
+        if live.is_some_and(|(_, board)| board.has_pending_content_change()) {
+            return DocumentResponse::error(
+                "busy",
+                "finish the current Whiteboard edit before previewing the inverse",
+            );
+        }
+        let result = self
+            .store
+            .revert_whiteboard(request, live.map(|(row, board)| (row, board.scene())));
         self.publish_whiteboard_transaction(result, cx)
     }
 
@@ -783,14 +797,22 @@ impl Scratchpad {
                     row,
                     scene,
                     body,
-                    placements,
+                    order,
                 }),
             )) => {
                 if let Some(index) = self.blocks.iter().position(|block| block.id == Some(row)) {
                     self.blocks[index].body = body;
                     if let Some(board) = &self.whiteboards[index] {
-                        board.update(cx, |board, cx| {
-                            board.publish_external_scene(scene, &placements, cx)
+                        board.update(cx, |board, cx| match order {
+                            PublishedOrder::Relative(placements) => {
+                                board.publish_external_scene(scene, &placements, cx)
+                            }
+                            PublishedOrder::Restored(order) => board
+                                .publish_external_scene_projected(
+                                    scene,
+                                    |elements| order.project(elements),
+                                    cx,
+                                ),
                         });
                     }
                     self.refresh_whiteboard_thumbnails(cx);
