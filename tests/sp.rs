@@ -1430,6 +1430,198 @@ fn suggestion_submission_requires_a_running_authorized_workspace() -> anyhow::Re
 }
 
 #[test]
+fn portable_document_preserves_image_pixels_without_the_source_profile() -> anyhow::Result<()> {
+    use serde_json::Value;
+    let directory = tempfile::tempdir()?;
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let run = |home: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home)
+            .current_dir(directory.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()
+    };
+    let sp = |home: &std::path::Path, args: &[&str]| -> anyhow::Result<Value> {
+        let output = run(home, args)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let value = |result: &Value, path: &str| {
+        result
+            .pointer(path)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("missing {path}"))
+    };
+    let home = source.path();
+    let doc = value(
+        &sp(
+            home,
+            &[
+                "doc",
+                "create",
+                "--title",
+                "Images",
+                "--idempotency-key",
+                "document",
+            ],
+        )?,
+        "/document/id",
+    )?;
+    let board = value(
+        &sp(
+            home,
+            &[
+                "block",
+                "create",
+                "--kind",
+                "whiteboard",
+                "--doc",
+                &doc,
+                "--idempotency-key",
+                "whiteboard",
+            ],
+        )?,
+        "/block",
+    )?;
+    let image = directory.path().join("explicit.png");
+    let filename = image
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 fixture path"))?;
+    let pixels = image::RgbaImage::from_pixel(8, 8, image::Rgba([53, 214, 112, 255]));
+    pixels.save(&image)?;
+    let revision = |home: &std::path::Path, doc, board| {
+        value(
+            &sp(home, &["whiteboard", "overview", "--doc", doc, board])?,
+            "/whiteboard/revision",
+        )
+    };
+    let initial = revision(home, &doc, &board)?;
+    let applied = sp(
+        home,
+        &[
+            "whiteboard",
+            "asset",
+            "import",
+            "--doc",
+            &doc,
+            &board,
+            "--file",
+            filename,
+            "--at",
+            "40,30",
+            "--if-revision",
+            &initial,
+            "--idempotency-key",
+            "asset",
+        ],
+    )?;
+    assert_eq!(applied["apply"]["references"]["image"], "el_0");
+    let render =
+        |home: &std::path::Path, doc, board, filename| -> anyhow::Result<image::RgbaImage> {
+            let rev = revision(home, doc, board)?;
+            let receipt = sp(
+                home,
+                &[
+                    "whiteboard",
+                    "render",
+                    "--doc",
+                    doc,
+                    board,
+                    "--at",
+                    &rev,
+                    "--bounds",
+                    "0,0,120,90",
+                    "--output",
+                    filename,
+                ],
+            )?;
+            let zoom = receipt["render"]["pixels_per_world_unit"]
+                .as_f64()
+                .ok_or_else(|| anyhow::anyhow!("missing render scale"))?;
+            let bitmap = image::open(directory.path().join(filename))?.into_rgba8();
+            assert_eq!(
+                bitmap.get_pixel((44. * zoom) as u32, (34. * zoom) as u32),
+                &image::Rgba([53, 214, 112, 255])
+            );
+            Ok(bitmap)
+        };
+    let before = render(home, &doc, &board, "before.png")?;
+    let export = sp(
+        home,
+        &["doc", "export", &doc, "--output", "project.scratchpad"],
+    )?;
+    assert_eq!(export["export"]["assets"], 1);
+    let mut broken: Value = serde_json::from_reader(std::fs::File::open(
+        directory.path().join("project.scratchpad"),
+    )?)?;
+    broken["blocks"][0]["scene"]["elements"][0]["kind"]["image"]["src"] =
+        "/unmanaged/image.png".into();
+    std::fs::write(
+        directory.path().join("incomplete.scratchpad"),
+        serde_json::to_vec(&broken)?,
+    )?;
+    source.close()?;
+    std::fs::remove_file(image)?;
+    let home = target.path();
+    let imported = sp(
+        home,
+        &[
+            "doc",
+            "import",
+            "--file",
+            "project.scratchpad",
+            "--idempotency-key",
+            "incoming",
+        ],
+    )?;
+    assert_eq!(
+        sp(
+            home,
+            &[
+                "doc",
+                "import",
+                "--file",
+                "project.scratchpad",
+                "--idempotency-key",
+                "incoming"
+            ]
+        )?,
+        imported
+    );
+    let doc = value(&imported, "/document/id")?;
+    let board = value(
+        &sp(home, &["block", "list", "--doc", &doc])?,
+        "/blocks/0/id",
+    )?;
+    assert_eq!(render(home, &doc, &board, "after.png")?, before);
+    let baseline = sp(home, &["doc", "list"])?;
+    let rejected = run(
+        home,
+        &[
+            "doc",
+            "import",
+            "--file",
+            "incomplete.scratchpad",
+            "--idempotency-key",
+            "missing",
+        ],
+    )?;
+    assert!(!rejected.status.success());
+    let error: Value = serde_json::from_slice(&rejected.stderr)?;
+    assert_eq!(error["error"]["code"], "invalid_input");
+    assert_eq!(sp(home, &["doc", "list"])?, baseline);
+    Ok(())
+}
+
+#[test]
 fn whiteboard_template_placement_gives_each_copy_its_own_native_anchors() -> anyhow::Result<()> {
     use serde_json::Value;
     let home = tempfile::tempdir()?;

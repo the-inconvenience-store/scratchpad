@@ -13,6 +13,7 @@ use crate::{
     block_structure::{BlockCatalog, BlockMoveReceipts, BlockSplit},
     cli::capture_help,
     collaboration::SuggestionReceipt,
+    portable::{Bundle, ExportReceipt},
     whiteboard_apply::{ApplyReply, Diagram, TextEditPatch, WhiteboardPatch},
     whiteboard_digest::WhiteboardDigest,
     whiteboard_revert::RevertReply,
@@ -86,6 +87,8 @@ commands! {
     "doc list": Read, Json, "sp doc list --json";
     "doc get": Read, Json, "sp doc get doc_2 --json";
     "doc create": Write, Json, "sp doc create --title Draft --idempotency-key draft-create --json";
+    "doc import": Write, Json, "sp doc import --file project.scratchpad --idempotency-key restore-01 --json";
+    "doc export": File, Json, "sp doc export doc_2 --output project.scratchpad --json" => ExportReceipt;
     "doc rename": Write, Json, "sp doc rename doc_2 --title Draft --json";
     "doc open": Tab, Json, "sp doc open doc_2 --json";
     "doc close": Tab, Json, "sp doc close doc_2 --json";
@@ -104,6 +107,7 @@ commands! {
     "whiteboard diagram import": Write, Json, "sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --file flow.json --dry-run --json" => ApplyReply;
     "whiteboard template list": Read, Json, "sp whiteboard template list --json" => TemplateCatalog;
     "whiteboard template place": Write, Json, "sp whiteboard template place \"$template\" --doc doc_2 blk_1 --at 80,90 --if-revision rev_2_5 --idempotency-key copy-01 --json" => ApplyReply;
+    "whiteboard asset import": Write, Json, "sp whiteboard asset import --doc doc_2 blk_1 --file image.png --at 40,30 --if-revision rev_2_5 --idempotency-key image-01 --json" => ApplyReply;
     "whiteboard suggest": Approval, Json, "sp whiteboard suggest --session \"$session\" --title 'Connect source to sink' --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --idempotency-key review-01 --json" => SuggestionReceipt;
     "whiteboard render": File, Json, "sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,540 --output review.png --json";
     "whiteboard session request": Approval, Json, "sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --agent 'Diagram reviewer' --mode suggest --minutes 30 --json";
@@ -236,6 +240,7 @@ impl Command {
         if matches!(
             self.path,
             "block update"
+                | "doc import"
                 | "whiteboard apply"
                 | "whiteboard edit"
                 | "whiteboard suggest"
@@ -324,6 +329,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                         if matches!(
                             command.path,
                             "block update"
+                                | "doc import"
                                 | "whiteboard apply"
                                 | "whiteboard edit"
                                 | "whiteboard suggest"
@@ -346,6 +352,9 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                     );
                     body.insert("description".to_owned(), "Exact UTF-8 body passed to --stdin or --file (not a JSON document); limited to 1 MiB; U+2063 is reserved.".into());
                     Some(("request", body))
+                }
+                Some("request") if command.path == "doc import" => {
+                    Some(("request", schema_for!(Bundle)))
                 }
                 Some("request")
                     if matches!(command.path, "whiteboard apply" | "whiteboard suggest") =>

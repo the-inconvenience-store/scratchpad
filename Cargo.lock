@@ -6090,6 +6090,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "axuielement",
+ "base64",
  "betlang",
  "chrono",
  "core-foundation 0.10.0",

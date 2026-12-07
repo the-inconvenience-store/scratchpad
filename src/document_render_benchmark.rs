@@ -18,6 +18,7 @@ mod keybind_cli;
 mod keybinds;
 mod language;
 mod model;
+mod portable;
 mod preferences_cli;
 mod search_cli;
 mod settings;

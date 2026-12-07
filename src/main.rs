@@ -15,6 +15,7 @@ mod keybind_cli;
 mod keybinds;
 mod language;
 mod model;
+mod portable;
 mod preferences_cli;
 mod search_cli;
 mod settings;
@@ -200,6 +201,16 @@ fn run_app() -> Result<()> {
                                     format!("{error:#}"),
                                 ),
                             }
+                        }
+                        DocumentCommand::Export(command) => {
+                            if let Ok(Some(error)) = document_view.update_in(cx, |this,window,cx| this.settle_content_read(|active|command.reads_document(active),window,cx)) {
+                                let _ = reply.send(error);
+                                continue;
+                            }
+                            let store = query_store.clone();
+                            cx.background_executor().spawn(async move {
+                                command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("export_error",format!("{error:#}")))
+                            }).await
                         }
                         DocumentCommand::Tab(command) => document_view
                             .update_in(cx, |this, window, cx| this.execute_document_tab(command, window, cx))

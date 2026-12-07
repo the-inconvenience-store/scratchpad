@@ -21,6 +21,7 @@ use crate::{
     diagnostics_cli::DiagnosticsKind,
     keybind_cli::KeybindingRequest,
     language::{detect_syntax, syntax_for_path},
+    portable::{ASSET_LIMIT, BUNDLE_LIMIT, Bundle, ExportCommand, ImportAsset, read_limited},
     preferences_cli::PreferenceRequest,
     search_cli::parse_search,
     theme_preferences::ThemeRequest,
@@ -235,6 +236,11 @@ fn run_documents(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     {
         return run_document_deletion(rest, help);
     }
+    if let [command, ..] = args
+        && matches!(command.to_str(), Some("import" | "export"))
+    {
+        return run_portable_document(args, help);
+    }
     const USAGE: &str = "\
 Usage: sp doc list [--json]
        sp doc get <id> [--json]
@@ -243,6 +249,8 @@ Usage: sp doc list [--json]
        sp doc open <id> [--json]
        sp doc close <id> [--json]
        sp doc delete --help
+       sp doc import --help
+       sp doc export --help
 
 Create leaves the document closed; repeat the same key to recover its receipt.
 Open selects the document tab. Close keeps the document and all its Blocks.
@@ -289,6 +297,162 @@ Example: sp doc open doc_2 --json";
         )
     };
     output_response(execute_command(command, USAGE), json)
+}
+
+fn run_portable_document(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp doc export <id> --output <new-file> [--json]
+       sp doc import --file <bundle> --idempotency-key <key> [--json]
+
+Export a committed version 1 document bundle with managed Whiteboard images.
+Import creates a closed document with new document and Block IDs. Links back
+to that document stay live; cards linking outside it keep their labels but
+not their links. Bundles are limited to 6 MiB and never overwrite output
+files. Retry import with the same key and bundle after an unknown outcome.
+Use - to read an import from stdin. See sp docs doc import --schema.
+
+Example: sp doc export doc_2 --output project.scratchpad --json";
+    if matches!(args,[_,flag] if flag=="--help" || flag=="-h") {
+        writeln!(help, "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (args, json) = match args.split_last() {
+        Some((flag, rest)) if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let response = match args {
+        [action, id, flag, path] if action == "export" && flag == "--output" => {
+            let response = execute_command(
+                id.to_str().map(|document| {
+                    DocumentCommand::Export(ExportCommand::ExportPortableDocument {
+                        document: document.to_owned(),
+                    })
+                }),
+                USAGE,
+            );
+            match response.result {
+                DocumentResult::PortableBundle {
+                    document,
+                    revision,
+                    bundle,
+                } => match bundle.export_to(document, revision, Path::new(path)) {
+                    Ok(receipt) => DocumentResponse::new(DocumentResult::PortableExported(receipt)),
+                    Err(error) => DocumentResponse::error("export_error", format!("{error:#}")),
+                },
+                _ => response,
+            }
+        }
+        [action, flag, file, idem, key]
+            if action == "import" && flag == "--file" && idem == "--idempotency-key" =>
+        {
+            let parse = || -> Result<Bundle> {
+                let bytes = if file == "-" {
+                    read_limited(io::stdin().lock(), BUNDLE_LIMIT)?
+                } else {
+                    read_limited(fs::File::open(file)?, BUNDLE_LIMIT)?
+                };
+                serde_json::from_slice(&bytes).context("invalid portable document JSON")
+            };
+            match parse() {
+                Ok(bundle) => execute_command(
+                    key.to_str().map(|key| {
+                        DocumentCommand::Write(DocumentWrite::ImportPortableDocument {
+                            key: key.to_owned(),
+                            bundle,
+                        })
+                    }),
+                    USAGE,
+                ),
+                Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
+            }
+        }
+        _ => DocumentResponse::error("invalid_input", USAGE),
+    };
+    output_response(response, json)
+}
+
+fn run_whiteboard_asset(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    const USAGE:&str = "\
+Usage: sp whiteboard asset import --doc <id> <board> --file <image> --at <x,y> --if-revision <revision> --idempotency-key <key> [--json]
+
+Import explicit raster image bytes as a managed PNG in the Whiteboard.
+Use - for stdin. Image input is limited to 3 MiB and 12 megapixels. The
+image keeps its aspect ratio, with the longest side at most 512 world units.
+Set --at to the image's top left. The receipt identifies the image element.
+Read the current revision with sp whiteboard overview; retry an unknown
+outcome with the same file, position, revision, and key.
+
+Example: sp whiteboard asset import --doc doc_2 blk_1 --file image.png --at 40,30 --if-revision rev_2_5 --idempotency-key image-01 --json";
+    if args.is_empty() || matches!(args,[flag] | [_,flag] if flag=="--help" || flag=="-h") {
+        writeln!(help, "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (args, json) = match args.split_last() {
+        Some((flag, rest)) if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let parse = || -> Result<Option<DocumentCommand>> {
+        let [
+            action,
+            doc,
+            document,
+            board,
+            flag,
+            file,
+            at,
+            point,
+            rev,
+            revision,
+            idem,
+            key,
+        ] = args
+        else {
+            return Ok(None);
+        };
+        if action != "import"
+            || doc != "--doc"
+            || flag != "--file"
+            || at != "--at"
+            || rev != "--if-revision"
+            || idem != "--idempotency-key"
+        {
+            return Ok(None);
+        }
+        let (Some(document), Some(board), Some(revision), Some(key), Some((x, y))) = (
+            document.to_str(),
+            board.to_str(),
+            revision.to_str(),
+            key.to_str(),
+            point.to_str().and_then(|point| point.split_once(',')),
+        ) else {
+            return Ok(None);
+        };
+        let position = [x.parse::<f32>()?, y.parse::<f32>()?];
+        anyhow::ensure!(
+            position.into_iter().all(f32::is_finite),
+            "use finite world coordinates"
+        );
+        let bytes = if file == "-" {
+            read_limited(io::stdin().lock(), ASSET_LIMIT)?
+        } else {
+            read_limited(fs::File::open(file)?, ASSET_LIMIT)?
+        };
+        Ok(Some(DocumentCommand::Apply(
+            ApplyCommand::ImportWhiteboardAsset(ImportAsset {
+                document: document.to_owned(),
+                board: board.to_owned(),
+                revision: revision.to_owned(),
+                key: key.to_owned(),
+                at: position,
+                bytes: ImportAsset::encode(&bytes),
+            }),
+        )))
+    };
+    let response = match parse() {
+        Ok(command) => execute_command(command, USAGE),
+        Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
+    };
+    output_response(response, json)
 }
 
 fn run_document_deletion(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
@@ -810,6 +974,11 @@ fn run_whiteboards(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> 
     {
         return run_whiteboard_templates(rest, help);
     }
+    if let [asset, rest @ ..] = args
+        && asset == "asset"
+    {
+        return run_whiteboard_asset(rest, help);
+    }
     const USAGE: &str = "\
 Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--session <token>] [--json]
@@ -818,6 +987,7 @@ Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
        sp whiteboard edit --help
        sp whiteboard diagram import --help
        sp whiteboard template --help
+       sp whiteboard asset import --help
        sp whiteboard suggest --help
        sp whiteboard render --help
        sp whiteboard watch --help
@@ -1771,6 +1941,11 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
                     )?;
                 }
             }
+            DocumentResult::PortableExported(receipt) => {
+                serde_json::to_writer_pretty(&mut stdout, &receipt)?;
+                writeln!(stdout)?;
+            }
+            DocumentResult::PortableBundle { .. } => bail!("unexpected internal export payload"),
             DocumentResult::Whiteboard { whiteboard } => {
                 serde_json::to_writer_pretty(&mut stdout, &whiteboard)?;
                 writeln!(stdout)?;

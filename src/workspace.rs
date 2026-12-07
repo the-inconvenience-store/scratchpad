@@ -26,6 +26,7 @@ use crate::{
     diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest, SpellingInput},
     documents::Document,
     keybind_cli::{self, KeybindingReport, KeybindingRequest},
+    portable::{Bundle, ExportCommand, ExportReceipt},
     preferences_cli::{PreferenceReport, PreferenceRequest},
     search_cli::{SearchHit, SearchRequest},
     store::{
@@ -61,6 +62,7 @@ pub(crate) enum DocumentQuery {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum DocumentWrite {
     Create { key: String, title: Option<String> },
+    ImportPortableDocument { key: String, bundle: Bundle },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -382,6 +384,7 @@ pub(crate) fn parse_id(value: &str, prefix: &str) -> Option<i64> {
 pub(crate) enum DocumentCommand {
     Read(DocumentQuery),
     Write(DocumentWrite),
+    Export(ExportCommand),
     TextBlock(TextBlockCommand),
     BlockStructure(BlockStructureCommand),
     Tab(DocumentTab),
@@ -656,6 +659,12 @@ pub(crate) enum DocumentResult {
         whiteboard: WhiteboardReport,
     },
     WhiteboardTemplates(TemplateCatalog),
+    PortableBundle {
+        document: String,
+        revision: String,
+        bundle: Bundle,
+    },
+    PortableExported(ExportReceipt),
     WhiteboardRenderReady {
         render_ready: WhiteboardRenderReady,
     },
@@ -845,11 +854,15 @@ impl DocumentQuery {
 
 impl DocumentWrite {
     fn normalize(self) -> std::result::Result<Self, &'static str> {
-        let Self::Create { key, mut title } = self;
+        let mut write = self;
+        let (key, title) = match &mut write {
+            Self::Create { key, title } => (key, title.as_mut()),
+            Self::ImportPortableDocument { key, .. } => (key, None),
+        };
         if key.trim().is_empty() || key.len() > 128 {
             return Err("provide a nonempty idempotency key of at most 128 bytes");
         }
-        if let Some(title) = &mut title {
+        if let Some(title) = title {
             let trimmed = title.trim();
             if trimmed.is_empty() || trimmed.len() > 512 {
                 return Err("provide a nonempty title of at most 512 bytes");
@@ -858,15 +871,29 @@ impl DocumentWrite {
                 *title = trimmed.to_owned();
             }
         }
-        Ok(Self::Create { key, title })
+        Ok(write)
     }
 
     pub fn execute(self, store: &Store) -> Result<(DocumentResponse, Option<Document>)> {
-        let Self::Create { key, title } = match self.normalize() {
+        let write = match self.normalize() {
             Ok(write) => write,
             Err(message) => return Ok((DocumentResponse::error("invalid_input", message), None)),
         };
-        let (summary, new_document) = match store.create_document_for_cli(&key, title.as_deref()) {
+        let creation = match write {
+            Self::Create { key, title } => store
+                .create_document_for_cli(&key, title.as_deref())
+                .map_err(Into::into),
+            Self::ImportPortableDocument { key, bundle } => {
+                if let Err(error) = bundle.validate() {
+                    return Ok((
+                        DocumentResponse::error("invalid_input", format!("{error:#}")),
+                        None,
+                    ));
+                }
+                store.import_portable_document(&key, bundle)
+            }
+        };
+        let (summary, new_document) = match creation {
             Ok(DocumentCreation::New(document)) => {
                 (DocumentSummary::new(&document, None), Some(document))
             }
@@ -879,7 +906,12 @@ impl DocumentWrite {
                 },
                 None,
             ),
-            Err(StoreError::IdempotencyMismatch) => {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<StoreError>(),
+                    Some(StoreError::IdempotencyMismatch)
+                ) =>
+            {
                 return Ok((
                     DocumentResponse::error(
                         "idempotency_mismatch",
@@ -888,7 +920,7 @@ impl DocumentWrite {
                     None,
                 ));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
         Ok((
             DocumentResponse::new(DocumentResult::One { document: summary }),
@@ -994,6 +1026,7 @@ impl Workspace {
                     DocumentCommand::Deletion(DocumentDeletion::PreviewDocumentDeletion { .. })
                         | DocumentCommand::Watch(_)
                         | DocumentCommand::Journal(_)
+                        | DocumentCommand::Export(_)
                         | DocumentCommand::Diagnostics(DiagnosticsRequest::SpellcheckBlock { .. })
                         | DocumentCommand::Whiteboard(
                             WhiteboardRequest::WhiteboardRender { .. }
@@ -1024,6 +1057,7 @@ impl Workspace {
                 };
                 match command {
                     DocumentCommand::Read(query) => query.resolve_stored(&store),
+                    DocumentCommand::Export(command) => command.execute(&store),
                     DocumentCommand::Write(write) => {
                         write.execute(&store).map(|(response, _)| response)
                     }

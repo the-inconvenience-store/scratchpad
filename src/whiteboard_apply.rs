@@ -329,13 +329,14 @@ pub(crate) struct ApplyRequest {
 pub(crate) enum ApplyCommand {
     ApplyWhiteboard(ApplyRequest),
     PlaceWhiteboardTemplate(crate::whiteboard_templates::PlaceTemplate),
+    ImportWhiteboardAsset(crate::portable::ImportAsset),
 }
 
 impl ApplyCommand {
     pub(crate) fn is_write(&self) -> bool {
         match self {
             Self::ApplyWhiteboard(request) => request.key.is_some(),
-            Self::PlaceWhiteboardTemplate(_) => true,
+            Self::PlaceWhiteboardTemplate(_) | Self::ImportWhiteboardAsset(_) => true,
         }
     }
 
@@ -343,6 +344,7 @@ impl ApplyCommand {
         match self {
             Self::ApplyWhiteboard(request) => request.prepare(),
             Self::PlaceWhiteboardTemplate(request) => request.prepare(),
+            Self::ImportWhiteboardAsset(request) => request.prepare(),
         }
     }
 }
@@ -351,6 +353,7 @@ impl ApplyCommand {
 pub(crate) enum BoardPlan<'a> {
     Patch(&'a WhiteboardPatch),
     Template(crate::whiteboard_templates::TemplatePlan),
+    Asset(crate::portable::AssetPlan<'a>),
 }
 
 pub(crate) struct GuardedApply<'a> {

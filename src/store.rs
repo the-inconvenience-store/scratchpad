@@ -457,6 +457,12 @@ impl Store {
                 digest BLOB NOT NULL,
                 response_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS portable_import_receipts (
+                request_key TEXT PRIMARY KEY NOT NULL,
+                digest BLOB NOT NULL,
+                public_id INTEGER NOT NULL,
+                title TEXT NOT NULL
+            );
             ",
         )?;
         connection.execute_batch(whiteboard_watch::SCHEMA)?;
@@ -1248,6 +1254,74 @@ impl Store {
         }))
     }
 
+    pub(crate) fn portable_document_snapshot(
+        &self,
+        id: i64,
+    ) -> Result<Option<crate::portable::PortableSnapshot>, StoreError> {
+        let mut connection = self.connect_read_only()?;
+        let snapshot = connection.transaction()?;
+        let row = snapshot
+            .query_row(
+                "SELECT d.id,d.title,v.revision FROM documents d
+             JOIN document_identities i ON i.document_id=d.id
+             JOIN document_content_versions v ON v.document_id=d.id WHERE i.id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((owner, title, revision)) = row else {
+            return Ok(None);
+        };
+        let blocks = Self::read_blocks(&snapshot, &mut WhiteboardElementCache::default(), owner)?;
+        Ok(Some(crate::portable::PortableSnapshot {
+            owner,
+            title,
+            revision: format_revision(id, revision),
+            blocks,
+        }))
+    }
+
+    pub(crate) fn import_portable_document(
+        &self,
+        key: &str,
+        bundle: crate::portable::Bundle,
+    ) -> anyhow::Result<DocumentCreation> {
+        let digest = bundle.fingerprint()?;
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = transaction.query_row(
+            "SELECT digest=?2,public_id,title FROM portable_import_receipts WHERE request_key=?1",
+            params![key,&digest[..]],|row|Ok((row.get::<_,bool>(0)?,row.get(1)?,row.get(2)?)),
+        ).optional()?;
+        if let Some((same, public_id, title)) = previous {
+            if !same {
+                return Err(StoreError::IdempotencyMismatch.into());
+            }
+            return Ok(DocumentCreation::Replayed { public_id, title });
+        }
+        let paths = bundle.stage(&self.whiteboard_assets_path())?;
+        let document = insert_document(&transaction, bundle.title.clone(), None, false)?;
+        let blocks = bundle.into_blocks(document.id, &paths)?;
+        let cache = WhiteboardBlockCache::default();
+        let mut pending = PendingWhiteboards::default();
+        for (position, block) in blocks.iter().enumerate() {
+            insert_block(
+                &transaction,
+                document.id,
+                position,
+                block,
+                &cache,
+                &mut pending,
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO portable_import_receipts(request_key,digest,public_id,title) VALUES (?1,?2,?3,?4)",
+            params![key,&digest[..],document.public_id,document.title],
+        )?;
+        transaction.commit()?;
+        Ok(DocumentCreation::New(document))
+    }
+
     pub(crate) fn whiteboard_template_catalog(
         &self,
         before: Option<i64>,
@@ -1384,6 +1458,17 @@ impl Store {
                 Ok(applied) => (applied, None),
                 Err((code, message)) => return Ok((DocumentResponse::error(code, message), None)),
             },
+            BoardPlan::Asset(plan) => {
+                match plan.apply(&mut scene, &self.whiteboard_assets_path()) {
+                    Ok(applied) => (applied, None),
+                    Err(error) => {
+                        return Ok((
+                            DocumentResponse::error("invalid_asset", format!("{error:#}")),
+                            None,
+                        ));
+                    }
+                }
+            }
         };
         let after = scene
             .elements

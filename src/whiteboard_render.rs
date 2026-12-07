@@ -322,7 +322,7 @@ fn decode_raster(file: File, remaining_pixels: u64) -> Result<DynamicImage> {
     Ok(image)
 }
 
-fn decode_svg(file: File, remaining_pixels: u64) -> Result<DynamicImage> {
+pub(crate) fn decode_svg(file: File, remaining_pixels: u64) -> Result<DynamicImage> {
     let mut text = String::new();
     file.take(MAX_ASSET_BYTES + 1).read_to_string(&mut text)?;
     anyhow::ensure!(
