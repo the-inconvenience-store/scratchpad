@@ -23,7 +23,8 @@ use crate::{
     model::{Block, BlockKind},
     search_cli::{SearchHit, SearchOverlay},
     whiteboard_apply::{ApplyReply, ApplyReport, GuardedApply, PublishedBoard},
-    whiteboard_watch::{self, Affected, WatchBatch, WatchError},
+    whiteboard_revert::{Recovery, RevertReply, RevertReport, RevertRequest},
+    whiteboard_watch::{self, Affected, JournalChange, WatchBatch, WatchError},
     workspace::{DocumentResponse, DocumentResult, format_revision, revision_conflict},
 };
 
@@ -139,17 +140,27 @@ type WhiteboardBlockCache = HashMap<i64, Vec<Arc<Element>>>;
 #[derive(Default)]
 struct PendingWhiteboards {
     cache: HashMap<i64, Option<Vec<Arc<Element>>>>,
-    changed: Vec<(i64, Affected)>,
+    changed: Vec<JournalChange>,
 }
 
 impl PendingWhiteboards {
-    fn track(&mut self, row: i64, before: &[Arc<Element>], after: Option<Vec<Arc<Element>>>) {
+    fn track(
+        &mut self,
+        row: i64,
+        before: &[Arc<Element>],
+        after: Option<Vec<Arc<Element>>>,
+    ) -> Result<(), StoreError> {
         if let Some(after) = &after
             && let Some(affected) = Affected::between(before, after)
         {
-            self.changed.push((row, affected));
+            self.changed.push(JournalChange {
+                row,
+                affected,
+                recovery: Recovery::encode(before, after, None)?,
+            });
         }
         self.cache.insert(row, after);
+        Ok(())
     }
 }
 
@@ -890,20 +901,7 @@ impl Store {
                 None,
             ));
         }
-        let mut scene: Scene = serde_json::from_str(&metadata)?;
-        let stored = read_scene_elements(&transaction, row, Arc::new)?;
-        let before = if stored.is_empty() {
-            std::mem::take(&mut scene.elements)
-                .into_iter()
-                .map(Arc::new)
-                .collect::<Vec<_>>()
-        } else {
-            stored
-        };
-        scene.elements = before
-            .iter()
-            .map(|element| element.as_ref().clone())
-            .collect();
+        let (mut scene, before) = load_whiteboard_candidate(&transaction, row, &metadata)?;
         if let Some(scope) = &request.scope
             && !request.patch.targets_fit(&scene, scope)
         {
@@ -949,31 +947,19 @@ impl Store {
         let mut change_id = None;
         let mut publish = None;
         if !preview && let Some(delta) = affected.take() {
-            let elements = std::mem::take(&mut scene.elements);
-            let metadata = serde_json::to_string(&scene)?;
-            scene.elements = elements;
-            transaction.execute(
-                "UPDATE blocks SET body = ?2, updated_at = unixepoch() WHERE id = ?1",
-                params![row, metadata],
-            )?;
-            // Reuse the exact GUI persistence path for element records.
-            sync_whiteboard_elements(&transaction, row, Some(&scene), None)?;
-            transaction.execute(
-                "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
-                [document_row],
-            )?;
-            revision = transaction.query_row(
-                "SELECT revision FROM document_content_versions WHERE document_id = ?1",
-                [document_row],
-                |row| row.get(0),
-            )?;
-            let change = (row, delta);
-            change_id = whiteboard_watch::record_changes(
+            let recovery = Recovery::encode(&before, &after, Some(&applied.placements))?;
+            let change = JournalChange {
+                row,
+                affected: delta,
+                recovery,
+            };
+            (revision, change_id) = persist_whiteboard_change(
                 &transaction,
-                std::slice::from_ref(&change),
+                document_row,
+                &mut scene,
+                &change,
                 "agent",
-            )?
-            .map(whiteboard_watch::change_id);
+            )?;
             let body = serde_json::to_string(&scene)?;
             publish = Some(PublishedBoard {
                 row,
@@ -981,7 +967,7 @@ impl Store {
                 body,
                 placements: applied.placements,
             });
-            affected = Some(change.1);
+            affected = Some(change.affected);
         }
         if let Some(scope) = &request.scope
             && let Some(affected) = &mut affected
@@ -1028,6 +1014,177 @@ impl Store {
         }
         Ok((
             DocumentResponse::new(DocumentResult::AppliedWhiteboard(report)),
+            publish,
+        ))
+    }
+
+    pub(crate) fn whiteboard_revert_document(
+        &self,
+        change: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .connect_read_only()?
+            .query_row(
+                "SELECT di.id FROM whiteboard_change_log entry
+             JOIN block_identities bi ON bi.public_id = entry.board
+             JOIN blocks b ON b.id = bi.block_id
+             JOIN document_identities di ON di.document_id = b.document_id
+             WHERE entry.sequence = ?1",
+                [change],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn whiteboard_revert_receipt(
+        &self,
+        request: &RevertRequest<'_>,
+    ) -> Result<Option<DocumentResponse>, StoreError> {
+        if request.key.is_none() {
+            return Ok(None);
+        }
+        lookup_revert_receipt(&self.connect_read_only()?, request)
+    }
+
+    pub(crate) fn revert_whiteboard(
+        &self,
+        request: RevertRequest<'_>,
+    ) -> Result<(DocumentResponse, Option<PublishedBoard>), StoreError> {
+        let preview = request.key.is_none();
+        let mut cache = (!preview).then(|| {
+            self.whiteboard_elements
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        let mut connection = if preview {
+            self.connect_read_only()?
+        } else {
+            self.connect()?
+        };
+        let transaction = connection.transaction_with_behavior(if preview {
+            TransactionBehavior::Deferred
+        } else {
+            TransactionBehavior::Immediate
+        })?;
+        if let Some(receipt) = lookup_revert_receipt(&transaction, &request)? {
+            return Ok((receipt, None));
+        }
+        if !table_exists(&transaction, "whiteboard_change_inverse")? {
+            return Ok((
+                DocumentResponse::error(
+                    "not_revertible",
+                    "this workspace has not recorded Whiteboard inverse data",
+                ),
+                None,
+            ));
+        }
+        let target = transaction.query_row(
+            "SELECT b.id, b.document_id, di.id, entry.board, b.body, v.revision, history.recovery_json
+             FROM whiteboard_change_log entry
+             JOIN block_identities bi ON bi.public_id = entry.board
+             JOIN blocks b ON b.id = bi.block_id AND b.kind = 'whiteboard'
+             JOIN document_identities di ON di.document_id = b.document_id
+             JOIN document_content_versions v ON v.document_id = b.document_id
+             LEFT JOIN whiteboard_change_inverse history ON history.sequence = entry.sequence
+             WHERE entry.sequence = ?1",
+            [request.change],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?, row.get::<_, i64>(5)?, row.get::<_, Option<String>>(6)?)),
+        ).optional()?;
+        let Some((row, document_row, document, board, metadata, mut revision, recovery)) = target
+        else {
+            return Ok((
+                DocumentResponse::error(
+                    "not_found",
+                    "change is missing, expired, or its Whiteboard was deleted",
+                ),
+                None,
+            ));
+        };
+        let Some(recovery) = recovery else {
+            return Ok((
+                DocumentResponse::error(
+                    "not_revertible",
+                    "this change predates inverse recording or exceeded the recovery size limit",
+                ),
+                None,
+            ));
+        };
+        let (mut scene, before) = load_whiteboard_candidate(&transaction, row, &metadata)?;
+        let inverse: Recovery = serde_json::from_str(&recovery)?;
+        let placements = match inverse.reverse(&mut scene) {
+            Ok(placements) => placements,
+            Err(message) => {
+                return Ok((
+                    revision_conflict(document, Some(format!("blk_{board}")), revision, &message),
+                    None,
+                ));
+            }
+        };
+        let after = scene
+            .elements
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect::<Vec<_>>();
+        let Some(delta) = Affected::between(&before, &after) else {
+            return Ok((
+                DocumentResponse::error(
+                    "conflict",
+                    "the current Whiteboard already has this change reversed",
+                ),
+                None,
+            ));
+        };
+        let mut change_id = None;
+        let mut publish = None;
+        let affected = if preview {
+            delta
+        } else {
+            let recovery = Recovery::encode(&before, &after, Some(&placements))?;
+            let change = JournalChange {
+                row,
+                affected: delta,
+                recovery,
+            };
+            (revision, change_id) = persist_whiteboard_change(
+                &transaction,
+                document_row,
+                &mut scene,
+                &change,
+                "agent",
+            )?;
+            publish = Some(PublishedBoard {
+                row,
+                body: serde_json::to_string(&scene)?,
+                scene,
+                placements,
+            });
+            change.affected
+        };
+        let response = RevertReport {
+            reverted_change: whiteboard_watch::change_id(request.change),
+            document: format!("doc_{document}"),
+            board: format!("blk_{board}"),
+            revision: format_revision(document, revision),
+            change_id,
+            dry_run: preview,
+            affected: affected.into(),
+        };
+        if let Some(key) = request.key {
+            transaction.execute(
+                "INSERT INTO whiteboard_revert_receipts (request_key, original_change, response_json) VALUES (?1, ?2, ?3)",
+                params![key, request.change, serde_json::to_string(&response)?],
+            )?;
+        }
+        transaction.commit()?;
+        if let Some(cache) = &mut cache {
+            cache.blocks.remove(&row);
+        }
+        Ok((
+            DocumentResponse::new(DocumentResult::RevertedWhiteboard(RevertReply {
+                revert: response,
+            })),
             publish,
         ))
     }
@@ -1871,6 +2028,84 @@ fn persisted_block_body(block: &Block) -> Result<(Cow<'_, str>, Option<Scene>), 
     Ok((Cow::Owned(metadata), Some(scene)))
 }
 
+fn lookup_revert_receipt(
+    connection: &Connection,
+    request: &RevertRequest<'_>,
+) -> Result<Option<DocumentResponse>, StoreError> {
+    let Some(key) = request.key else {
+        return Ok(None);
+    };
+    let stored = connection.query_row(
+        "SELECT original_change, response_json FROM whiteboard_revert_receipts WHERE request_key = ?1",
+        [key],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    ).optional()?;
+    Ok(match stored {
+        Some((change, json)) if change == request.change => Some(DocumentResponse::new(
+            DocumentResult::RevertedWhiteboard(RevertReply {
+                revert: serde_json::from_str(&json)?,
+            }),
+        )),
+        Some(_) => Some(DocumentResponse::error(
+            "idempotency_mismatch",
+            "the key belongs to a different change",
+        )),
+        None => None,
+    })
+}
+
+fn load_whiteboard_candidate(
+    connection: &Connection,
+    row: i64,
+    metadata: &str,
+) -> Result<(Scene, Vec<Arc<Element>>), StoreError> {
+    let mut scene: Scene = serde_json::from_str(metadata)?;
+    let stored = read_scene_elements(connection, row, Arc::new)?;
+    let before = if stored.is_empty() {
+        std::mem::take(&mut scene.elements)
+            .into_iter()
+            .map(Arc::new)
+            .collect()
+    } else {
+        stored
+    };
+    scene.elements = before
+        .iter()
+        .map(|element| element.as_ref().clone())
+        .collect();
+    Ok((scene, before))
+}
+
+fn persist_whiteboard_change(
+    transaction: &Transaction<'_>,
+    document_row: i64,
+    scene: &mut Scene,
+    change: &JournalChange,
+    origin: &'static str,
+) -> Result<(i64, Option<String>), StoreError> {
+    let elements = std::mem::take(&mut scene.elements);
+    let metadata = serde_json::to_string(&scene)?;
+    scene.elements = elements;
+    transaction.execute(
+        "UPDATE blocks SET body = ?2, updated_at = unixepoch() WHERE id = ?1",
+        params![change.row, metadata],
+    )?;
+    sync_whiteboard_elements(transaction, change.row, Some(scene), None)?;
+    transaction.execute(
+        "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
+        [document_row],
+    )?;
+    let revision = transaction.query_row(
+        "SELECT revision FROM document_content_versions WHERE document_id = ?1",
+        [document_row],
+        |row| row.get(0),
+    )?;
+    let change =
+        whiteboard_watch::record_changes(transaction, std::slice::from_ref(change), origin)?
+            .map(whiteboard_watch::change_id);
+    Ok((revision, change))
+}
+
 fn sync_whiteboard_elements(
     transaction: &Transaction<'_>,
     block_id: i64,
@@ -2033,7 +2268,7 @@ fn insert_block(
         whiteboard_scene.as_ref(),
         whiteboard_elements.get(&block_id).map(Vec::as_slice),
     )?;
-    pending_whiteboard_elements.track(block_id, &[], elements);
+    pending_whiteboard_elements.track(block_id, &[], elements)?;
     Ok(block_id)
 }
 
@@ -2177,7 +2412,7 @@ fn update_block(
         whiteboard_scene.as_ref(),
         whiteboard_elements.get(&block_id).map(Vec::as_slice),
     )?;
-    pending_whiteboard_elements.track(block_id, &previous, elements);
+    pending_whiteboard_elements.track(block_id, &previous, elements)?;
     Ok(())
 }
 

@@ -1992,3 +1992,158 @@ fn block_delete_requires_confirmation_and_leaves_no_placeholder_in_the_catalog()
     );
     Ok(())
 }
+
+#[test]
+fn selective_revert_preserves_unrelated_whiteboard_edits_and_rejects_changed_records()
+-> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str], expected_error: Option<&str>| -> anyhow::Result<Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        if let Some(code) = expected_error {
+            assert!(!output.status.success());
+            let response: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(response["error"]["code"], code);
+            return Ok(response);
+        }
+        anyhow::ensure!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let doc = sp(&["doc", "create", "--idempotency-key", "history-doc"], None)?;
+    let document = doc["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("document"))?;
+    let block = sp(
+        &[
+            "block",
+            "create",
+            "--doc",
+            document,
+            "--kind",
+            "whiteboard",
+            "--idempotency-key",
+            "history-board",
+        ],
+        None,
+    )?;
+    let board = block["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Whiteboard Block"))?;
+    let patch = home.path().join("patch.json");
+    let patch_path = patch
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("patch path"))?;
+    let apply = |key, ops: Value| -> anyhow::Result<Value> {
+        let overview = sp(&["whiteboard", "overview", "--doc", document, board], None)?;
+        let revision = overview["whiteboard"]["revision"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("revision"))?;
+        std::fs::write(&patch, serde_json::to_vec(&json!({"version":1,"ops":ops}))?)?;
+        sp(
+            &[
+                "whiteboard",
+                "apply",
+                "--doc",
+                document,
+                board,
+                "--if-revision",
+                revision,
+                "--file",
+                patch_path,
+                "--idempotency-key",
+                key,
+            ],
+            None,
+        )
+    };
+    let earliest = apply(
+        "seed-shapes",
+        json!([
+            {"op":"create","element":{"kind":"rect","label":"original source","bounds":{"x":80,"y":100,"width":110,"height":60}}},
+            {"op":"create","element":{"kind":"rect","label":"original neighbor","bounds":{"x":410,"y":100,"width":110,"height":60}}}
+        ]),
+    )?;
+    let legacy = earliest["apply"]["change_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("legacy change ID"))?;
+    let workspace = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
+    rusqlite::Connection::open(workspace)?.execute_batch(
+        "DROP TABLE whiteboard_change_inverse; DROP TABLE whiteboard_revert_receipts;",
+    )?;
+    sp(
+        &["history", "revert", legacy, "--dry-run"],
+        Some("not_revertible"),
+    )?;
+    let edited = apply(
+        "edit-source",
+        json!([{"op":"update","id":"el_0","changes":{"label":{"set":"edited source"}}}]),
+    )?;
+    sp(
+        &["history", "revert", legacy, "--dry-run"],
+        Some("not_revertible"),
+    )?;
+    let change = edited["apply"]["change_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("change ID"))?;
+    apply(
+        "edit-unrelated",
+        json!([{"op":"update","id":"el_1","changes":{"label":{"set":"later neighbor"}}}]),
+    )?;
+    let revert = [
+        "history",
+        "revert",
+        change,
+        "--idempotency-key",
+        "reverse-source",
+    ];
+    let response = sp(&revert, None)?;
+    assert_eq!(response["revert"]["reverted_change"], change);
+    assert_ne!(response["revert"]["change_id"], change);
+    assert_eq!(sp(&revert, None)?, response);
+    let inspect = || {
+        sp(
+            &[
+                "whiteboard",
+                "inspect",
+                "--doc",
+                document,
+                board,
+                "--bounds",
+                "0,0,700,400",
+            ],
+            None,
+        )
+    };
+    let expected = inspect()?;
+    assert_eq!(
+        expected["whiteboard"]["elements"][0]["label"],
+        "original source"
+    );
+    assert_eq!(
+        expected["whiteboard"]["elements"][1]["label"],
+        "later neighbor"
+    );
+    sp(
+        &[
+            "history",
+            "revert",
+            change,
+            "--idempotency-key",
+            "another-inverse",
+        ],
+        Some("conflict"),
+    )?;
+    assert_eq!(inspect()?, expected);
+    Ok(())
+}

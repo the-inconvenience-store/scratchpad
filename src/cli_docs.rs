@@ -15,6 +15,7 @@ use crate::{
     collaboration::SuggestionReceipt,
     whiteboard_apply::{ApplyReply, WhiteboardPatch},
     whiteboard_digest::WhiteboardDigest,
+    whiteboard_revert::RevertReply,
     workspace::{BlockUpdateReceipt, QueryFailure, TextBlockRead, VERSION, WireResponse},
 };
 
@@ -100,6 +101,7 @@ commands! {
     "whiteboard session request": Approval, Json, "sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --agent 'Diagram reviewer' --mode suggest --minutes 30 --json";
     "whiteboard session status": Read, Json, "sp whiteboard session status \"$session\" --json";
     "whiteboard watch": Stream, Ndjson, "sp whiteboard watch --doc doc_2 blk_1 --session \"$session\" --since \"$cursor\" --ndjson --monitor --trigger moved";
+    "history revert": Write, Json, "sp history revert chg_3 --dry-run --json" => RevertReply;
     "skills list": Offline, Json, "sp skills list --json";
     "skills show": Offline, Json, "sp skills show whiteboard-collab";
     "skills install": File, Json, "sp skills install whiteboard-collab --client claude-code --scope user";

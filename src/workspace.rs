@@ -36,6 +36,7 @@ use crate::{
     whiteboard_apply::{ApplyCommand, ApplyReply},
     whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
     whiteboard_render::{WhiteboardRenderReady, WhiteboardRenderReport},
+    whiteboard_revert::{HistoryRequest, RevertReply},
     whiteboard_watch::{WatchBatch, WatchRequest},
 };
 
@@ -382,6 +383,7 @@ pub(crate) enum DocumentCommand {
     Tab(DocumentTab),
     Whiteboard(WhiteboardRequest),
     Apply(ApplyCommand),
+    History(HistoryRequest),
     Search(SearchRequest),
     Diagnostics(DiagnosticsRequest),
     Deletion(DocumentDeletion),
@@ -657,6 +659,7 @@ pub(crate) enum DocumentResult {
         truncated: bool,
     },
     AppliedWhiteboard(ApplyReply),
+    RevertedWhiteboard(RevertReply),
     Diagnostics {
         diagnostics: DiagnosticsReport,
     },
@@ -960,6 +963,11 @@ impl Workspace {
         {
             return Ok(DocumentResponse::error("invalid_input", message));
         }
+        if let DocumentCommand::History(command) = &command
+            && let Err(message) = command.prepare()
+        {
+            return Ok(DocumentResponse::error("invalid_input", message));
+        }
         match self.lock()? {
             WorkspaceAccess::Owned(owner) => {
                 if matches!(command, DocumentCommand::Session(_)) {
@@ -976,6 +984,7 @@ impl Workspace {
                         | DocumentCommand::Whiteboard(WhiteboardRequest::WhiteboardRender { .. })
                 ) || matches!(&command, DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(request)) if request.key.is_none())
                     || matches!(&command, DocumentCommand::BlockStructure(command) if !command.is_write())
+                    || matches!(&command, DocumentCommand::History(command) if !command.is_write())
                 {
                     match Store::open_existing_workspace(&owner.directory) {
                         Ok(Some(store)) => store,
@@ -1017,6 +1026,13 @@ impl Workspace {
                             Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
                         }
                     }
+                    DocumentCommand::History(command) => match command.prepare() {
+                        Ok(request) => store
+                            .revert_whiteboard(request)
+                            .map(|(response, _)| response)
+                            .map_err(Into::into),
+                        Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
+                    },
                     DocumentCommand::Search(command) => command.execute(&store, None),
                     DocumentCommand::Diagnostics(command) => {
                         command.execute(&store, Arc::default())
@@ -1140,6 +1156,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
             Some("retry with the original idempotency key")
         }
         DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(request)) if request.key.is_some() => {
+            Some("retry with the original idempotency key")
+        }
+        DocumentCommand::History(command) if command.is_write() => {
             Some("retry with the original idempotency key")
         }
         DocumentCommand::Whiteboard(command) if command.is_write() => {

@@ -23,6 +23,15 @@ pub(crate) const SCHEMA: &str = "
         affected_json TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS whiteboard_changes_by_board ON whiteboard_change_log(board, sequence);
+    CREATE TABLE IF NOT EXISTS whiteboard_change_inverse (
+        sequence INTEGER PRIMARY KEY REFERENCES whiteboard_change_log(sequence) ON DELETE CASCADE,
+        recovery_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS whiteboard_revert_receipts (
+        request_key TEXT PRIMARY KEY NOT NULL,
+        original_change INTEGER NOT NULL,
+        response_json TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS whiteboard_change_floor (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         discarded_through INTEGER NOT NULL DEFAULT 0
@@ -298,9 +307,15 @@ impl Affected {
     }
 }
 
+pub(crate) struct JournalChange {
+    pub row: i64,
+    pub affected: Affected,
+    pub recovery: Option<String>,
+}
+
 pub(crate) fn record_changes(
     transaction: &Transaction<'_>,
-    changes: &[(i64, Affected)],
+    changes: &[JournalChange],
     origin: &'static str,
 ) -> Result<Option<i64>, StoreError> {
     if changes.is_empty() {
@@ -316,15 +331,21 @@ pub(crate) fn record_changes(
     )?;
     let committed_at_ms = chrono::Utc::now().timestamp_millis();
     let mut last = None;
-    for (block_row, affected) in changes {
+    for change in changes {
         if append.execute(params![
-            block_row,
-            serde_json::to_string(affected)?,
+            change.row,
+            serde_json::to_string(&change.affected)?,
             committed_at_ms,
             origin
         ])? != 0
         {
             last = Some(transaction.last_insert_rowid());
+            if let Some(recovery) = &change.recovery {
+                transaction.execute(
+                    "INSERT INTO whiteboard_change_inverse (sequence, recovery_json) VALUES (?1, ?2)",
+                    params![last, recovery],
+                )?;
+            }
         }
     }
     let cutoff: Option<i64> = transaction

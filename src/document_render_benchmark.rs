@@ -30,6 +30,7 @@ mod whiteboard_apply;
 mod whiteboard_cli;
 mod whiteboard_digest;
 mod whiteboard_render;
+mod whiteboard_revert;
 mod whiteboard_watch;
 mod workspace;
 

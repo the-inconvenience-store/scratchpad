@@ -37,8 +37,10 @@ use crate::{
     },
     language::{PLAIN_TEXT_ID, detect_syntax},
     model::{Block, BlockKind, BlockLayout},
+    store::StoreError,
     whiteboard_apply::ScopeFence,
     whiteboard_apply::{ApplyRequest, PublishedBoard},
+    whiteboard_revert::HistoryRequest,
     workspace::DocumentResponse,
 };
 
@@ -729,7 +731,52 @@ impl Scratchpad {
         {
             return error;
         }
-        match self.store.apply_whiteboard(request) {
+        let result = self.store.apply_whiteboard(request);
+        self.publish_whiteboard_transaction(result, cx)
+    }
+
+    pub(crate) fn execute_whiteboard_revert(
+        &mut self,
+        command: HistoryRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
+        let request = match command.prepare() {
+            Ok(request) => request,
+            Err(message) => return DocumentResponse::error("invalid_input", message),
+        };
+        if request.key.is_some() {
+            match self.store.whiteboard_revert_receipt(&request) {
+                Ok(Some(receipt)) => return receipt,
+                Err(error) => {
+                    return DocumentResponse::error("workspace_error", format!("{error:#}"));
+                }
+                Ok(None) => {}
+            }
+            match self.store.whiteboard_revert_document(request.change) {
+                Ok(Some(document)) => {
+                    if let Some(error) =
+                        self.settle_content_read(|active| active == document, window, cx)
+                    {
+                        return error;
+                    }
+                }
+                Err(error) => {
+                    return DocumentResponse::error("workspace_error", format!("{error:#}"));
+                }
+                Ok(None) => {}
+            }
+        }
+        let result = self.store.revert_whiteboard(request);
+        self.publish_whiteboard_transaction(result, cx)
+    }
+
+    fn publish_whiteboard_transaction(
+        &mut self,
+        result: Result<(DocumentResponse, Option<PublishedBoard>), StoreError>,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
+        match result {
             Ok((
                 response,
                 Some(PublishedBoard {

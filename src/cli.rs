@@ -62,6 +62,7 @@ Usage: sp
        sp doc --help
        sp block --help
        sp whiteboard --help
+       sp history --help
        sp skills --help
        sp search <query> [--doc <id>] [--limit <n>] [--json]
        sp syntax detect --doc <id> <block> [--json]
@@ -134,6 +135,7 @@ fn run_with_help(args: &[OsString], help: &mut dyn Write, capture: bool) -> Resu
         {
             return run_whiteboards(&args[1..], help);
         }
+        [arg, rest @ ..] if arg == "history" && !files_only() => return run_history(rest, help),
         [arg, rest @ ..] if arg == "search" && !files_only() => {
             return run_search(rest, help);
         }
@@ -362,6 +364,26 @@ fn execute_command(command: Option<DocumentCommand>, usage: &str) -> DocumentRes
             }),
         None => DocumentResponse::error("invalid_input", usage),
     }
+}
+
+fn run_history(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp history revert <change> (--dry-run | --idempotency-key <key>) [--json]
+
+Reverse one Whiteboard change without undoing later edits to unrelated records.
+Use a change ID from sp whiteboard watch. A changed record or connector dependency
+can conflict. Before retrying, inspect the current Whiteboard. Retry an unknown
+outcome with the same key. Inverses are retained for the last 2,048 changes;
+older changes and records that exceeded the recovery size limit cannot be reverted.
+
+Example: sp history revert chg_3 --dry-run --json";
+    if args.is_empty() || matches!(args, [flag] | [_, flag] if flag == "--help" || flag == "-h") {
+        writeln!(help, "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let json = args.last().is_some_and(|flag| flag == "--json");
+    let command = crate::whiteboard_revert::parse_cli(args).map(DocumentCommand::History);
+    output_response(execute_command(command, USAGE), json)
 }
 
 fn run_blocks(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
@@ -1361,6 +1383,17 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
             }
             DocumentResult::BlockDeleted { deleted_block, .. } => {
                 writeln!(stdout, "{deleted_block}")?
+            }
+            DocumentResult::RevertedWhiteboard(reply) => {
+                let change = reply
+                    .revert
+                    .change_id
+                    .unwrap_or(reply.revert.reverted_change);
+                writeln!(
+                    stdout,
+                    "{}\t{}\t{}",
+                    change, reply.revert.board, reply.revert.revision
+                )?;
             }
             DocumentResult::DeletionPreview {
                 deletion_preview: scope,
