@@ -66,7 +66,12 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         [arg, rest @ ..] if arg == "doc" && !rest.is_empty() => return run_documents(rest),
-        [arg, rest @ ..] if arg == "block" && !rest.is_empty() => return run_blocks(rest),
+        [arg, command, ..]
+            if arg == "block"
+                && matches!(command.to_str(), Some("create" | "get" | "--help" | "-h")) =>
+        {
+            return run_blocks(&args[1..]);
+        }
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
                 &rest[1..]
@@ -158,7 +163,7 @@ Usage: sp block create --doc <id> --idempotency-key <key> (--stdin | --file <pat
        sp block get --doc <id> <block> [--raw | --json]
 
 Create appends a text Block to a closed document without changing the active tab.
-Get reads saved text. Raw output includes no extra newline.
+Get reads live text in the active document. Raw output includes no extra newline.
 Text input is UTF-8, at most 1 MiB, and cannot contain the reserved Block separator (U+2063).
 
 Example: printf 'first line\\n' | sp block create --doc doc_2 --idempotency-key example --stdin --json";

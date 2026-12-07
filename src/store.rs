@@ -11,7 +11,10 @@ use std::{
 };
 
 use gpui_whiteboard::{Camera, Element, Scene};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::{
@@ -196,7 +199,7 @@ impl Store {
                 request_key TEXT PRIMARY KEY NOT NULL,
                 document_id INTEGER NOT NULL,
                 public_id INTEGER NOT NULL,
-                body TEXT NOT NULL
+                body_digest BLOB NOT NULL
             );
             ",
         )?;
@@ -312,7 +315,7 @@ impl Store {
         block: i64,
     ) -> Result<Option<String>, StoreError> {
         Ok(self
-            .connect()?
+            .connect_read_only()?
             .query_row(
                 "SELECT b.body FROM blocks b
              JOIN block_identities bi ON bi.block_id = b.id
@@ -324,19 +327,31 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn live_text_block_row(&self, public_id: i64) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .connect_read_only()?
+            .query_row(
+                "SELECT block_id FROM block_identities WHERE public_id = ?1",
+                [public_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn create_text_block(
         &self,
         document: i64,
         key: &str,
         body: &str,
     ) -> TextBlockResult<i64> {
+        let digest: [u8; 32] = Sha256::digest(body.as_bytes()).into();
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let receipt = transaction
             .query_row(
-                "SELECT public_id, document_id = ?2 AND body = ?3
+                "SELECT public_id, document_id = ?2 AND body_digest = ?3
              FROM text_block_creation_receipts WHERE request_key = ?1",
-                params![key, document, body],
+                params![key, document, &digest[..]],
                 |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?;
@@ -372,9 +387,9 @@ impl Store {
             |row| row.get(0),
         )?;
         transaction.execute(
-            "INSERT INTO text_block_creation_receipts (request_key, document_id, public_id, body)
+            "INSERT INTO text_block_creation_receipts (request_key, document_id, public_id, body_digest)
              VALUES (?1, ?2, ?3, ?4)",
-            params![key, document, public_id, body],
+            params![key, document, public_id, &digest[..]],
         )?;
         transaction.execute(
             "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
@@ -717,6 +732,13 @@ impl Store {
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "wal_autocheckpoint", 100)?;
         Ok(connection)
+    }
+
+    fn connect_read_only(&self) -> Result<Connection, StoreError> {
+        Ok(Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?)
     }
 
     #[cfg(test)]
@@ -1277,6 +1299,32 @@ mod tests {
             Some("from CLI")
         );
         assert_eq!(store.load_document(1)?[0].body, "final GUI text");
+        Ok(())
+    }
+
+    #[test]
+    fn retry_after_document_deletion_does_not_keep_a_copy_of_its_text() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().join("blocks.sqlite3"))?;
+        let DocumentCreation::New(document) = store.create_document_for_cli("doc-fixture", None)?
+        else {
+            anyhow::bail!("new key should create a closed document");
+        };
+        let body = "private content";
+        let created = store
+            .create_text_block(document.public_id, "text-fixture", body)?
+            .map_err(|_| anyhow::anyhow!("text creation failed"))?;
+        store.delete_document(document.id)?;
+        assert_eq!(store.get_text_block(document.public_id, created)?, None);
+        let replay = store
+            .create_text_block(document.public_id, "text-fixture", body)?
+            .map_err(|_| anyhow::anyhow!("creation receipt was lost on delete"))?;
+        assert_eq!(replay, created);
+        let digest: Vec<u8> = store.connect()?.query_row(
+            "SELECT body_digest FROM text_block_creation_receipts WHERE request_key = 'text-fixture'",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(digest.len(), 32);
         Ok(())
     }
 

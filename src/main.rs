@@ -39,17 +39,25 @@ use crate::{
 fn run_app() -> Result<()> {
     let mut owner = Workspace::discover()?.acquire()?;
     let store = owner.open_store()?;
-    let documents = store.load_documents().context("failed to load documents")?;
+    let mut documents = store.load_documents().context("failed to load documents")?;
     let active_document = documents
         .iter()
         .find(|document| document.active)
         .or_else(|| documents.iter().find(|document| document.is_open()))
         .or_else(|| documents.first())
         .context("Scratchpad did not create a default document")?;
-    let blocks = store
-        .load_document(active_document.id)
-        .context("failed to load blocks")?;
     let active_document_id = active_document.id;
+    if !active_document.active || !active_document.is_open() {
+        store
+            .activate_document(active_document_id)
+            .context("could not reopen the initial document")?;
+        documents = store
+            .load_documents()
+            .context("failed to reload documents")?;
+    }
+    let blocks = store
+        .load_document(active_document_id)
+        .context("failed to load blocks")?;
     let keybindings =
         KeybindingConfig::load(&store).context("failed to load keyboard shortcuts")?;
     let editor_preferences =
@@ -177,6 +185,16 @@ fn run_app() -> Result<()> {
                             }
                         }
                         DocumentCommand::TextBlock(command) => {
+                            if let Ok(Some(response)) = document_view.update(cx, |this, _| {
+                                let active = this
+                                    .documents
+                                    .iter()
+                                    .find(|document| document.id == this.active_document_id)?;
+                                command.resolve_live(&this.store, active.public_id, &this.blocks)
+                            }) {
+                                let _ = reply.send(response);
+                                continue;
+                            }
                             let store = query_store.clone();
                             cx.background_executor()
                                 .spawn(async move {

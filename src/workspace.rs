@@ -59,6 +59,34 @@ pub(crate) enum TextBlockCommand {
 }
 
 impl TextBlockCommand {
+    pub(crate) fn resolve_live(
+        &self,
+        store: &Store,
+        active_document: i64,
+        blocks: &[crate::model::Block],
+    ) -> Option<DocumentResponse> {
+        let Self::GetTextBlock { document, block } = self else {
+            return None;
+        };
+        if parse_id(document, "doc_") != Some(active_document) {
+            return None;
+        }
+        let id = parse_id(block, "blk_")?;
+        Some(match store.live_text_block_row(id) {
+            Ok(row) => {
+                let body = row
+                    .and_then(|row| {
+                        blocks.iter().find(|block| {
+                            block.id == Some(row) && block.kind == crate::model::BlockKind::Text
+                        })
+                    })
+                    .map(|block| block.body.clone());
+                text_block_response(block.clone(), body)
+            }
+            Err(error) => DocumentResponse::error("workspace_error", error.to_string()),
+        })
+    }
+
     pub(crate) fn execute(self, store: &Store) -> Result<DocumentResponse> {
         let result = match self {
             Self::GetTextBlock { document, block } => {
@@ -70,15 +98,10 @@ impl TextBlockCommand {
                         "provide a document ID and Block ID",
                     ));
                 };
-                match store.get_text_block(document, id)? {
-                    Some(body) => DocumentResult::Text { block, body },
-                    None => {
-                        return Ok(DocumentResponse::error(
-                            "not_found",
-                            "text Block not found in the selected document",
-                        ));
-                    }
-                }
+                return Ok(text_block_response(
+                    block,
+                    store.get_text_block(document, id)?,
+                ));
             }
             Self::CreateTextBlock {
                 document,
@@ -129,6 +152,15 @@ impl TextBlockCommand {
             }
         };
         Ok(DocumentResponse::new(result))
+    }
+}
+
+fn text_block_response(block: String, body: Option<String>) -> DocumentResponse {
+    match body {
+        Some(body) => DocumentResponse::new(DocumentResult::Text { block, body }),
+        None => {
+            DocumentResponse::error("not_found", "text Block not found in the selected document")
+        }
     }
 }
 
