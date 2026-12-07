@@ -69,6 +69,16 @@ pub(crate) struct TextBlockCommit {
     pub changed: Option<(i64, String)>,
 }
 
+pub(crate) enum TabTransition {
+    Open(i64),
+    Close(i64),
+}
+
+pub(crate) struct LiveTabs {
+    pub documents: Vec<Document>,
+    pub open_editor: Option<(i64, Vec<Block>)>,
+}
+
 pub(crate) enum DocumentCreation {
     New(Document),
     Replayed { public_id: i64, title: String },
@@ -321,13 +331,51 @@ impl Store {
         self.load_document(document_id)
     }
 
+    pub(crate) fn transition_live_tab(
+        &self,
+        change: TabTransition,
+    ) -> Result<LiveTabs, StoreError> {
+        let mut cache = self
+            .whiteboard_elements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Reserve the SQLite writer before loading Blocks. A concurrent closed-tab
+        // append must either be in this snapshot or see that the tab is open.
+        let next = match change {
+            TabTransition::Open(row) => {
+                set_active_tab(&transaction, row)?;
+                Some(row)
+            }
+            TabTransition::Close(row) => close_tab(&transaction, row)?,
+        };
+        let open_editor = next
+            .map(|row| Self::read_blocks(&transaction, &mut cache, row).map(|blocks| (row, blocks)))
+            .transpose()?;
+        let documents = Self::read_documents(&transaction)?;
+        transaction.commit()?;
+        Ok(LiveTabs {
+            documents,
+            open_editor,
+        })
+    }
+
     pub fn load_document(&self, document_id: i64) -> Result<Vec<Block>, StoreError> {
         let mut whiteboard_elements = self
             .whiteboard_elements
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let connection = self.connect_read_only()?;
+        Self::read_blocks(&connection, &mut whiteboard_elements, document_id)
+    }
+
+    fn read_blocks(
+        connection: &Connection,
+        whiteboard_elements: &mut WhiteboardElementCache,
+        document_id: i64,
+    ) -> Result<Vec<Block>, StoreError> {
         whiteboard_elements.select_document(document_id);
-        let connection = self.connect()?;
         let mut statement = connection.prepare(
             "SELECT id, kind, body, syntax, syntax_manually_selected
                  FROM blocks
@@ -350,7 +398,7 @@ impl Store {
                     continue;
                 };
                 let (body, elements) = load_whiteboard_scene(
-                    &connection,
+                    connection,
                     block_id,
                     &block.body,
                     whiteboard_elements.blocks.get(&block_id).map(Vec::as_slice),
@@ -688,7 +736,10 @@ impl Store {
     }
 
     pub fn load_documents(&self) -> Result<Vec<Document>, StoreError> {
-        let connection = self.connect()?;
+        Self::read_documents(&self.connect_read_only()?)
+    }
+
+    fn read_documents(connection: &Connection) -> Result<Vec<Document>, StoreError> {
         let mut statement = connection.prepare(
             "SELECT documents.id, title, tab_position, active, document_identities.id
              FROM documents JOIN document_identities ON document_identities.document_id = documents.id
@@ -763,25 +814,7 @@ impl Store {
     pub fn activate_document(&self, document_id: i64) -> Result<(), StoreError> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (position, active) = transaction.query_row(
-            "SELECT tab_position, active FROM documents WHERE id = ?1",
-            [document_id],
-            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?)),
-        )?;
-        if position.is_some() && active {
-            return Ok(());
-        }
-        let tab_position = match position {
-            Some(position) => position,
-            None => next_tab_position(&transaction)?,
-        };
-        transaction.execute("UPDATE documents SET active = 0", [])?;
-        transaction.execute(
-            "UPDATE documents
-             SET active = 1, tab_position = ?2, updated_at = unixepoch()
-             WHERE id = ?1",
-            params![document_id, tab_position],
-        )?;
+        set_active_tab(&transaction, document_id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -789,30 +822,7 @@ impl Store {
     pub fn close_document(&self, document_id: i64) -> Result<(), StoreError> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let active: bool = transaction.query_row(
-            "SELECT active FROM documents WHERE id = ?1",
-            [document_id],
-            |row| row.get(0),
-        )?;
-        transaction.execute(
-            "UPDATE documents
-             SET active = 0, tab_position = NULL, updated_at = unixepoch()
-             WHERE id = ?1 AND (tab_position IS NOT NULL OR active = 1)",
-            [document_id],
-        )?;
-        if active {
-            let next = transaction.query_row(
-                "SELECT id FROM documents WHERE tab_position IS NOT NULL ORDER BY tab_position LIMIT 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            ).optional()?;
-            if let Some(next) = next {
-                transaction.execute("UPDATE documents SET active = 1 WHERE id = ?1", [next])?;
-            } else {
-                let title = next_untitled_title(&transaction)?;
-                insert_document(&transaction, title, Some(0), true)?;
-            }
-        }
+        close_tab(&transaction, document_id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -1345,6 +1355,56 @@ fn update_block(
     Ok(())
 }
 
+fn set_active_tab(transaction: &Transaction<'_>, document_id: i64) -> Result<(), StoreError> {
+    let (position, active) = transaction.query_row(
+        "SELECT tab_position, active FROM documents WHERE id = ?1",
+        [document_id],
+        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?)),
+    )?;
+    if position.is_some() && active {
+        return Ok(());
+    }
+    let tab_position = match position {
+        Some(position) => position,
+        None => next_tab_position(transaction)?,
+    };
+    transaction.execute("UPDATE documents SET active = 0 WHERE active = 1", [])?;
+    transaction.execute(
+        "UPDATE documents SET active = 1, tab_position = ?2, updated_at = unixepoch() WHERE id = ?1",
+        params![document_id, tab_position],
+    )?;
+    Ok(())
+}
+
+fn close_tab(transaction: &Transaction<'_>, document_id: i64) -> Result<Option<i64>, StoreError> {
+    let active: bool = transaction.query_row(
+        "SELECT active FROM documents WHERE id = ?1",
+        [document_id],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        "UPDATE documents SET active = 0, tab_position = NULL, updated_at = unixepoch()
+         WHERE id = ?1 AND (tab_position IS NOT NULL OR active = 1)",
+        [document_id],
+    )?;
+    if !active {
+        return Ok(None);
+    }
+    let next = transaction.query_row(
+        "SELECT id FROM documents WHERE tab_position IS NOT NULL ORDER BY tab_position, id LIMIT 1",
+        [],
+        |row| row.get::<_, i64>(0),
+    ).optional()?;
+    let next = if let Some(next) = next {
+        transaction.execute("UPDATE documents SET active = 1 WHERE id = ?1", [next])?;
+        next
+    } else {
+        let title = next_untitled_title(transaction)?;
+        insert_document(transaction, title, Some(0), true)?.id
+    };
+    Ok(Some(next))
+}
+
 fn lookup_text_update_receipt(
     connection: &Connection,
     request: &TextBlockUpdate<'_>,
@@ -1618,6 +1678,37 @@ mod tests {
             "second document"
         );
         let _ = fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn unreadable_whiteboard_rolls_back_live_tab_changes() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().join("blocks.sqlite3"))?;
+        let DocumentCreation::New(corrupt) =
+            store.create_document_for_cli("corrupt-fixture", None)?
+        else {
+            anyhow::bail!("new key should create a closed document");
+        };
+        store.connect()?.execute(
+            "INSERT INTO blocks (document_id, position, kind, body) VALUES (?1, 0, 'whiteboard', 'invalid_json')",
+            [corrupt.id],
+        )?;
+        let closed = store.load_documents()?;
+        assert!(matches!(
+            store.transition_live_tab(TabTransition::Open(corrupt.id)),
+            Err(StoreError::WhiteboardScene(_))
+        ));
+        assert_eq!(store.load_documents()?, closed);
+
+        store.activate_document(corrupt.id)?;
+        store.activate_document(1)?;
+        let open = store.load_documents()?;
+        assert!(matches!(
+            store.transition_live_tab(TabTransition::Close(1)),
+            Err(StoreError::WhiteboardScene(_))
+        ));
+        assert_eq!(store.load_documents()?, open);
+        Ok(())
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::{
     keybinds::{CloseDocument, CreateDocument, DeleteDocument, OpenDocument, RenameDocument},
     language::detect_syntax,
     model::{Block, BlockKind, encode_for_editor, layouts},
-    store::StoreError,
+    store::{LiveTabs, StoreError, TabTransition},
     workspace::{DocumentResponse, DocumentTab, TabAction},
 };
 
@@ -51,14 +51,16 @@ impl Scratchpad {
             Err((code, message)) => return DocumentResponse::error(code, message),
         };
         let switches_editor = match &action {
-            TabAction::Open => row != self.active_document_id,
+            TabAction::Open => true,
             TabAction::Close => row == self.active_document_id,
             TabAction::Rename(_) => false,
         };
-        if switches_editor && self.editor_interaction_pending(window, cx) {
+        if switches_editor
+            && (window.has_active_dialog(cx) || self.editor_interaction_pending(window, cx))
+        {
             return DocumentResponse::error(
                 "busy",
-                "finish the current editor or Whiteboard interaction and retry",
+                "finish the current dialog or editor interaction and retry",
             );
         }
         let result = match action {
@@ -282,11 +284,10 @@ impl Scratchpad {
         if save_current {
             self.settle_active_document(cx)?;
         }
-        let blocks = self.store.load_document(document_id)?;
-        self.store.activate_document(document_id)?;
-        self.documents = self.store.load_documents()?;
-        self.active_document_id = document_id;
-        self.replace_active_document(blocks, window, cx);
+        let tabs = self
+            .store
+            .transition_live_tab(TabTransition::Open(document_id))?;
+        self.publish_live_tabs(tabs, window, cx);
         Ok(())
     }
 
@@ -306,34 +307,21 @@ impl Scratchpad {
         if was_active {
             self.settle_active_document(cx)?;
         }
-        // Load the next tab before committing the close. An unreadable next
-        // document must not leave the GUI editing a tab the store closed.
-        let next_blocks = if was_active {
-            self.open_documents()
-                .into_iter()
-                .find(|document| document.id != document_id)
-                .map(|next| self.store.load_document(next.id))
-                .transpose()?
-        } else {
-            None
-        };
-        self.store.close_document(document_id)?;
-        let documents = self.store.load_documents()?;
-        if was_active {
-            let next = documents
-                .iter()
-                .find(|document| document.active)
-                .ok_or(rusqlite::Error::QueryReturnedNoRows)?
-                .id;
-            let blocks = next_blocks.unwrap_or_else(|| vec![Block::empty_text()]);
-            self.documents = documents;
+        let tabs = self
+            .store
+            .transition_live_tab(TabTransition::Close(document_id))?;
+        self.publish_live_tabs(tabs, window, cx);
+        Ok(())
+    }
+
+    fn publish_live_tabs(&mut self, tabs: LiveTabs, window: &mut Window, cx: &mut Context<Self>) {
+        self.documents = tabs.documents;
+        if let Some((next, blocks)) = tabs.open_editor {
             self.active_document_id = next;
             self.replace_active_document(blocks, window, cx);
         } else {
-            self.documents = documents;
             cx.notify();
         }
-        Ok(())
     }
 
     fn rename_tab(

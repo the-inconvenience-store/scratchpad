@@ -171,8 +171,10 @@ fn run_app() -> Result<()> {
                                 Ok((response, document)) => {
                                     if let Some(document) = document {
                                         let _ = document_view.update(cx, |this, cx| {
-                                            this.documents.push(document);
-                                            cx.notify();
+                                            if !this.documents.iter().any(|candidate| candidate.id == document.id) {
+                                                this.documents.push(document);
+                                                cx.notify();
+                                            }
                                         });
                                     }
                                     response
