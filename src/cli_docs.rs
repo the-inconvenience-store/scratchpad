@@ -99,6 +99,7 @@ commands! {
     "whiteboard overview": Read, Json, "sp whiteboard overview --doc doc_2 blk_1 --json";
     "whiteboard inspect": Read, Json, "sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
     "whiteboard apply": Write, Json, "sp whiteboard apply --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --dry-run --json" => ApplyReply;
+    "whiteboard edit": Write, Json, "sp whiteboard edit --session \"$session\" --doc doc_2 blk_1 --if-revision rev_2_5 --file summary.json --idempotency-key summary-01 --json" => ApplyReply;
     "whiteboard diagram import": Write, Json, "sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --file flow.json --dry-run --json" => ApplyReply;
     "whiteboard suggest": Approval, Json, "sp whiteboard suggest --session \"$session\" --title 'Connect source to sink' --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --idempotency-key review-01 --json" => SuggestionReceipt;
     "whiteboard render": File, Json, "sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,540 --output review.png --json";
@@ -232,6 +233,7 @@ impl Command {
             self.path,
             "block update"
                 | "whiteboard apply"
+                | "whiteboard edit"
                 | "whiteboard suggest"
                 | "whiteboard diagram import"
         ) {
@@ -319,6 +321,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                             command.path,
                             "block update"
                                 | "whiteboard apply"
+                                | "whiteboard edit"
                                 | "whiteboard suggest"
                                 | "whiteboard diagram import"
                         ) {
@@ -344,6 +347,11 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                     if matches!(command.path, "whiteboard apply" | "whiteboard suggest") =>
                 {
                     Some(("request", schema_for!(WhiteboardPatch)))
+                }
+                Some("request") if command.path == "whiteboard edit" => {
+                    let mut patch = schema_for!(WhiteboardPatch);
+                    patch.insert("description".to_owned(),"Allow only update operations with changes.text and IDs named in the active Edit grant.".into());
+                    Some(("request", patch))
                 }
                 Some("request") if command.path == "whiteboard diagram import" => {
                     Some(("request", schema_for!(Diagram)))

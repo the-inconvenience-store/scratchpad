@@ -301,6 +301,7 @@ pub(crate) struct ScopeFence {
     pub deadline: Instant,
     pub font: gpui_whiteboard::Font,
     pub attribution: Option<crate::whiteboard_watch::JournalSession>,
+    pub text_only: bool,
 }
 
 impl ScopeFence {
@@ -318,6 +319,9 @@ impl ScopeFence {
             .map(|element| (element.id, element))
             .collect::<HashMap<_, _>>();
         let fits = |items: &HashMap<u64, &Element>, element: &Element| {
+            if self.text_only && !matches!(element.kind, ElementKind::Text(_)) {
+                return false;
+            }
             if !self
                 .region
                 .contains_edges(element.measured_world_bounds(&self.font))
@@ -395,6 +399,24 @@ pub(crate) struct AppliedPatch {
 }
 
 impl WhiteboardPatch {
+    pub(crate) fn is_authorized_text_replacement(&self, text_elements: &[String]) -> bool {
+        !self.ops.is_empty()
+            && self.ops.len() <= text_elements.len()
+            && self.ops.iter().all(|op| {
+                matches!(op, Operation::Update {
+                id,
+                changes: Update {
+                    text: Some(_),
+                    bounds: None,
+                    stroke: None,
+                    fill: None,
+                    label: None,
+                    styles: None,
+                },
+            } if text_elements.contains(id))
+            })
+    }
+
     pub(crate) fn summary(&self) -> String {
         match self.ops.as_slice() {
             [Operation::Connect { from, to, .. }] => {

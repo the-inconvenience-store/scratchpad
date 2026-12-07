@@ -52,6 +52,8 @@ pub enum StoreError {
     IdempotencyMismatch,
     #[error("a newer GUI snapshot superseded this save")]
     SupersededSave,
+    #[error("the workspace writer is already in use")]
+    WriterBusy,
     #[error("text Block exceeds the read limit")]
     TextBlockTooLarge,
     #[error("could not inspect the Scratchpad database path")]
@@ -1233,17 +1235,53 @@ impl Store {
         &self,
         request: GuardedApply<'_>,
     ) -> Result<(DocumentResponse, Option<PublishedBoard>), StoreError> {
+        self.apply_whiteboard_transaction(request, true)
+    }
+
+    pub(crate) fn try_apply_whiteboard(
+        &self,
+        request: GuardedApply<'_>,
+    ) -> Result<(DocumentResponse, Option<PublishedBoard>), StoreError> {
+        self.apply_whiteboard_transaction(request,false).map_err(|error| {
+            if matches!(&error, StoreError::Sqlite(rusqlite::Error::SqliteFailure(err,_))
+                if matches!(err.code,rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) {
+                StoreError::WriterBusy
+            } else {
+                error
+            }
+        })
+    }
+
+    fn apply_whiteboard_transaction(
+        &self,
+        request: GuardedApply<'_>,
+        wait: bool,
+    ) -> Result<(DocumentResponse, Option<PublishedBoard>), StoreError> {
         let preview = request.key.is_none();
         // Join an already-running GUI save before reading or invalidating its cache.
-        let mut cache = (!preview).then(|| {
-            self.whiteboard_elements
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        });
+        let mut cache = if preview {
+            None
+        } else if wait {
+            Some(
+                self.whiteboard_elements
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+        } else {
+            match self.whiteboard_elements.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::WouldBlock) => return Err(StoreError::WriterBusy),
+                Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            }
+        };
         let mut connection = if preview {
             self.connect_read_only()?
         } else {
-            self.connect()?
+            self.connect_with_timeout(if wait {
+                Duration::from_secs(2)
+            } else {
+                Duration::ZERO
+            })?
         };
         let transaction = connection.transaction_with_behavior(if preview {
             TransactionBehavior::Deferred
@@ -1378,6 +1416,13 @@ impl Store {
                 plan: preview.then(|| request.patch.clone()),
             },
         };
+        if let Some(key) = request.key {
+            transaction.execute(
+                "INSERT INTO whiteboard_batch_receipts (request_key, document_id, board_id, expected_revision, digest, response_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![key, request.document, request.board, request.revision, &request.digest[..], serde_json::to_string(&report)?],
+            )?;
+        }
         if request
             .scope
             .as_ref()
@@ -1390,13 +1435,6 @@ impl Store {
                 ),
                 None,
             ));
-        }
-        if let Some(key) = request.key {
-            transaction.execute(
-                "INSERT INTO whiteboard_batch_receipts (request_key, document_id, board_id, expected_revision, digest, response_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![key, request.document, request.board, request.revision, &request.digest[..], serde_json::to_string(&report)?],
-            )?;
         }
         transaction.commit()?;
         if publish.is_some()
@@ -2169,8 +2207,12 @@ impl Store {
     }
 
     fn connect(&self) -> Result<Connection, StoreError> {
+        self.connect_with_timeout(Duration::from_secs(2))
+    }
+
+    fn connect_with_timeout(&self, timeout: Duration) -> Result<Connection, StoreError> {
         let connection = Connection::open(&self.path)?;
-        connection.busy_timeout(Duration::from_secs(2))?;
+        connection.busy_timeout(timeout)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;

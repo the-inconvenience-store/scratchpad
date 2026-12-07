@@ -171,6 +171,7 @@ impl Scratchpad {
             region: grant.region,
             deadline: grant.deadline,
             font: self.suggestion_font(grant.board_row, cx),
+            text_only: false,
             attribution: None,
         };
         let digest = Sha256::digest(grant.token.as_bytes());
@@ -269,6 +270,7 @@ impl Scratchpad {
             deadline,
             font: self.suggestion_font(board_row, cx),
             attribution: Some(attribution),
+            text_only: false,
         };
         let response = self.execute_scoped_whiteboard_apply(command, Some(scope), window, cx);
         match response.result {
@@ -293,7 +295,7 @@ impl Scratchpad {
             _ => anyhow::bail!("workspace returned an unexpected suggestion result"),
         }
     }
-    fn suggestion_font(&self, row: i64, cx: &gpui::App) -> gpui_whiteboard::Font {
+    pub(super) fn suggestion_font(&self, row: i64, cx: &gpui::App) -> gpui_whiteboard::Font {
         self.blocks
             .iter()
             .position(|block| block.id == Some(row))

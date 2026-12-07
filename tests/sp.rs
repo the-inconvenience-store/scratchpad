@@ -773,6 +773,14 @@ fn installed_help_leads_to_an_offline_revision_checked_update() -> anyhow::Resul
     let watch_error: serde_json::Value =
         serde_json::from_str(&sp(&["docs", "whiteboard", "watch", "--schema", "error"])?)?;
     assert!(watch_error["properties"].get("error").is_some());
+    let edit_schema: serde_json::Value =
+        serde_json::from_str(&sp(&["docs", "whiteboard", "edit", "--schema"])?)?;
+    assert!(
+        edit_schema["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("changes.text"))
+    );
+    assert!(sp(&["whiteboard", "edit", "--help"])?.contains("explicitly approved elements"));
     let update_help = sp(&["block", "update", "--help"])?;
     assert!(update_help.contains("Example: sp block update"));
     assert!(!update_help.contains("Usage: sp block create"));
@@ -1380,6 +1388,31 @@ fn suggestion_submission_requires_a_running_authorized_workspace() -> anyhow::Re
         path,
         "--idempotency-key",
         "review-01",
+        "--json",
+    ])?;
+    assert!(!denied.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&denied.stderr)?["error"]["code"],
+        "session_unavailable"
+    );
+    std::fs::write(
+        &patch,
+        r#"{"version":1,"ops":[{"op":"update","id":"el_0","changes":{"text":"Do not commit"}}]}"#,
+    )?;
+    let denied = sp(&[
+        "whiteboard",
+        "edit",
+        "--session",
+        &token,
+        "--doc",
+        "doc_1",
+        "blk_1",
+        "--if-revision",
+        "rev_1_1",
+        "--file",
+        path,
+        "--idempotency-key",
+        "offline-edit",
         "--json",
     ])?;
     assert!(!denied.status.success());

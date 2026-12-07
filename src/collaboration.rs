@@ -21,6 +21,8 @@ use crate::{
     workspace::{DocumentResponse, DocumentResult, parse_id},
 };
 
+mod edits;
+pub(crate) use edits::EditPermission;
 mod suggestions;
 pub(crate) use suggestions::SuggestionReceipt;
 
@@ -83,6 +85,8 @@ pub(crate) enum SessionRequest {
         mode: SessionMode,
         minutes: u32,
         agent: String,
+        #[serde(default)]
+        edit: Option<EditPermission>,
     },
     StatusWhiteboardSession {
         token: String,
@@ -94,6 +98,10 @@ pub(crate) enum SessionRequest {
     SubmitWhiteboardSuggestion {
         token: String,
         title: String,
+        request: crate::whiteboard_apply::ApplyRequest,
+    },
+    ApplyWhiteboardEdit {
+        token: String,
         request: crate::whiteboard_apply::ApplyRequest,
     },
 }
@@ -145,6 +153,8 @@ pub(crate) struct SessionReport {
     bounds: [f32; 4],
     mode: SessionMode,
     expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit: Option<EditPermission>,
 }
 
 struct Grant {
@@ -165,6 +175,7 @@ struct Grant {
     epoch: u64,
     baseline: String,
     suggestions: Vec<suggestions::Suggestion>,
+    edit: Option<EditPermission>,
 }
 
 impl Grant {
@@ -199,6 +210,7 @@ impl Grant {
                 bounds: self.region.0,
                 mode: self.mode,
                 expires_at: self.expires.to_rfc3339(),
+                edit: self.edit.clone(),
             },
         })
     }
@@ -323,6 +335,9 @@ pub(crate) async fn dispatch_session_request(
                 this.submit_whiteboard_suggestion(&token, &title, request, window, cx)
             })
             .unwrap_or_else(|_| unavailable()),
+        SessionRequest::ApplyWhiteboardEdit { token, request } => {
+            edits::dispatch(&token, request, view, cx).await
+        }
         command => match view.update(cx, |this, cx| this.session_control(command, cx)) {
             Ok(result) => result.unwrap_or_else(failed),
             Err(_) => unavailable(),
@@ -401,6 +416,7 @@ impl Scratchpad {
             mode,
             minutes,
             agent,
+            mut edit,
         } = request
         else {
             return Ok(match request {
@@ -433,6 +449,16 @@ impl Scratchpad {
             return Ok(DocumentResponse::error(
                 "invalid_input",
                 "provide finite positive bounds, 1–120 minutes, and an agent label up to 128 bytes",
+            ));
+        }
+        if match (mode, &mut edit) {
+            (SessionMode::Edit, Some(permission)) => !permission.validate(Region(bounds)),
+            (SessionMode::Edit, None) | (_, Some(_)) => true,
+            (_, None) => false,
+        } {
+            return Ok(DocumentResponse::error(
+                "invalid_input",
+                "Edit requires --write-bounds inside the read bounds and 1–8 unique --allow-text element IDs",
             ));
         }
         let Some(document_model) = self
@@ -485,6 +511,7 @@ impl Scratchpad {
             epoch: 0,
             baseline: String::new(),
             suggestions: Vec::new(),
+            edit,
             expiration: Self::schedule_session_expiry(PENDING_LIFETIME, cx),
         };
         let response = grant.response(true);
@@ -634,6 +661,13 @@ impl Scratchpad {
                                 div()
                                     .text_xs()
                                     .child("The agent may send this area to its model provider.")
+                            }))
+                            .children(grant.edit.as_ref().map(|edit| {
+                                let [x, y, w, h] = edit.bounds;
+                                div().text_xs().child(format!(
+                                    "Can replace text in {} within [{x}, {y}, {w}, {h}]",
+                                    edit.text_elements.join(", ")
+                                ))
                             })),
                     )
                     .child(
@@ -678,6 +712,7 @@ mod tests {
                 epoch: 1,
                 baseline: "watch_3_4".to_owned(),
                 suggestions: Vec::new(),
+                edit: None,
             }],
             ..Default::default()
         };

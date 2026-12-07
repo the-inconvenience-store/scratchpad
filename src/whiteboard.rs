@@ -38,8 +38,7 @@ use crate::{
     language::{PLAIN_TEXT_ID, detect_syntax},
     model::{Block, BlockKind, BlockLayout},
     store::StoreError,
-    whiteboard_apply::ScopeFence,
-    whiteboard_apply::{ApplyRequest, PublishedBoard, PublishedOrder},
+    whiteboard_apply::{ApplyRequest, GuardedApply, PublishedBoard, PublishedOrder, ScopeFence},
     whiteboard_revert::HistoryRequest,
     workspace::DocumentResponse,
 };
@@ -723,6 +722,39 @@ impl Scratchpad {
         cx: &mut Context<Self>,
     ) -> DocumentResponse {
         self.execute_scoped_whiteboard_apply(command, None, window, cx)
+    }
+
+    pub(crate) fn try_session_whiteboard_apply(
+        &mut self,
+        request: GuardedApply<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DocumentResponse> {
+        match self.store.whiteboard_apply_receipt(&request) {
+            Ok(Some(receipt)) => return Some(receipt),
+            Ok(None) => {}
+            Err(error) => {
+                return Some(DocumentResponse::error(
+                    "workspace_error",
+                    format!("{error:#}"),
+                ));
+            }
+        }
+        // Never block the owner on a save or replace a live interaction. The background
+        // saver can finish before the next attempt; it must then satisfy the revision.
+        if self
+            .documents
+            .iter()
+            .any(|doc| doc.id == self.active_document_id && doc.public_id == request.document)
+            && (self.dirty_since.is_some() || self.content_edit_pending(window, cx))
+        {
+            return None;
+        }
+        let result = self.store.try_apply_whiteboard(request);
+        if matches!(&result, Err(StoreError::WriterBusy)) {
+            return None;
+        }
+        Some(self.publish_whiteboard_transaction(result, cx))
     }
 
     pub(crate) fn execute_scoped_whiteboard_apply(

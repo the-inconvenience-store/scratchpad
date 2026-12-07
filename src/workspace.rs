@@ -1163,6 +1163,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         DocumentCommand::Session(SessionRequest::SubmitWhiteboardSuggestion { .. }) => Some(
             "retry the suggestion with the original idempotency key while the session is active",
         ),
+        DocumentCommand::Session(SessionRequest::ApplyWhiteboardEdit { .. }) => Some(
+            "retry the edit with the original patch, revision, and idempotency key while the session is active",
+        ),
         DocumentCommand::Write(_)
         | DocumentCommand::TextBlock(
             TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. },

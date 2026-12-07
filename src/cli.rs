@@ -17,7 +17,7 @@ use gpui::{Context, Window};
 
 use crate::{
     app::Scratchpad,
-    collaboration::{ScopedRead, SessionMode, SessionRequest},
+    collaboration::{EditPermission, ScopedRead, SessionMode, SessionRequest},
     diagnostics_cli::DiagnosticsKind,
     keybind_cli::KeybindingRequest,
     language::{detect_syntax, syntax_for_path},
@@ -788,6 +788,11 @@ fn run_whiteboards(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> 
     {
         return run_whiteboard_apply(rest, BatchInput::Patch, help);
     }
+    if let [command, rest @ ..] = args
+        && command == "edit"
+    {
+        return run_whiteboard_edit(rest, help);
+    }
     if let [diagram, import, rest @ ..] = args
         && diagram == "diagram"
         && import == "import"
@@ -804,6 +809,7 @@ Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --element <id> [--session <token>] [--json]
        sp whiteboard apply --help
+       sp whiteboard edit --help
        sp whiteboard diagram import --help
        sp whiteboard suggest --help
        sp whiteboard render --help
@@ -931,6 +937,52 @@ Example: sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --
         ),
         Ok(None) => DocumentResponse::error("invalid_input", usage),
         Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
+    };
+    output_response(response, json)
+}
+
+fn run_whiteboard_edit(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp whiteboard edit --session <token> --doc <id> <board> --if-revision <revision> --file <patch> --idempotency-key <key> [--json]
+
+Replace text in explicitly approved elements of an active Edit session.
+Use a version 1 patch with update operations containing only changes.text.
+Use - for stdin. Read the current revision with sp whiteboard inspect --session.
+Text must fit the approved write region before and after the edit. To propose
+other changes, use a separate review. Retry an unknown outcome with the same
+patch, revision, and key.
+
+Example: sp whiteboard edit --session \"$session\" --doc doc_2 blk_1 --if-revision rev_2_5 --file summary.json --idempotency-key summary-01 --json";
+    if matches!(args,[flag] if flag == "--help" || flag == "-h") {
+        writeln!(help, "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (command_args, json) = match args.split_last() {
+        Some((flag, rest)) if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let response = match command_args {
+        [flag, token, rest @ ..] if flag == "--session" => {
+            match parse_whiteboard_apply(rest, BatchInput::Patch) {
+                Ok(Some(request))
+                    if request.key.is_some()
+                        && token.to_str().is_some_and(|token| token.len() == 64) =>
+                {
+                    execute_command(
+                        token.to_str().map(|token| {
+                            DocumentCommand::Session(SessionRequest::ApplyWhiteboardEdit {
+                                token: token.to_owned(),
+                                request,
+                            })
+                        }),
+                        USAGE,
+                    )
+                }
+                Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
+                _ => DocumentResponse::error("invalid_input", USAGE),
+            }
+        }
+        _ => DocumentResponse::error("invalid_input", USAGE),
     };
     output_response(response, json)
 }
@@ -1087,10 +1139,12 @@ fn parse_whiteboard_render(args: &[OsString]) -> Option<(WhiteboardRequest, &Pat
 
 fn run_whiteboard_sessions(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
-Usage: sp whiteboard session request --doc <id> <board> --bounds <x,y,w,h> --agent <label> --mode <observe|suggest|edit> --minutes <1..120> [--json]
+Usage: sp whiteboard session request --doc <id> <board> --bounds <x,y,w,h> --agent <label> --mode <observe|suggest|edit> --minutes <1..120> [--write-bounds <x,y,w,h> --allow-text <element>...] [--json]
        sp whiteboard session status <token> [--json]
 
 Ask for permission in the running Scratchpad app. Approval is required before using the token with sp whiteboard inspect or watch.
+Edit requires --write-bounds inside the read region and 1–8 --allow-text element IDs.
+Approval allows text replacement on those elements only; see sp docs whiteboard edit.
 The human can pause, resume, or end the session. Restart a resumed watch without --since.
 Treat the returned token as a credential.
 
@@ -1112,6 +1166,8 @@ Example: sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --
             let mut agent = None;
             let mut mode = None;
             let mut minutes = None;
+            let mut write_bounds = None;
+            let mut text_elements = Vec::new();
             let mut args = options.iter();
             while let Some(flag) = args.next() {
                 let value = args.next()?.to_str()?;
@@ -1120,8 +1176,17 @@ Example: sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --
                     "--agent" if agent.is_none() => agent = Some(value.to_owned()),
                     "--mode" if mode.is_none() => mode = Some(SessionMode::parse(value)?),
                     "--minutes" if minutes.is_none() => minutes = Some(value.parse().ok()?),
+                    "--write-bounds" if write_bounds.is_none() => {
+                        write_bounds = Some(parse_region(value)?)
+                    }
+                    "--allow-text" if text_elements.len() < 8 => {
+                        text_elements.push(value.to_owned())
+                    }
                     _ => return None,
                 }
+            }
+            if write_bounds.is_none() && !text_elements.is_empty() {
+                return None;
             }
             Some(SessionRequest::RequestWhiteboardSession {
                 document: document.to_str()?.to_owned(),
@@ -1130,6 +1195,10 @@ Example: sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --
                 mode: mode?,
                 minutes: minutes?,
                 agent: agent?,
+                edit: write_bounds.map(|bounds| EditPermission {
+                    bounds,
+                    text_elements,
+                }),
             })
         }
         _ => None,
