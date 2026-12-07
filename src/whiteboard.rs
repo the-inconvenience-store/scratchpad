@@ -726,7 +726,19 @@ impl Scratchpad {
             Ok(None) => {}
             Err(error) => return DocumentResponse::error("workspace_error", format!("{error:#}")),
         }
-        if let Some(error) =
+        if request.key.is_none() {
+            if self
+                .documents
+                .iter()
+                .any(|doc| doc.id == self.active_document_id && doc.public_id == request.document)
+                && (self.dirty_since.is_some() || self.content_edit_pending(window, cx))
+            {
+                return DocumentResponse::error(
+                    "busy",
+                    "wait for the current document edit to save, then read its revision again",
+                );
+            }
+        } else if let Some(error) =
             self.settle_content_read(|active| active == request.document, window, cx)
         {
             return error;
@@ -838,13 +850,7 @@ impl Scratchpad {
         if !reads_document(active.public_id) {
             return None;
         }
-        let content_pending = if let Some(board) = self.active_whiteboard() {
-            board.read(cx).has_pending_content_change()
-        } else {
-            self.editor.focus_handle(cx).is_focused(window)
-                && self.editor_text_composing(window, cx)
-        };
-        if content_pending {
+        if self.content_edit_pending(window, cx) {
             return Some(DocumentResponse::error(
                 "busy",
                 "finish the current content edit before reading this document",
@@ -856,6 +862,15 @@ impl Scratchpad {
                 format!("could not settle pending edits: {error}"),
             )
         })
+    }
+
+    fn content_edit_pending(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(board) = self.active_whiteboard() {
+            board.read(cx).has_pending_content_change()
+        } else {
+            self.editor.focus_handle(cx).is_focused(window)
+                && self.editor_text_composing(window, cx)
+        }
     }
 
     fn whiteboard_changed(

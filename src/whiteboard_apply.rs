@@ -47,6 +47,9 @@ enum Operation {
         to: Endpoint,
         #[serde(default)]
         dashed: bool,
+        /// Stack this arrow under an element created earlier in this batch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        behind: Option<String>,
     },
     Update {
         id: String,
@@ -454,13 +457,14 @@ impl WhiteboardPatch {
         for (index, operation) in self.ops.iter().enumerate() {
             let result = match operation {
                 Operation::Create { reference, element } => element.build().and_then(|element| {
-                    insert(scene, &mut references, reference.as_deref(), element)
+                    insert(scene, &mut references, reference.as_deref(), element).map(drop)
                 }),
                 Operation::Connect {
                     reference,
                     from,
                     to,
                     dashed,
+                    behind,
                 } => connect(
                     scene,
                     &mut references,
@@ -468,7 +472,24 @@ impl WhiteboardPatch {
                     from,
                     to,
                     *dashed,
-                ),
+                )
+                .and_then(|element| {
+                    if let Some(reference) = behind {
+                        let neighbor = *references
+                            .get(reference)
+                            .ok_or("behind must name an earlier reference in this patch")?;
+                        let placement = RelativePlacement {
+                            element,
+                            neighbor,
+                            before: true,
+                        };
+                        if element == neighbor || !placement.apply(&mut scene.elements) {
+                            return Err("behind must refer to an earlier surviving element");
+                        }
+                        placements.push(placement);
+                    }
+                    Ok(())
+                }),
                 Operation::Update { id, changes } => find_mut(scene, id).and_then(|element| {
                     changes.apply(element)?;
                     if changes.bounds.is_some() || changes.text.is_some() {
@@ -694,7 +715,7 @@ fn insert(
     refs: &mut HashMap<String, u64>,
     reference: Option<&str>,
     mut element: Element,
-) -> Result<(), &'static str> {
+) -> Result<u64, &'static str> {
     if reference.is_some_and(|alias| !valid_reference(alias) || refs.contains_key(alias)) {
         return Err("use unique references of 1–64 letters, digits, underscores or hyphens");
     }
@@ -712,8 +733,9 @@ fn insert(
     if let Some(reference) = reference {
         refs.insert(reference.to_owned(), element.id);
     }
+    let id = element.id;
     scene.elements.push(element);
-    Ok(())
+    Ok(id)
 }
 
 impl Endpoint {
@@ -780,7 +802,7 @@ fn connect(
     from: &Endpoint,
     to: &Endpoint,
     dashed: bool,
-) -> Result<(), &'static str> {
+) -> Result<u64, &'static str> {
     let (start, from) = endpoint(scene, refs, from)?;
     let (end, to) = endpoint(scene, refs, to)?;
     let line = segment(from, to, Some(start), Some(end), dashed)?;

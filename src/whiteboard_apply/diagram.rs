@@ -5,8 +5,11 @@ use serde::Deserialize;
 
 use super::{
     Endpoint, MAX_OPS, NewElement, Operation, Rect, Side, WhiteboardPatch, valid_reference,
+    valid_text,
 };
 
+/// A diagram with unique node and optional edge IDs. Use at most 128 nodes
+/// and edges combined. Every edge connects two distinct nodes in this diagram.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Diagram {
@@ -44,8 +47,11 @@ enum Shape {
 #[serde(deny_unknown_fields)]
 struct Edge {
     #[schemars(length(min = 1, max = 64), regex(pattern = r"^[A-Za-z0-9_-]+$"))]
+    /// Optional receipt reference, unique across nodes and edges.
     id: Option<String>,
+    /// ID of the source node in this diagram.
     from: String,
+    /// ID of a different target node in this diagram.
     to: String,
 }
 
@@ -119,6 +125,7 @@ impl Diagram {
             }
         }
         let mut rows = vec![0; count];
+        let first_node = self.nodes[0].id.clone();
         let mut ops = Vec::with_capacity(operation_count);
         for (node, &column) in self.nodes.into_iter().zip(&columns) {
             let row = &mut rows[column];
@@ -129,6 +136,10 @@ impl Diagram {
                 height: 64.,
                 rotation: None,
             };
+            bounds.apply(2., 0.)?;
+            if !valid_text(&node.label) {
+                return Err(format!("diagram label for {:?} exceeds 16 KiB", node.id));
+            }
             *row += 1;
             let label = Some(node.label);
             let element = match node.shape {
@@ -143,6 +154,9 @@ impl Diagram {
         }
         for (edge, (from, to)) in self.edges.into_iter().zip(connections) {
             let (source, target) = match columns[from].cmp(&columns[to]) {
+                std::cmp::Ordering::Less if columns[to] - columns[from] > 1 => {
+                    (Side::Top, Side::Top)
+                }
                 std::cmp::Ordering::Less => (Side::Right, Side::Left),
                 std::cmp::Ordering::Greater => (Side::Left, Side::Right),
                 std::cmp::Ordering::Equal if from < to => (Side::Bottom, Side::Top),
@@ -159,6 +173,7 @@ impl Diagram {
                     side: target,
                 },
                 dashed: false,
+                behind: Some(first_node.clone()),
             });
         }
         Ok(WhiteboardPatch {

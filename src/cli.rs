@@ -760,9 +760,9 @@ Usage: sp whiteboard diagram import --doc <id> <board> --if-revision <revision> 
 
 Import a version 1 JSON diagram as editable shapes and attached arrows without changing focus. Use - for stdin.
 Provide at least one node and up to 128 total nodes and edges. Nodes have an id, label, and optional shape (rect, diamond, ellipse).
-Edges name existing node IDs in from and to; optional edge IDs appear beside node IDs in references.
+Edges connect distinct nodes in the diagram. Optional edge IDs appear beside node IDs in references; all IDs must be unique.
 Set origin to [x,y] to place the diagram. Acyclic edges flow left to right; cyclic nodes use an extra column.
-Use sp docs whiteboard diagram import --schema for the input schema. Preview writes nothing.
+Use sp docs whiteboard diagram import --schema for the input schema. Preview writes nothing; if busy, wait for autosave and read the revision again.
 
 Example: sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --file flow.json --dry-run --json";
     let usage = match input {

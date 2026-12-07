@@ -930,7 +930,7 @@ fn diagram_import_is_an_atomic_retryable_native_batch() -> anyhow::Result<()> {
     };
     let mut input = json!({"version":1,"origin":[100,100],"nodes":[
         {"id":"start","label":"Start"},{"id":"check","label":"Check","shape":"diamond"},{"id":"done","label":"Done"}
-    ],"edges":[{"from":"start","to":"check","id":"next"},{"from":"check","to":"done"}]});
+    ],"edges":[{"from":"start","to":"check","id":"next"},{"from":"check","to":"done"},{"from":"start","to":"done","id":"shortcut"}]});
     assert_eq!(
         import(&["--dry-run"], &input, None)?,
         import(&["--dry-run"], &input, None)?
@@ -943,6 +943,14 @@ fn diagram_import_is_an_atomic_retryable_native_batch() -> anyhow::Result<()> {
     )?;
     assert_eq!(overview()?, before);
     input["edges"][1]["to"] = json!("done");
+    input["origin"] = json!([1_000_000, 0]);
+    import(
+        &["--idempotency-key", "import-diagram"],
+        &input,
+        Some("invalid_input"),
+    )?;
+    assert_eq!(overview()?, before);
+    input["origin"] = json!([100, 100]);
     let applied = import(&["--idempotency-key", "import-diagram"], &input, None)?;
     assert_eq!(
         import(&["--idempotency-key", "import-diagram"], &input, None)?,
@@ -974,6 +982,10 @@ fn diagram_import_is_an_atomic_retryable_native_batch() -> anyhow::Result<()> {
     assert_eq!(check["bounds"], json!([330.0, 100.0, 144.0, 64.0]));
     assert_eq!(next["start_anchor"]["element"], start["id"]);
     assert_eq!(next["end_anchor"]["element"], check["id"]);
+    let shortcut = get("shortcut")?;
+    assert!(shortcut["z_index"].as_u64() < check["z_index"].as_u64());
+    assert_eq!(shortcut["geometry"]["start"], json!([172.0, 100.0]));
+    assert_eq!(shortcut["geometry"]["end"], json!([632.0, 100.0]));
     Ok(())
 }
 
