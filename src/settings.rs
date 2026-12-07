@@ -21,9 +21,10 @@ use crate::{
     cli,
     editor_preferences::{EditorPreferenceId, EditorPreferences},
     global_capture::{GlobalCaptureService, capture_binding_for_key},
+    keybind_cli::KeybindingRequest,
     keybinds::{
-        self, BINDING_DEFINITIONS, BindingDefinition, BindingId, KeybindingConfig, OpenSettings,
-        definition_categories, display_binding,
+        self, BINDING_DEFINITIONS, BindingDefinition, BindingId, KeybindingConfig, KeybindingError,
+        OpenSettings, definition_categories, display_binding,
     },
     preferences_cli::PreferenceRequest,
     spellcheck::set_spellcheck_enabled,
@@ -332,14 +333,17 @@ impl SettingsView {
     }
 
     fn save_recorded_binding(&mut self, id: BindingId, binding: String, cx: &mut Context<Self>) {
-        match keybinds::replace(&self.store, &mut self.config, id, &binding, cx) {
+        match Self::persist_keybinding(
+            &self.store,
+            &mut self.config,
+            &self.global_capture,
+            id,
+            &binding,
+            cx,
+        ) {
             Ok(()) => {
-                if id == BindingId::CaptureSelectedText {
-                    self.global_capture.set_binding(&binding);
-                }
                 self.recording = None;
                 self.error = None;
-                cx.emit(KeybindingChanged { id, binding });
             }
             Err(error) => self.error = Some((id, error.to_string())),
         }
@@ -347,20 +351,50 @@ impl SettingsView {
     }
 
     fn reset_binding(&mut self, id: BindingId, cx: &mut Context<Self>) {
-        match keybinds::reset(&self.store, &mut self.config, id, cx) {
-            Ok(()) => {
-                if id == BindingId::CaptureSelectedText {
-                    self.global_capture.set_binding(self.config.binding(id));
-                }
-                self.error = None;
-                cx.emit(KeybindingChanged {
-                    id,
-                    binding: self.config.binding(id).to_owned(),
-                });
-            }
+        match Self::persist_keybinding(
+            &self.store,
+            &mut self.config,
+            &self.global_capture,
+            id,
+            keybinds::default_binding(id),
+            cx,
+        ) {
+            Ok(()) => self.error = None,
             Err(error) => self.error = Some((id, error.to_string())),
         }
         cx.notify();
+    }
+
+    pub(crate) fn execute_keybinding(
+        &mut self,
+        command: KeybindingRequest,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
+        command.execute(&mut self.config, |config, id, binding| {
+            Self::persist_keybinding(&self.store, config, &self.global_capture, id, binding, cx)?;
+            self.error = None;
+            cx.notify();
+            Ok(())
+        })
+    }
+
+    fn persist_keybinding(
+        store: &Store,
+        config: &mut KeybindingConfig,
+        capture: &GlobalCaptureService,
+        id: BindingId,
+        binding: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), KeybindingError> {
+        keybinds::replace(store, config, id, binding, cx)?;
+        if id == BindingId::CaptureSelectedText {
+            capture.set_binding(binding);
+        }
+        cx.emit(KeybindingChanged {
+            id,
+            binding: binding.to_owned(),
+        });
+        Ok(())
     }
 
     pub(crate) fn keybinding(&self, id: BindingId) -> &str {

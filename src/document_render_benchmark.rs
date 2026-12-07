@@ -12,6 +12,7 @@ mod editor;
 mod editor_preferences;
 mod footer;
 mod global_capture;
+mod keybind_cli;
 mod keybinds;
 mod language;
 mod model;

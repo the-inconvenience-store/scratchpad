@@ -9,6 +9,7 @@ mod editor;
 mod editor_preferences;
 mod footer;
 mod global_capture;
+mod keybind_cli;
 mod keybinds;
 mod language;
 mod model;
@@ -224,6 +225,8 @@ fn run_app() -> Result<()> {
                         }
                         DocumentCommand::Preferences(command) =>
                             preferences_cli::dispatch_preference(command, &document_view, cx),
+                        DocumentCommand::Keybindings(command) =>
+                            keybind_cli::dispatch_keybinding(command, &document_view, cx),
                         DocumentCommand::Diagnostics(command) => {
                             let store = query_store.clone();
                             let rates = document_view.update(cx, |_, cx| calculation::calculation_snapshot(cx).1).unwrap_or_default();

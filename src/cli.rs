@@ -19,6 +19,7 @@ use crate::{
     app::Scratchpad,
     collaboration::{ScopedRead, SessionMode, SessionRequest},
     diagnostics_cli::DiagnosticsKind,
+    keybind_cli::KeybindingRequest,
     language::{detect_syntax, syntax_for_path},
     preferences_cli::PreferenceRequest,
     search_cli::parse_search,
@@ -65,6 +66,7 @@ Usage: sp
        sp spellcheck --doc <id> <block> [--json]
        sp theme --help
        sp prefs --help
+       sp keybind --help
 
 With no arguments, open Scratchpad. With files, import them into the active document.
 
@@ -144,6 +146,11 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
             if arg == "prefs" && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
             return run_preferences(rest);
+        }
+        [arg, rest @ ..]
+            if arg == "keybind" && !args.iter().all(|path| Path::new(path).is_file()) =>
+        {
+            return run_keybindings(rest);
         }
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
@@ -931,6 +938,74 @@ Example: sp prefs set spellcheck false --json";
     )
 }
 
+fn run_keybindings(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp keybind list [--json]
+       sp keybind get <action> [--json]
+       sp keybind set <action> <shortcut> [--json]
+       sp keybind reset <action> [--json]
+
+Manage registered shortcuts without moving focus. Use secondary for Command on macOS or Control elsewhere.
+Quote a sequence as one argument. The capture-selected-text action uses double-shift, double-control,
+double-option or double-command.
+
+Example: sp keybind set create-block-after secondary-alt-j --json";
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    let help = match args {
+        [flag] if flag == "--help" || flag == "-h" => Some(USAGE),
+        [leaf, flag] if flag == "--help" || flag == "-h" => match leaf.to_str() {
+            Some("list") => Some(
+                "Usage: sp keybind list [--json]\n\nList registered actions and their current and default shortcuts.\n\nExample: sp keybind list --json",
+            ),
+            Some("get") => Some(
+                "Usage: sp keybind get <action> [--json]\n\nRead one shortcut without modifying it.\n\nExample: sp keybind get create-block-after --json",
+            ),
+            Some("set") => Some(
+                "Usage: sp keybind set <action> <shortcut> [--json]\n\nSave and apply a shortcut without moving focus. Conflicts fail without changing either action. Use secondary for Command on macOS or Control elsewhere.\n\nExample: sp keybind set create-block-after secondary-alt-j --json",
+            ),
+            Some("reset") => Some(
+                "Usage: sp keybind reset <action> [--json]\n\nRestore the registered default without moving focus. If another action uses that shortcut, reset fails.\n\nExample: sp keybind reset create-block-after --json",
+            ),
+            _ => Some(USAGE),
+        },
+        _ => None,
+    };
+    if let Some(help) = help {
+        writeln!(io::stdout().lock(), "{help}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let command = match args {
+        [command] if command == "list" => Some(KeybindingRequest::ListKeybindings),
+        [command, action] if command == "get" => {
+            action
+                .to_str()
+                .map(|action| KeybindingRequest::GetKeybinding {
+                    action: action.to_owned(),
+                })
+        }
+        [command, action] if command == "reset" => {
+            action
+                .to_str()
+                .map(|action| KeybindingRequest::ResetKeybinding {
+                    action: action.to_owned(),
+                })
+        }
+        [command, action, binding] if command == "set" => action
+            .to_str()
+            .zip(binding.to_str())
+            .map(|(action, binding)| KeybindingRequest::SetKeybinding {
+                action: action.to_owned(),
+                binding: binding.to_owned(),
+            }),
+        _ => None,
+    };
+    output_response(
+        execute_command(command.map(DocumentCommand::Keybindings), USAGE),
+        json,
+    )
+}
+
 fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
     if matches!(response.result, DocumentResult::SpellingInput { .. }) {
         bail!("unexpected internal spelling input");
@@ -1008,6 +1083,14 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
             }
             DocumentResult::Preferences { preferences } => {
                 serde_json::to_writer_pretty(&mut stdout, &preferences)?;
+                writeln!(stdout)?;
+            }
+            DocumentResult::Keybinding { keybinding } => {
+                serde_json::to_writer_pretty(&mut stdout, &keybinding)?;
+                writeln!(stdout)?;
+            }
+            DocumentResult::Keybindings { keybindings } => {
+                serde_json::to_writer_pretty(&mut stdout, &keybindings)?;
                 writeln!(stdout)?;
             }
             DocumentResult::Session { session } => {

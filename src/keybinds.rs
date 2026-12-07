@@ -456,13 +456,25 @@ impl KeybindingConfig {
 
     pub fn conflict(&self, id: BindingId, binding: &str) -> Option<BindingId> {
         self.bindings.iter().find_map(|(other_id, other_binding)| {
-            (*other_id != id && other_binding == binding).then_some(*other_id)
+            (*other_id != id
+                && (other_binding == binding
+                    || (id != BindingId::CaptureSelectedText
+                        && *other_id != BindingId::CaptureSelectedText
+                        && equivalent_shortcut(other_binding, binding))))
+            .then_some(*other_id)
         })
     }
+}
 
-    pub fn set(&mut self, id: BindingId, binding: String) {
-        self.bindings.insert(id, binding);
-    }
+fn equivalent_shortcut(left: &str, right: &str) -> bool {
+    let identity = |part: &str| {
+        Keystroke::parse(part)
+            .ok()
+            .map(|stroke| (stroke.modifiers, stroke.key))
+    };
+    left.split_whitespace()
+        .map(identity)
+        .eq(right.split_whitespace().map(identity))
 }
 
 #[derive(Debug, Error)]
@@ -639,32 +651,34 @@ pub fn replace(
     binding: &str,
     cx: &mut App,
 ) -> Result<(), KeybindingError> {
-    validate_binding_for(id, binding)?;
-    if let Some(conflict) = config.conflict(id, binding) {
-        return Err(KeybindingError::Conflict(conflict.title()));
-    }
-
-    let previous = config.binding(id).to_owned();
-    let persisted = (binding != default_binding(id)).then_some(binding);
-    store
-        .set_keybinding(id.storage_key(), persisted)
-        .map_err(KeybindingError::Store)?;
+    let previous = persist_binding(store, config, id, binding)?;
     if uses_gpui_key_binding(id) {
-        bind_replacement(cx, id, &previous, binding);
+        bind_replacement(
+            cx,
+            id,
+            previous.as_deref().unwrap_or_else(|| default_binding(id)),
+            binding,
+        );
     }
-    config.set(id, binding.to_owned());
     install_native_menus(cx);
     Ok(())
 }
 
-pub fn reset(
+pub(crate) fn persist_binding(
     store: &Store,
     config: &mut KeybindingConfig,
     id: BindingId,
-    cx: &mut App,
-) -> Result<(), KeybindingError> {
-    let default = default_binding(id);
-    replace(store, config, id, default, cx)
+    binding: &str,
+) -> Result<Option<String>, KeybindingError> {
+    validate_binding_for(id, binding)?;
+    if let Some(conflict) = config.conflict(id, binding) {
+        return Err(KeybindingError::Conflict(conflict.title()));
+    }
+    let persisted = (binding != default_binding(id)).then_some(binding);
+    store
+        .set_keybinding(id.storage_key(), persisted)
+        .map_err(KeybindingError::Store)?;
+    Ok(config.bindings.insert(id, binding.to_owned()))
 }
 
 pub fn display_binding(binding: &str) -> String {
@@ -691,7 +705,12 @@ pub fn validate_binding(binding: &str) -> Result<(), KeybindingError> {
     Ok(())
 }
 
-fn validate_binding_for(id: BindingId, binding: &str) -> Result<(), KeybindingError> {
+pub(crate) fn validate_binding_for(id: BindingId, binding: &str) -> Result<(), KeybindingError> {
+    if binding.len() > 256 {
+        return Err(KeybindingError::Invalid(
+            "a shortcut may be at most 256 bytes".to_owned(),
+        ));
+    }
     if id == BindingId::CaptureSelectedText {
         return crate::global_capture::is_capture_binding(binding)
             .then_some(())
@@ -711,7 +730,7 @@ fn definition(id: BindingId) -> &'static BindingDefinition {
         .unwrap_or(&BINDING_DEFINITIONS[0])
 }
 
-fn default_binding(id: BindingId) -> &'static str {
+pub(crate) fn default_binding(id: BindingId) -> &'static str {
     match id {
         BindingId::CreateDocument => "secondary-n",
         BindingId::OpenDocument => "secondary-o",

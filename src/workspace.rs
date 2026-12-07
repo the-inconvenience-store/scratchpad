@@ -24,6 +24,7 @@ use crate::{
     collaboration::{SessionReport, SessionRequest},
     diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest, SpellingInput},
     documents::Document,
+    keybind_cli::{self, KeybindingReport, KeybindingRequest},
     preferences_cli::{PreferenceReport, PreferenceRequest},
     search_cli::{SearchHit, SearchRequest},
     store::{
@@ -371,6 +372,7 @@ pub(crate) enum DocumentCommand {
     Deletion(DocumentDeletion),
     Theme(ThemeRequest),
     Preferences(PreferenceRequest),
+    Keybindings(KeybindingRequest),
     Watch(WatchRequest),
     Session(SessionRequest),
 }
@@ -655,6 +657,12 @@ pub(crate) enum DocumentResult {
     Preferences {
         preferences: Vec<PreferenceReport>,
     },
+    Keybinding {
+        keybinding: KeybindingReport,
+    },
+    Keybindings {
+        keybindings: Vec<KeybindingReport>,
+    },
     Watch {
         watch: WatchBatch,
     },
@@ -879,6 +887,11 @@ impl Workspace {
         {
             return Ok(DocumentResponse::error("invalid_input", message));
         }
+        if let DocumentCommand::Keybindings(command) = &command
+            && let Err(error) = command.validate()
+        {
+            return Ok(keybind_cli::binding_error(error));
+        }
         match self.lock()? {
             WorkspaceAccess::Owned(owner) => {
                 if matches!(command, DocumentCommand::Session(_)) {
@@ -934,6 +947,7 @@ impl Workspace {
                     DocumentCommand::Preferences(command) => {
                         command.execute_stored(&store).map_err(Into::into)
                     }
+                    DocumentCommand::Keybindings(command) => Ok(command.execute_stored(&store)),
                     DocumentCommand::Watch(command) => command.execute(&store).map_err(Into::into),
                     DocumentCommand::Session(_) => unreachable!("sessions require the live owner"),
                 }
@@ -1050,6 +1064,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         DocumentCommand::Preferences(
             PreferenceRequest::SetPreference { .. } | PreferenceRequest::ResetPreference { .. },
         ) => Some("inspect the saved value with sp prefs get <name> before retrying"),
+        DocumentCommand::Keybindings(
+            KeybindingRequest::SetKeybinding { .. } | KeybindingRequest::ResetKeybinding { .. },
+        ) => Some("inspect the saved shortcut with sp keybind get <action> before retrying"),
         _ => None,
     };
     let response: Result<DocumentResponse> = write_frame(

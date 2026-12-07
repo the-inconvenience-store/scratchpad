@@ -1067,3 +1067,52 @@ fn preferences_use_typed_values_and_reset_to_the_listed_default() -> anyhow::Res
     assert_eq!(call(&["get", "tab-width"], None)?["preference"]["value"], 8);
     Ok(())
 }
+
+#[test]
+fn keybinds_reject_equivalent_conflicts_and_restore_registered_defaults() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let call = |args: &[&str], expected_error: Option<&str>| -> anyhow::Result<serde_json::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .args(["--scratchpad-cli", "keybind"])
+            .args(args)
+            .arg("--json")
+            .output()?;
+        if let Some(code) = expected_error {
+            assert!(!output.status.success());
+            let reply: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(reply["error"]["code"], code);
+            Ok(reply)
+        } else {
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(serde_json::from_slice(&output.stdout)?)
+        }
+    };
+    let action = "create-block-after";
+    let conflict = "create-block-before";
+    let listing = call(&["list"], None)?;
+    let bindings = listing["keybindings"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing registered shortcuts"))?;
+    let default = bindings
+        .iter()
+        .find(|binding| binding["action"] == action)
+        .ok_or_else(|| anyhow::anyhow!("missing Block action"))?;
+    assert_eq!(default["binding"], "secondary-enter");
+    assert_eq!(
+        call(&["set", action, "secondary-alt-j"], None)?["keybinding"]["binding"],
+        "secondary-alt-j"
+    );
+    call(&["set", conflict, "alt-secondary-j"], Some("conflict"))?;
+    assert_eq!(
+        call(&["get", conflict], None)?["keybinding"]["binding"],
+        "alt-enter"
+    );
+    assert_eq!(call(&["reset", action], None)?["keybinding"], *default);
+    assert_eq!(call(&["get", action], None)?["keybinding"], *default);
+    Ok(())
+}
