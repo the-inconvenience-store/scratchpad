@@ -18,7 +18,7 @@ use gpui::{Context, Window};
 use crate::{
     app::Scratchpad,
     collaboration::{ScopedRead, SessionMode, SessionRequest},
-    diagnostics_cli::DiagnosticsRequest,
+    diagnostics_cli::DiagnosticsKind,
     language::{detect_syntax, syntax_for_path},
     search_cli::parse_search,
     theme_preferences::ThemeRequest,
@@ -61,6 +61,7 @@ Usage: sp
        sp search <query> [--doc <id>] [--limit <n>] [--json]
        sp syntax detect --doc <id> <block> [--json]
        sp calculate --doc <id> <block> [--json]
+       sp spellcheck --doc <id> <block> [--json]
        sp theme --help
 
 With no arguments, open Scratchpad. With files, import them into the active document.
@@ -109,7 +110,12 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
         [arg, rest @ ..]
             if arg == "calculate" && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
-            return run_diagnostics(rest, true);
+            return run_diagnostics(rest, DiagnosticsKind::Calculations);
+        }
+        [arg, rest @ ..]
+            if arg == "spellcheck" && !args.iter().all(|path| Path::new(path).is_file()) =>
+        {
+            return run_diagnostics(rest, DiagnosticsKind::Spellcheck);
         }
         [arg, command, rest @ ..]
             if arg == "syntax"
@@ -122,7 +128,7 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
                 } else {
                     &args[1..]
                 },
-                false,
+                DiagnosticsKind::Syntax,
             );
         }
         [arg, rest @ ..]
@@ -464,7 +470,7 @@ fn parse_block(args: &[OsString]) -> Result<Option<DocumentCommand>> {
     })
 }
 
-fn run_diagnostics(args: &[OsString], calculate: bool) -> Result<ExitCode> {
+fn run_diagnostics(args: &[OsString], kind: DiagnosticsKind) -> Result<ExitCode> {
     const SYNTAX_USAGE: &str = "\
 Usage: sp syntax detect --doc <id> <block> [--json]
 
@@ -479,10 +485,17 @@ Offsets are UTF-8 bytes in the saved body. Only a running app can supply cached 
 Inspect Blocks up to 1 MiB. Long formulas must be split into shorter formulas.
 
 Example: sp calculate --doc doc_2 blk_3 --json";
-    let usage = if calculate {
-        CALCULATION_USAGE
-    } else {
-        SYNTAX_USAGE
+    const SPELLCHECK_USAGE: &str = "\
+Usage: sp spellcheck --doc <id> <block> [--json]
+
+Check spelling in saved Plain Text or Markdown using the same preference and system dictionary as the editor.
+Ranges are UTF-8 byte offsets in the saved body. Returns at most 100 findings per Block.
+
+Example: sp spellcheck --doc doc_2 blk_3 --json";
+    let usage = match kind {
+        DiagnosticsKind::Syntax => SYNTAX_USAGE,
+        DiagnosticsKind::Calculations => CALCULATION_USAGE,
+        DiagnosticsKind::Spellcheck => SPELLCHECK_USAGE,
     };
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         writeln!(io::stdout().lock(), "{usage}")?;
@@ -490,26 +503,18 @@ Example: sp calculate --doc doc_2 blk_3 --json";
     }
     let json = args.last().is_some_and(|arg| arg == "--json");
     let args = if json { &args[..args.len() - 1] } else { args };
-    let command = match args {
-        [flag, document, block] if flag == "--doc" => document
-            .to_str()
-            .zip(block.to_str())
-            .map(|(document, block)| {
-                if calculate {
-                    DiagnosticsRequest::CalculateBlock {
-                        document: document.to_owned(),
-                        block: block.to_owned(),
-                    }
-                } else {
-                    DiagnosticsRequest::DetectSyntax {
-                        document: document.to_owned(),
-                        block: block.to_owned(),
-                    }
-                }
-            })
-            .map(DocumentCommand::Diagnostics),
-        _ => None,
-    };
+    let command =
+        match args {
+            [flag, document, block] if flag == "--doc" => document
+                .to_str()
+                .zip(block.to_str())
+                .map(|(document, block)| {
+                    DocumentCommand::Diagnostics(
+                        kind.request(document.to_owned(), block.to_owned()),
+                    )
+                }),
+            _ => None,
+        };
     output_response(execute_command(command, usage), json)
 }
 

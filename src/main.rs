@@ -225,8 +225,9 @@ fn run_app() -> Result<()> {
                             let store = query_store.clone();
                             let rates = document_view.update(cx, |_, cx| calculation::calculation_snapshot(cx).1).unwrap_or_default();
                             cx.background_executor().spawn(async move {
-                                command.execute(&store, rates).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
-                            }).await
+                                command.prepare(&store, rates)
+                            }).await.map(diagnostics_cli::PreparedDiagnostics::finish)
+                                .unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
                         }
                         DocumentCommand::Search(command) => {
                             let live = document_view.update(cx, |this, _| {

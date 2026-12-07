@@ -4,11 +4,7 @@ use gpui::{App, BorrowAppContext as _, Context, Global, HighlightStyle, Underlin
 use gpui_component::{ActiveTheme as _, input::TextDecoration};
 use os_spellcheck::SpellChecker;
 
-use crate::{
-    app::Scratchpad,
-    language::PLAIN_TEXT_ID,
-    model::{BlockKind, BlockLayout},
-};
+use crate::{app::Scratchpad, language::PLAIN_TEXT_ID, model::BlockKind};
 
 const MARKDOWN_ID: &str = "markdown";
 const SPELLCHECK_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -30,8 +26,22 @@ pub fn set_spellcheck_enabled(enabled: bool, cx: &mut App) {
     });
 }
 
-fn supports_spellcheck(syntax: &str) -> bool {
+pub(crate) fn supports_spellcheck(syntax: &str) -> bool {
     matches!(syntax, PLAIN_TEXT_ID | MARKDOWN_ID)
+}
+
+// NSSpellChecker runs on the main thread in both the native app and the CLI.
+pub(crate) fn misspellings<'a>(
+    checker: &SpellChecker,
+    body: &str,
+    offset: usize,
+    excluded: &'a [Range<usize>],
+) -> impl Iterator<Item = Range<usize>> + use<'a> {
+    checker
+        .check(body)
+        .into_iter()
+        .map(move |range| offset + range.start..offset + range.end)
+        .filter(move |range| !excluded.iter().any(|other| ranges_overlap(range, other)))
 }
 
 impl Scratchpad {
@@ -76,15 +86,12 @@ impl Scratchpad {
                 block.kind == BlockKind::Text && supports_spellcheck(&block.syntax)
             })
             .flat_map(|(block, layout)| {
-                checker
-                    .check(&block.body)
-                    .into_iter()
-                    .map(move |range| offset_range(range, layout))
-            })
-            .filter(|range| {
-                !calculation_ranges
-                    .iter()
-                    .any(|calculation| ranges_overlap(range, calculation))
+                misspellings(
+                    &checker,
+                    &block.body,
+                    layout.range.start,
+                    &calculation_ranges,
+                )
             })
             .collect::<Vec<_>>();
 
@@ -110,10 +117,6 @@ impl Scratchpad {
     }
 }
 
-fn offset_range(range: Range<usize>, layout: &BlockLayout) -> Range<usize> {
-    layout.range.start + range.start..layout.range.start + range.end
-}
-
 fn ranges_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
     left.start < right.end && right.start < left.end
 }
@@ -128,16 +131,5 @@ mod tests {
         assert!(supports_spellcheck("markdown"));
         assert!(!supports_spellcheck("rust"));
         assert!(!supports_spellcheck("javascript"));
-    }
-
-    #[test]
-    fn block_offsets_should_map_into_the_document() {
-        let layout = BlockLayout {
-            range: 20..40,
-            start_row: 3,
-            row_count: 2,
-        };
-
-        assert_eq!(offset_range(2..7, &layout), 22..27);
     }
 }

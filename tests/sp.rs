@@ -736,6 +736,98 @@ fn detects_and_calculates_a_closed_markdown_block_without_changing_it() -> anyho
 }
 
 #[test]
+fn spellchecks_only_supported_saved_blocks_without_opening_the_document() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let call = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let document = call(&["doc", "create", "--idempotency-key", "spelling"])?;
+    let document = document["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+    let create = |name: &str, body: &str| -> anyhow::Result<String> {
+        let file = home.path().join(name);
+        std::fs::write(&file, body)?;
+        let path = file
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("expected UTF-8 fixture path"))?;
+        let result = call(&[
+            "block",
+            "create",
+            "--doc",
+            document,
+            "--idempotency-key",
+            name,
+            "--file",
+            path,
+        ])?;
+        result["block"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("missing Block ID"))
+    };
+    let fixture = "# Café budget\n\n🧪 zzzxqvword\n\nqqqzzvar = 2\n";
+    let markdown = create("fixture.md", fixture)?;
+    let rust = create(
+        "fixture.rs",
+        "use std::collections::HashMap;\n\nfn main() {\n    let mut map = HashMap::<String, String>::new();\n    map.insert(String::from(\"zzzxqvword\"), String::new());\n}\n",
+    )?;
+    let spellcheck = |block| call(&["spellcheck", "--doc", document, block]);
+    let checked = spellcheck(&markdown)?;
+    let spelling = &checked["diagnostics"];
+    assert_eq!(spelling["kind"], "spellcheck");
+    assert_eq!(spelling["enabled"], true);
+    assert_eq!(spelling["supported"], true);
+    let offset = fixture
+        .find("zzzxqvword")
+        .ok_or_else(|| anyhow::anyhow!("missing spelling fixture"))?;
+    let findings = spelling["results"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing results"))?;
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["range_bytes"] == serde_json::json!([offset, offset + 10])),
+        "{spelling}"
+    );
+    let ranges = findings
+        .iter()
+        .map(|finding| serde_json::from_value::<[usize; 2]>(finding["range_bytes"].clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        !ranges
+            .iter()
+            .any(|[start, end]| fixture.get(*start..*end) == Some("qqqzzvar"))
+    );
+    let unsupported = spellcheck(&rust)?;
+    assert_eq!(unsupported["diagnostics"]["supported"], false);
+    assert_eq!(unsupported["diagnostics"]["results"], serde_json::json!([]));
+    let fixture_db = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
+    rusqlite::Connection::open(fixture_db)?.execute(
+        "INSERT OR REPLACE INTO preferences (key, value) VALUES ('editor.spellcheck', 'false')",
+        [],
+    )?;
+    let disabled = spellcheck(&markdown)?;
+    assert_eq!(disabled["diagnostics"]["enabled"], false);
+    assert_eq!(disabled["diagnostics"]["results"], serde_json::json!([]));
+    assert_eq!(call(&["doc", "get", document])?["document"]["open"], false);
+    Ok(())
+}
+
+#[test]
 fn deletion_preview_guards_against_content_changes_and_replays_the_receipt() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let call = |args: &[&str], error: Option<&str>| -> anyhow::Result<serde_json::Value> {

@@ -904,9 +904,9 @@ impl Workspace {
                     DocumentCommand::Tab(command) => command.execute_stored(&store),
                     DocumentCommand::Whiteboard(command) => command.execute(&store),
                     DocumentCommand::Search(command) => command.execute(&store, None),
-                    DocumentCommand::Diagnostics(command) => {
-                        command.execute(&store, Arc::default())
-                    }
+                    DocumentCommand::Diagnostics(command) => command
+                        .prepare(&store, Arc::default())
+                        .map(crate::diagnostics_cli::PreparedDiagnostics::finish),
                     DocumentCommand::Deletion(command) => match command.prepare() {
                         Ok((id, mode)) => mode
                             .execute(&store, id, false)

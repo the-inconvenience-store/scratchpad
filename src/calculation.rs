@@ -770,6 +770,50 @@ pub(crate) fn inspect_calculations(
     Ok((findings, false))
 }
 
+pub(crate) fn saved_spelling_exclusions(
+    body: &str,
+    rates: Arc<HashMap<String, f64>>,
+) -> Result<Vec<Range<usize>>, CalculationInspectionError> {
+    let deadline = CalculationDeadline(Instant::now() + Duration::from_millis(750));
+    let formulas = formula_lines(body);
+    if formulas.is_empty() {
+        return Ok(Vec::new());
+    }
+    if formulas
+        .iter()
+        .any(|formula| formula.expression.len() > MAX_CLI_FORMULA_BYTES)
+    {
+        return Err(CalculationInspectionError::FormulaTooLong);
+    }
+    let mut context = context_for_formulas(body, &formulas, rates, Some(&deadline));
+    let mut outputs = Vec::new();
+    for formula in formulas.iter().filter(|formula| formula.displays_result) {
+        if deadline.should_interrupt() {
+            return Err(CalculationInspectionError::Timeout);
+        }
+        if let Some(output) = &formula.existing_output
+            && displayed_value(
+                &body[formula.expression.clone()],
+                &mut context,
+                Some(&deadline),
+            )
+            .is_some_and(|value| value.get_main_result() == &body[output.clone()])
+        {
+            outputs.push(output.clone());
+        }
+    }
+    let names = formulas
+        .iter()
+        .filter_map(|formula| formula.assignment.as_deref())
+        .collect::<Vec<_>>();
+    let mut variables = variable_ranges(body, &names, &outputs, Some(&deadline));
+    if deadline.should_interrupt() {
+        return Err(CalculationInspectionError::Timeout);
+    }
+    outputs.append(&mut variables);
+    Ok(outputs)
+}
+
 fn evaluate_formula(
     expression: &str,
     context: &mut FendContext,
@@ -854,7 +898,7 @@ fn calculate_block(
         .iter()
         .map(|result| result.output.clone())
         .collect::<Vec<_>>();
-    let variables = variable_ranges(&calculated, &defined_names, &output_ranges);
+    let variables = variable_ranges(&calculated, &defined_names, &output_ranges, None);
 
     BlockCalculation {
         body: calculated,
@@ -1056,10 +1100,21 @@ fn is_identifier(value: &str) -> bool {
         && characters.all(|character| character.is_alphanumeric() || character == '_')
 }
 
-fn variable_ranges(body: &str, names: &[&str], excluded: &[Range<usize>]) -> Vec<Range<usize>> {
+fn variable_ranges(
+    body: &str,
+    names: &[&str],
+    excluded: &[Range<usize>],
+    deadline: Option<&CalculationDeadline>,
+) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     for name in names {
+        if deadline.is_some_and(fend_core::Interrupt::should_interrupt) {
+            return ranges;
+        }
         for (start, _) in body.match_indices(name) {
+            if deadline.is_some_and(fend_core::Interrupt::should_interrupt) {
+                return ranges;
+            }
             let range = start..start + name.len();
             if is_identifier_boundary(body, range.clone())
                 && !excluded
