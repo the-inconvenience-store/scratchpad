@@ -715,7 +715,7 @@ impl Workspace {
                     DocumentCommand::TextBlock(command) => command.execute_stored(&store),
                     DocumentCommand::Tab(command) => command.execute_stored(&store),
                     DocumentCommand::Whiteboard(command) => command.execute(&store),
-                    DocumentCommand::Search(command) => command.execute(&store),
+                    DocumentCommand::Search(command) => command.execute(&store, None),
                 }
             }
             WorkspaceAccess::Occupied(file) => {

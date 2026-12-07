@@ -201,13 +201,24 @@ fn run_app() -> Result<()> {
                             }).await
                         }
                         DocumentCommand::Search(command) => {
-                            if let Ok(Some(error)) = document_view.update_in(cx, |this, window, cx| this.settle_content_read(|active| command.reads_document(active), window, cx)) {
-                                let _ = reply.send(error);
-                                continue;
-                            }
+                            let live = document_view.update(cx, |this, _| {
+                                this.documents.iter().find(|document| document.id == this.active_document_id)
+                                    .map_or(Ok(None), |active| command.capture_active(&this.store, active, &this.blocks))
+                            });
+                            let live = match live {
+                                Ok(Ok(live)) => live,
+                                Ok(Err(error)) => {
+                                    let _ = reply.send(workspace::DocumentResponse::error("workspace_error", format!("{error:#}")));
+                                    continue;
+                                }
+                                Err(_) => {
+                                    let _ = reply.send(workspace::DocumentResponse::error("busy", "reopen the Scratchpad window or quit to search headlessly"));
+                                    continue;
+                                }
+                            };
                             let store = query_store.clone();
                             cx.background_executor().spawn(async move {
-                                command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
+                                command.execute(&store, live).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
                             }).await
                         }
                         DocumentCommand::TextBlock(command) => {

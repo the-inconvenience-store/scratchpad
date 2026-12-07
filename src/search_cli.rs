@@ -4,7 +4,9 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    store::Store,
+    documents::Document,
+    model::Block,
+    store::{Store, StoreError},
     workspace::{DocumentResponse, DocumentResult, parse_id},
 };
 
@@ -32,6 +34,33 @@ pub(crate) struct SearchHit {
     pub trailing_truncated: bool,
 }
 
+impl SearchHit {
+    pub(crate) fn at(
+        document: i64,
+        block: i64,
+        body: &str,
+        found: usize,
+        query_len: usize,
+    ) -> Self {
+        let start = body.ceil_char_boundary(found.saturating_sub(96));
+        let end = body.floor_char_boundary((found + query_len + 96).min(body.len()));
+        Self {
+            document: format!("doc_{document}"),
+            block: format!("blk_{block}"),
+            snippet: body[start..end].to_owned(),
+            match_bytes: [found - start, found - start + query_len],
+            leading_truncated: start != 0,
+            trailing_truncated: end != body.len(),
+        }
+    }
+}
+
+pub(crate) struct SearchOverlay {
+    pub document: i64,
+    pub hits: Vec<SearchHit>,
+    pub truncated: bool,
+}
+
 fn scope(document: Option<&str>) -> Option<Option<i64>> {
     match document {
         None => Some(None),
@@ -44,7 +73,7 @@ fn valid(query: &str, limit: usize) -> bool {
 }
 
 impl SearchRequest {
-    pub(crate) fn reads_document(&self, active: i64) -> bool {
+    fn reads_document(&self, active: i64) -> bool {
         let Self::SearchText {
             query,
             document,
@@ -55,7 +84,27 @@ impl SearchRequest {
                 .is_some_and(|document| document.is_none_or(|id| id == active))
     }
 
-    pub(crate) fn execute(self, store: &Store) -> Result<DocumentResponse> {
+    pub(crate) fn capture_active(
+        &self,
+        store: &Store,
+        active: &Document,
+        blocks: &[Block],
+    ) -> Result<Option<SearchOverlay>, StoreError> {
+        let Self::SearchText { query, limit, .. } = self;
+        if self.reads_document(active.public_id) {
+            store
+                .search_live_text(query, active, blocks, *limit)
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn execute(
+        self,
+        store: &Store,
+        live: Option<SearchOverlay>,
+    ) -> Result<DocumentResponse> {
         let Self::SearchText {
             query,
             document,
@@ -73,7 +122,7 @@ impl SearchRequest {
                 "use a document ID from sp doc list",
             ));
         };
-        let Some((matches, truncated)) = store.search_text(&query, document, limit)? else {
+        let Some((matches, truncated)) = store.search_text(&query, document, limit, live)? else {
             return Ok(DocumentResponse::error(
                 "not_found",
                 "document not found; see sp doc list",

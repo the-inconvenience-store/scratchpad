@@ -20,7 +20,7 @@ use thiserror::Error;
 use crate::{
     documents::Document,
     model::{Block, BlockKind},
-    search_cli::SearchHit,
+    search_cli::{SearchHit, SearchOverlay},
 };
 
 const DATABASE_FILENAME: &str = "blocks.sqlite3";
@@ -988,11 +988,60 @@ impl Store {
         Ok(connection)
     }
 
+    pub(crate) fn search_live_text(
+        &self,
+        query: &str,
+        document: &Document,
+        blocks: &[Block],
+        limit: usize,
+    ) -> Result<SearchOverlay, StoreError> {
+        let mut overlay = SearchOverlay {
+            document: document.public_id,
+            hits: Vec::new(),
+            truncated: false,
+        };
+        let mut matches = blocks.iter().filter_map(|block| {
+            if block.kind != BlockKind::Text {
+                return None;
+            }
+            Some((block.id?, block.body.as_str(), block.body.find(query)?))
+        });
+        let Some(first) = matches.next() else {
+            return Ok(overlay);
+        };
+        let connection = self.connect_read_only()?;
+        let mut statement = connection.prepare(
+            "SELECT bi.public_id FROM block_identities bi JOIN blocks b ON b.id = bi.block_id
+             WHERE bi.block_id = ?1 AND b.document_id = ?2",
+        )?;
+        for (row, body, found) in std::iter::once(first).chain(matches) {
+            let block: Option<i64> = statement
+                .query_row(params![row, document.id], |row| row.get(0))
+                .optional()?;
+            let Some(block) = block else {
+                continue;
+            };
+            if overlay.hits.len() == limit {
+                overlay.truncated = true;
+                break;
+            }
+            overlay.hits.push(SearchHit::at(
+                document.public_id,
+                block,
+                body,
+                found,
+                query.len(),
+            ));
+        }
+        Ok(overlay)
+    }
+
     pub(crate) fn search_text(
         &self,
         query: &str,
         document: Option<i64>,
         limit: usize,
+        live: Option<SearchOverlay>,
     ) -> Result<Option<(Vec<SearchHit>, bool)>, StoreError> {
         let mut connection = self.connect_read_only()?;
         let snapshot = connection.transaction()?;
@@ -1011,16 +1060,24 @@ impl Store {
              FROM blocks b
              JOIN block_identities bi ON bi.block_id = b.id
              JOIN document_identities di ON di.document_id = b.document_id
-             WHERE b.kind = 'text' AND (?2 IS NULL OR di.id = ?2) AND match_at > 0
+             WHERE b.kind = 'text' AND (?2 IS NULL OR di.id = ?2)
+               AND (?4 IS NULL OR di.id != ?4) AND match_at > 0
              ORDER BY di.id, b.position LIMIT ?3",
         )?;
-        let mut rows = statement.query(params![query, document, limit + 1])?;
+        let live_document = live.as_ref().map(|live| live.document);
+        let mut rows = statement.query(params![query, document, limit + 1, live_document])?;
         let mut hits = Vec::new();
+        let mut insertion = None;
+        let mut truncated = false;
         while let Some(row) = rows.next()? {
             if hits.len() == limit {
-                return Ok(Some((hits, true)));
+                truncated = true;
+                break;
             }
             let document: i64 = row.get(0)?;
+            if live_document.is_some_and(|active| document > active) {
+                insertion.get_or_insert(hits.len());
+            }
             let block: i64 = row.get(1)?;
             let body = row.get_ref(2)?.as_str().map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -1030,18 +1087,16 @@ impl Store {
                 )
             })?;
             let found = row.get::<_, usize>(3)? - 1;
-            let start = body.ceil_char_boundary(found.saturating_sub(96));
-            let end = body.floor_char_boundary((found + query.len() + 96).min(body.len()));
-            hits.push(SearchHit {
-                document: format!("doc_{document}"),
-                block: format!("blk_{block}"),
-                snippet: body[start..end].to_owned(),
-                match_bytes: [found - start, found - start + query.len()],
-                leading_truncated: start != 0,
-                trailing_truncated: end != body.len(),
-            });
+            hits.push(SearchHit::at(document, block, body, found, query.len()));
         }
-        Ok(Some((hits, false)))
+        if let Some(live) = live {
+            truncated |= live.truncated || hits.len() + live.hits.len() > limit;
+            let insertion = insertion.unwrap_or(hits.len());
+            let added = live.hits.len().min(limit - insertion);
+            hits.truncate(limit - added);
+            hits.splice(insertion..insertion, live.hits.into_iter().take(added));
+        }
+        Ok(Some((hits, truncated)))
     }
 
     fn connect_read_only(&self) -> Result<Connection, StoreError> {
@@ -1717,6 +1772,59 @@ mod tests {
             [], |row| row.get(0),
         )?;
         assert_eq!(digest.len(), 32);
+        Ok(())
+    }
+
+    #[test]
+    fn search_merges_current_text_without_returning_a_superseded_disk_match() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().join("blocks.sqlite3"))?;
+        store.save(vec![Block {
+            body: "needle in earlier tab".to_owned(),
+            ..Block::empty_text()
+        }])?;
+        let active = store.create_document()?;
+        let mut live_blocks = store.save(vec![Block {
+            body: "needle in obsolete text".to_owned(),
+            ..Block::empty_text()
+        }])?;
+        live_blocks[0].body = "needle in unsaved text".to_owned();
+        let DocumentCreation::New(last) = store.create_document_for_cli("later", None)? else {
+            anyhow::bail!("expected a new closed document");
+        };
+        anyhow::ensure!(
+            store
+                .create_closed_block(
+                    last.public_id,
+                    "later-body",
+                    ClosedBlockInput::Text("needle in later tab")
+                )?
+                .is_ok()
+        );
+
+        let live = store.search_live_text("needle", &active, &live_blocks, 2)?;
+        let (matches, truncated) = store
+            .search_text("needle", None, 2, Some(live))?
+            .ok_or_else(|| {
+                anyhow::anyhow!("unscoped search should never have an unknown document")
+            })?;
+        assert_eq!(
+            matches
+                .iter()
+                .map(|hit| hit.snippet.as_str())
+                .collect::<Vec<_>>(),
+            ["needle in earlier tab", "needle in unsaved text"]
+        );
+        assert!(truncated);
+
+        let live = store.search_live_text("obsolete", &active, &live_blocks, 2)?;
+        let (matches, _) = store
+            .search_text("obsolete", None, 2, Some(live))?
+            .ok_or_else(|| {
+                anyhow::anyhow!("unscoped search should never have an unknown document")
+            })?;
+        assert!(matches.is_empty());
         Ok(())
     }
 
