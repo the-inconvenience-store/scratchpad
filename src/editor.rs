@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EntityInputHandler as _, Focusable as _, Font,
     Hsla, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, TextRun, Window,
@@ -12,7 +14,7 @@ use ropey::Rope;
 
 use crate::{
     app::{SCRATCHPAD_TITLE_BAR_HEIGHT, Scratchpad},
-    block_structure::BlockStructureRequest,
+    block_structure::{BlockStructureRequest, PublishedStructure},
     keybinds::{
         CreateBlockAfter, CreateBlockAtEnd, CreateBlockAtStart, CreateBlockBefore,
         CreateWhiteboardBlock, MoveToBlockEnd, MoveToBlockStart, SplitBlock,
@@ -145,15 +147,105 @@ impl Scratchpad {
             return error;
         }
         match request.execute(&self.store) {
-            Ok((response, Some(row))) => {
-                self.collaboration.retire_board(row);
-                self.publish_block_deletion(row, window, cx);
-                cx.notify();
+            Ok((response, Some(change))) => {
+                self.publish_block_structure(change, window, cx);
                 response
             }
             Ok((response, None)) => response,
             Err(error) => DocumentResponse::error("workspace_error", format!("{error:#}")),
         }
+    }
+
+    fn publish_block_structure(
+        &mut self,
+        change: PublishedStructure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = match change {
+            PublishedStructure::Delete { row } => {
+                self.collaboration.retire_board(row);
+                self.publish_block_deletion(row, window, cx);
+                cx.notify();
+                return;
+            }
+            PublishedStructure::Split { row, .. } | PublishedStructure::Move { row, .. } => row,
+        };
+        let Some(index) = self.blocks.iter().position(|block| block.id == Some(row)) else {
+            return;
+        };
+        let mut sources = self
+            .block_layouts
+            .iter()
+            .map(|layout| layout.range.clone())
+            .collect::<Vec<_>>();
+        let reordered = match change {
+            PublishedStructure::Split {
+                new_row, offset, ..
+            } => {
+                let Some(new) = split_block_at(&mut self.blocks, index, offset) else {
+                    return;
+                };
+                self.blocks[new].id = Some(new_row);
+                self.syntax_styles[index] =
+                    Self::build_block_syntax_styles(&self.blocks[index], cx);
+                self.syntax_styles
+                    .insert(new, Self::build_block_syntax_styles(&self.blocks[new], cx));
+                self.whiteboards.insert(new, None);
+                self.whiteboard_thumbnails.insert(new, None);
+                let source = &mut sources[index];
+                let right = source.start + offset..source.end;
+                source.end = right.start;
+                sources.insert(new, right);
+                false
+            }
+            PublishedStructure::Move { destination, .. } => {
+                relocate_block(&mut self.blocks, index, destination);
+                relocate_block(&mut self.syntax_styles, index, destination);
+                relocate_block(&mut self.whiteboards, index, destination);
+                relocate_block(&mut self.whiteboard_thumbnails, index, destination);
+                relocate_block(&mut sources, index, destination);
+                true
+            }
+            PublishedStructure::Delete { .. } => unreachable!("deletion published above"),
+        };
+        let text = encode_for_editor(&self.blocks, self.whiteboard_rows);
+        let new_layouts = layouts(&text);
+        let mut pieces = sources
+            .into_iter()
+            .zip(&new_layouts)
+            .map(|(source, new)| (source, new.range.start))
+            .collect::<Vec<_>>();
+        if reordered {
+            pieces.sort_unstable_by_key(|(source, _)| source.start);
+        }
+        self.editor_document = self.editor.update(cx, |editor, cx| {
+            let selected = editor.selected_range();
+            let cursor = editor.cursor();
+            let (start_piece, start) = relocate_offset(&pieces, selected.start);
+            let (end_piece, end) = relocate_offset(&pieces, selected.end);
+            let selection = if reordered && start_piece != end_piece {
+                let (_, at) = relocate_offset(&pieces, cursor);
+                at..at
+            } else if cursor == selected.start {
+                end..start
+            } else {
+                start..end
+            };
+            let scroll = editor.scroll_offset();
+            editor.replace_layout_outside_history(&text, &pieces, window, cx);
+            editor.set_selected_range(selection, cx);
+            editor.set_scroll_offset(scroll, cx);
+            editor.value()
+        });
+        self.block_layouts = new_layouts;
+        self.pending_block_boundary_move = None;
+        self.clear_calculations(cx);
+        self.refresh_syntax_decorations(cx);
+        self.schedule_spellcheck(cx);
+        self.schedule_calculations(window, cx);
+        self.request_editor_layout_refresh();
+        cx.notify();
     }
 
     fn publish_block_deletion(&mut self, row: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1063,6 +1155,25 @@ fn insert_block_indexed_whiteboard_slots<T, U>(
     whiteboards.insert(inserted, None);
     thumbnails.insert(inserted, None);
     true
+}
+
+fn relocate_block<T>(items: &mut [T], from: usize, to: usize) {
+    if from < to {
+        items[from..=to].rotate_left(1);
+    } else if to < from {
+        items[to..=from].rotate_right(1);
+    }
+}
+
+fn relocate_offset(pieces: &[(Range<usize>, usize)], offset: usize) -> (usize, usize) {
+    let piece = pieces
+        .partition_point(|(range, _)| range.start <= offset)
+        .saturating_sub(1);
+    let (source, target) = &pieces[piece];
+    (
+        piece,
+        target + offset.min(source.end).saturating_sub(source.start),
+    )
 }
 
 fn block_boundary_destination(

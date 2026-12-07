@@ -633,6 +633,7 @@ pub(crate) enum DocumentResult {
         document: DocumentSummary,
     },
     Text(TextBlockRead),
+    BlockSplit(crate::block_structure::BlockSplit),
     BlockUpdated(BlockUpdateReceipt),
     BlockCreated {
         block: String,

@@ -394,12 +394,16 @@ Usage: sp block create --doc <id> --idempotency-key <key> (--stdin | --file <pat
        sp block list --doc <id> [--json]
        sp block delete --doc <id> <block> --dry-run [--json]
        sp block delete --doc <id> <block> --confirm --if-revision <revision> --idempotency-key <key> [--json]
+       sp block split --doc <id> <block> --at-byte <offset> --if-revision <revision> --idempotency-key <key> [--json]
+       sp block move --doc <id> <block> (--before <neighbor> | --after <neighbor>) --if-revision <revision> --idempotency-key <key> [--json]
        sp block get --doc <id> <block> [--raw | --json]
        sp block update --doc <id> <block> --if-revision <revision> --idempotency-key <key> (--stdin | --file <path>) [--json]
 
 Create appends a Block to a closed document without changing the active tab. Whiteboards start empty.
 List returns persisted Blocks in document order, with their types and the document revision.
 Deletion is permanent. Preview the saved revision, then confirm with that revision. Pending editor edits may cause a conflict. Retry the same request with the original key.
+Split at a zero-based UTF-8 byte boundary (including either end). The first half keeps its ID; new_block identifies the second half.
+Move positions a Block beside another Block in the same document. Split and move use the revision from sp block list and do not change focus.
 Get reads live text in the active document. Raw output includes no extra newline.
 Get with --json settles pending editor changes to include their revision. Update requires that revision.
 Text input is UTF-8, at most 1 MiB, and cannot contain the reserved Block separator (U+2063).
@@ -422,7 +426,7 @@ fn parse_block(args: &[OsString]) -> Result<Option<DocumentCommand>> {
     let [command, options @ ..] = args else {
         return Ok(None);
     };
-    if command == "list" || command == "delete" {
+    if matches!(command.to_str(), Some("list" | "delete" | "split" | "move")) {
         return Ok(crate::block_structure::parse_cli(args));
     }
     let create = command == "create";
@@ -1412,6 +1416,11 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
             DocumentResult::BlockUpdated(receipt) => {
                 writeln!(stdout, "{}\t{}", receipt.block, receipt.revision)?
             }
+            DocumentResult::BlockSplit(receipt) => writeln!(
+                stdout,
+                "{}\t{}\t{}",
+                receipt.block, receipt.new_block, receipt.revision
+            )?,
             DocumentResult::BlockCatalog(catalog) => {
                 for block in catalog.blocks {
                     writeln!(stdout, "{}\t{}", block.id, block.kind)?;

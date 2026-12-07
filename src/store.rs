@@ -18,7 +18,10 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::{
-    block_structure::{BlockCatalog, BlockDeletion, CatalogBlock, missing_block},
+    block_structure::{
+        Arrangement, BlockCatalog, BlockDeletion, BlockSplit, CatalogBlock, PublishedStructure,
+        Rearrangement, missing_block, missing_document,
+    },
     documents::Document,
     model::{Block, BlockKind},
     search_cli::{SearchHit, SearchOverlay},
@@ -26,7 +29,9 @@ use crate::{
     whiteboard_layout::LayoutDelta,
     whiteboard_revert::{Recovery, RevertReply, RevertReport, RevertRequest},
     whiteboard_watch::{self, Affected, JournalChange, WatchBatch, WatchError},
-    workspace::{DocumentResponse, DocumentResult, format_revision, revision_conflict},
+    workspace::{
+        BlockUpdateReceipt, DocumentResponse, DocumentResult, format_revision, revision_conflict,
+    },
 };
 
 const DATABASE_FILENAME: &str = "blocks.sqlite3";
@@ -718,6 +723,190 @@ impl Store {
         transaction.commit()?;
         cache.blocks.remove(&row);
         Ok((response, Some(row)))
+    }
+
+    pub(crate) fn rearrange_block(
+        &self,
+        request: Rearrangement<'_>,
+    ) -> Result<(DocumentResponse, Option<PublishedStructure>), StoreError> {
+        let fingerprint = request.fingerprint();
+        let Rearrangement {
+            document,
+            block,
+            expected,
+            key,
+            action,
+        } = request;
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = lookup_block_structure_receipt(&transaction, key, &fingerprint)? {
+            return Ok((receipt, None));
+        }
+        let target = transaction
+            .query_row(
+                "SELECT di.document_id, v.revision, b.id, b.position
+             FROM document_identities di
+             JOIN document_content_versions v ON v.document_id = di.document_id
+             LEFT JOIN blocks b ON b.document_id = di.document_id AND b.id = (
+                SELECT block_id FROM block_identities WHERE public_id = ?2
+             ) WHERE di.id = ?1",
+                params![document, block],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?
+                            .zip(row.get::<_, Option<i64>>(3)?),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((document_row, current, target)) = target else {
+            return Ok((missing_document(), None));
+        };
+        if current != expected {
+            return Ok((
+                revision_conflict(
+                    document,
+                    Some(format!("blk_{block}")),
+                    current,
+                    "read the current revision with sp block list",
+                ),
+                None,
+            ));
+        }
+        let Some((row, position)) = target else {
+            return Ok((missing_block(), None));
+        };
+        let (new_block, change) = match action {
+            Arrangement::Split { offset } => {
+                let body = transaction.query_row(
+                    "SELECT CASE WHEN kind = 'text' THEN body END FROM blocks WHERE id = ?1",
+                    [row],
+                    |row| row.get::<_, Option<String>>(0),
+                )?;
+                let Some(body) = body else {
+                    return Ok((
+                        DocumentResponse::error("invalid_input", "only text Blocks can be split"),
+                        None,
+                    ));
+                };
+                let Some((left, right)) = body.split_at_checked(offset) else {
+                    return Ok((
+                        DocumentResponse::error(
+                            "invalid_input",
+                            "split offset must be a UTF-8 byte boundary in the current Block",
+                        ),
+                        None,
+                    ));
+                };
+                transaction.execute(
+                    "UPDATE blocks SET position = -position - 1 WHERE document_id = ?1 AND position > ?2",
+                    params![document_row, position],
+                )?;
+                transaction.execute(
+                    "UPDATE blocks SET position = -position WHERE document_id = ?1 AND position < 0",
+                    [document_row],
+                )?;
+                let new_row = transaction.query_row(
+                    "INSERT INTO blocks (document_id, position, kind, body, syntax, syntax_manually_selected)
+                     SELECT document_id, position + 1, kind, ?2, syntax, syntax_manually_selected FROM blocks WHERE id = ?1
+                     RETURNING id",
+                    params![row,right],
+                    |record| record.get::<_,i64>(0),
+                )?;
+                transaction.execute(
+                    "UPDATE blocks SET body = ?2, updated_at = unixepoch() WHERE id = ?1",
+                    params![row, left],
+                )?;
+                let new_public_id = transaction.query_row(
+                    "SELECT public_id FROM block_identities WHERE block_id = ?1",
+                    [new_row],
+                    |record| record.get::<_, i64>(0),
+                )?;
+                (
+                    Some(new_public_id),
+                    Some(PublishedStructure::Split {
+                        row,
+                        new_row,
+                        offset,
+                    }),
+                )
+            }
+            Arrangement::Before(neighbor) | Arrangement::After(neighbor) => {
+                let mut query = transaction.prepare(
+                    "SELECT b.id, b.position, bi.public_id FROM blocks b
+                     JOIN block_identities bi ON bi.block_id = b.id
+                     WHERE b.document_id = ?1 ORDER BY b.position",
+                )?;
+                let ordered = query
+                    .query_map([document_row], |record| {
+                        Ok((
+                            record.get::<_, i64>(0)?,
+                            record.get::<_, i64>(1)?,
+                            record.get::<_, i64>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let locate = |id| ordered.iter().position(|&(_, _, public)| public == id);
+                let Some((from, beside)) = locate(block).zip(locate(neighbor)) else {
+                    return Ok((missing_block(), None));
+                };
+                let to = beside + usize::from(matches!(action, Arrangement::After(_)))
+                    - usize::from(from < beside);
+                if from == to {
+                    (None, None)
+                } else {
+                    let span = &ordered[from.min(to)..=from.max(to)];
+                    transaction.execute(
+                        "UPDATE blocks SET position = -position - 1 WHERE document_id = ?1 AND position BETWEEN ?2 AND ?3",
+                        params![document_row, ordered[from.min(to)].1, ordered[from.max(to)].1],
+                    )?;
+                    let offset = if from < to { 1 } else { span.len() - 1 };
+                    let mut assign = transaction
+                        .prepare_cached("UPDATE blocks SET position = ?1 WHERE id = ?2")?;
+                    for (&(_, position, _), &(id, _, _)) in
+                        span.iter().zip(span.iter().cycle().skip(offset))
+                    {
+                        assign.execute(params![position, id])?;
+                    }
+                    (
+                        None,
+                        Some(PublishedStructure::Move {
+                            row,
+                            destination: to,
+                        }),
+                    )
+                }
+            }
+        };
+        if change.is_some() {
+            transaction.execute(
+                "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
+                [document_row],
+            )?;
+        }
+        let revision = transaction.query_row(
+            "SELECT revision FROM document_content_versions WHERE document_id = ?1",
+            [document_row],
+            |record| record.get(0),
+        )?;
+        let (block, revision) = (format!("blk_{block}"), format_revision(document, revision));
+        let result = match new_block {
+            Some(id) => DocumentResult::BlockSplit(BlockSplit {
+                block,
+                new_block: format!("blk_{id}"),
+                revision,
+            }),
+            None => DocumentResult::BlockUpdated(BlockUpdateReceipt { block, revision }),
+        };
+        let response = DocumentResponse::new(result);
+        transaction.execute(
+            "INSERT INTO block_structure_receipts (request_key, fingerprint, response_json) VALUES (?1, ?2, ?3)",
+            params![key, &fingerprint[..], serde_json::to_string(&response)?],
+        )?;
+        transaction.commit()?;
+        Ok((response, change))
     }
 
     pub(crate) fn get_text_block(

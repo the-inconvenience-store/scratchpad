@@ -10,7 +10,7 @@ use schemars::{JsonSchema, Schema, schema_for};
 use serde::Serialize;
 
 use crate::{
-    block_structure::BlockCatalog,
+    block_structure::{BlockCatalog, BlockSplit},
     cli::capture_help,
     collaboration::SuggestionReceipt,
     whiteboard_apply::{ApplyReply, Diagram, WhiteboardPatch},
@@ -91,6 +91,8 @@ commands! {
     "block create": Write, Json, "printf 'first line\\n' | sp block create --doc doc_2 --idempotency-key draft-block --stdin --json";
     "block list": Read, Json, "sp block list --doc doc_2 --json" => BlockCatalog;
     "block delete": Write, Json, "sp block delete --doc doc_2 blk_3 --dry-run --json";
+    "block split": Write, Json, "sp block split --doc doc_2 blk_3 --at-byte 12 --if-revision rev_2_5 --idempotency-key split-01 --json" => BlockSplit;
+    "block move": Write, Json, "sp block move --doc doc_2 blk_3 --after blk_4 --if-revision rev_2_5 --idempotency-key move-01 --json" => BlockUpdateReceipt;
     "block get": Read, Json, "sp block get --doc doc_2 blk_3 --json" => TextBlockRead;
     "block update": Write, Json, "sp block update --doc doc_2 blk_3 --if-revision rev_2_5 --idempotency-key draft-update --file revised.txt --json" => BlockUpdateReceipt;
     "whiteboard overview": Read, Json, "sp whiteboard overview --doc doc_2 blk_1 --json";

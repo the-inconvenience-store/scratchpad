@@ -203,6 +203,150 @@ fn document_create_replays_original_receipt_without_adding_a_second_document() -
 }
 
 #[test]
+fn split_and_move_blocks_preserve_exact_text_and_identity_after_reopen() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str], error: Option<&str>| -> anyhow::Result<Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        if let Some(code) = error {
+            assert!(!output.status.success());
+            let response: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(response["error"]["code"], code);
+            return Ok(response);
+        }
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    assert_eq!(
+        sp(&["docs", "block", "split"], None)?["commands"][0]["path"],
+        "block split"
+    );
+    let created = sp(
+        &["doc", "create", "--idempotency-key", "structure-document"],
+        None,
+    )?;
+    let doc = created["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+    let file = home.path().join("body");
+    let filename = file
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("path not UTF-8"))?;
+    let block = |key: &str, body: &str| -> anyhow::Result<String> {
+        std::fs::write(&file, body)?;
+        let saved = sp(
+            &[
+                "block",
+                "create",
+                "--doc",
+                doc,
+                "--file",
+                filename,
+                "--idempotency-key",
+                key,
+            ],
+            None,
+        )?;
+        saved["block"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("missing Block ID"))
+    };
+    let split = block("text-to-split", "head 🧪\r\nnext\n")?;
+    let neighbor = block("neighbor", "keep this\r\nintact")?;
+    let list = || sp(&["block", "list", "--doc", doc], None);
+    let old = list()?;
+    let old_rev = old["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing revision"))?;
+    let split_at = |offset: &str, outcome| {
+        sp(
+            &[
+                "block",
+                "split",
+                "--doc",
+                doc,
+                &split,
+                "--at-byte",
+                offset,
+                "--if-revision",
+                old_rev,
+                "--idempotency-key",
+                "split-once",
+            ],
+            outcome,
+        )
+    };
+    split_at("6", Some("invalid_input"))?;
+    assert_eq!(list()?, old);
+    let receipt = split_at("9", None)?;
+    assert_eq!(split_at("9", None)?, receipt);
+    let new = receipt["new_block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing new Block ID"))?;
+    let revision = receipt["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing split revision"))?;
+    sp(
+        &[
+            "block",
+            "move",
+            "--doc",
+            doc,
+            new,
+            "--after",
+            &neighbor,
+            "--if-revision",
+            old_rev,
+            "--idempotency-key",
+            "move-once",
+        ],
+        Some("conflict"),
+    )?;
+    let args = [
+        "block",
+        "move",
+        "--doc",
+        doc,
+        new,
+        "--after",
+        &neighbor,
+        "--if-revision",
+        revision,
+        "--idempotency-key",
+        "move-once",
+    ];
+    let moved = sp(&args, None)?;
+    assert_eq!(sp(&args, None)?, moved);
+    sp(&["doc", "open", doc], None)?;
+    let reopened = list()?;
+    assert_eq!(
+        reopened["blocks"],
+        json!([
+            {"id":split,"kind":"text"},{"id":neighbor,"kind":"text"},{"id":new,"kind":"text"}
+        ])
+    );
+    for (id, body) in [
+        (split.as_str(), "head 🧪"),
+        (neighbor.as_str(), "keep this\r\nintact"),
+        (new, "\r\nnext\n"),
+    ] {
+        let read = sp(&["block", "get", "--doc", doc, id], None)?;
+        assert_eq!(read["body"], body);
+    }
+    Ok(())
+}
+
+#[test]
 fn installed_help_leads_to_an_offline_revision_checked_update() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let sp = |args: &[&str]| -> anyhow::Result<String> {
