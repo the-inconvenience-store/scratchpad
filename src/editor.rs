@@ -21,8 +21,9 @@ use crate::{
     },
     language::{PLAIN_TEXT_ID, detect_syntax, syntax_by_id},
     model::{
-        Block, BlockKind, BlockLayout, block_index_at, encode_for_editor, insert_block_at, layouts,
-        split_block_at, sync_blocks, text_for_selection,
+        BLOCK_SEPARATOR, Block, BlockKind, BlockLayout, block_index_at, encode_for_editor,
+        insert_block_at, layouts, layouts_after_edit, split_block_at, sync_blocks,
+        text_for_selection,
     },
     workspace::{DocumentResponse, TextBlockChange, TextBlockCommand},
 };
@@ -141,6 +142,29 @@ impl Scratchpad {
             Err(error) => return DocumentResponse::error("workspace_error", format!("{error:#}")),
             Ok(None) => {}
         }
+        if let BlockStructureRequest::Transfer(transfer) = &request
+            && self.documents.iter().any(|doc| {
+                doc.id == self.active_document_id && doc.public_id == transfer.source.document
+            })
+            && let Some((index, _)) = self
+                .whiteboards
+                .iter()
+                .enumerate()
+                .find(|(index, _)| self.whiteboard_slot_focused(*index, window, cx))
+        {
+            match self.store.block_row(transfer.block) {
+                Ok(Some(row)) if self.blocks[index].id == Some(row) => {
+                    return DocumentResponse::error(
+                        "busy",
+                        "leave the focused Whiteboard before moving it to another document",
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return DocumentResponse::error("workspace_error", format!("{error:#}"));
+                }
+            }
+        }
         if let Some(error) =
             self.settle_content_read(|active| request.settles_document(active), window, cx)
         {
@@ -236,13 +260,15 @@ impl Scratchpad {
                 unreachable!("published above")
             }
         };
-        let text = encode_for_editor(&self.blocks, self.whiteboard_rows);
-        let new_layouts = layouts(&text);
         let replacement = if reordered {
-            new_layouts[first].range.start..new_layouts[last].range.end
+            std::borrow::Cow::Owned(encode_for_editor(
+                &self.blocks[first..=last],
+                self.whiteboard_rows,
+            ))
         } else {
-            new_layouts[first].range.end..new_layouts[last].range.start
+            std::borrow::Cow::Borrowed(BLOCK_SEPARATOR)
         };
+        let new_layouts = layouts_after_edit(&self.editor_document, &original, &replacement);
         let mut pieces = sources
             .into_iter()
             .zip(&new_layouts)
@@ -252,7 +278,7 @@ impl Scratchpad {
             pieces.sort_unstable_by_key(|(source, _)| source.start);
         }
         self.block_layouts = new_layouts;
-        self.publish_mapped_layout(original, &text[replacement], &pieces, reordered, window, cx);
+        self.publish_mapped_layout(original, &replacement, &pieces, reordered, window, cx);
     }
 
     fn publish_incoming_block(
@@ -291,22 +317,22 @@ impl Scratchpad {
         self.whiteboard_thumbnails.insert(index, None);
         self.mount_whiteboard_slots(index..index + 1, cx);
         sources.insert(index, None);
-        let text = encode_for_editor(&self.blocks, self.whiteboard_rows);
-        let new_layouts = layouts(&text);
-        let replacement = if placeholder {
-            0..text.len()
-        } else if let Some(next) = new_layouts.get(index + 1) {
-            at..next.range.start
-        } else {
-            at..text.len()
-        };
+        let mut replacement = encode_for_editor(&self.blocks[index..=index], self.whiteboard_rows);
+        if !placeholder {
+            if index + 1 == self.blocks.len() {
+                replacement.insert_str(0, BLOCK_SEPARATOR);
+            } else {
+                replacement.push_str(BLOCK_SEPARATOR);
+            }
+        }
+        let new_layouts = layouts_after_edit(&self.editor_document, &original, &replacement);
         let pieces = sources
             .into_iter()
             .zip(&new_layouts)
             .filter_map(|(source, layout)| source.map(|source| (source, layout.range.start)))
             .collect::<Vec<_>>();
         self.block_layouts = new_layouts;
-        self.publish_mapped_layout(original, &text[replacement], &pieces, true, window, cx);
+        self.publish_mapped_layout(original, &replacement, &pieces, true, window, cx);
     }
 
     fn publish_mapped_layout(
@@ -321,6 +347,30 @@ impl Scratchpad {
         self.editor_document = self.editor.update(cx, |editor, cx| {
             let selection = if pieces.is_empty() {
                 0..0
+            } else if original.is_empty() {
+                let at = original.start;
+                let selected = editor.selected_range();
+                let cursor = editor.cursor();
+                let shift = |offset| offset + if offset >= at { replacement.len() } else { 0 };
+                if selected.is_empty()
+                    || (preserve_only_contiguous && selected.start < at && at < selected.end)
+                {
+                    shift(cursor)..shift(cursor)
+                } else {
+                    let (start, end) = (
+                        shift(selected.start),
+                        if selected.end == at {
+                            at
+                        } else {
+                            shift(selected.end)
+                        },
+                    );
+                    if cursor == selected.start {
+                        end..start
+                    } else {
+                        start..end
+                    }
+                }
             } else {
                 let selected = editor.selected_range();
                 let cursor = editor.cursor();
@@ -356,6 +406,17 @@ impl Scratchpad {
         cx.notify();
     }
 
+    fn whiteboard_slot_focused(&self, index: usize, window: &Window, cx: &Context<Self>) -> bool {
+        self.whiteboards
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|board| {
+                board.read(cx).is_focused(window)
+                    || (self.selected_whiteboard == Some(board.entity_id())
+                        && self.whiteboard_preview_focus.is_focused(window))
+            })
+    }
+
     fn publish_block_deletion(&mut self, row: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.blocks.iter().position(|block| block.id == Some(row)) else {
             return;
@@ -373,11 +434,8 @@ impl Scratchpad {
         self.blocks.remove(index);
         self.syntax_styles.remove(index);
         self.whiteboard_thumbnails.remove(index);
-        let mut focus_editor = false;
+        let focus_editor = self.whiteboard_slot_focused(index, window, cx);
         if let Some(board) = self.whiteboards.remove(index) {
-            focus_editor = board.read(cx).is_focused(window)
-                || (self.selected_whiteboard == Some(board.entity_id())
-                    && self.whiteboard_preview_focus.is_focused(window));
             let board = board.entity_id();
             self.settled_whiteboards.remove(&board);
             if self.editing_whiteboard == Some(board) {

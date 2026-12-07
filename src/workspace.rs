@@ -153,7 +153,7 @@ impl TextBlockCommand {
             return None;
         }
         let id = parse_id(block, "blk_")?;
-        Some(match store.live_text_block_row(id) {
+        Some(match store.block_row(id) {
             Ok(row) => {
                 let body = row
                     .and_then(|row| {

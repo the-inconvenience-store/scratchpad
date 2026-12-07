@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 const BLOCK_MARKER: char = '\u{2063}';
-const BLOCK_SEPARATOR: &str = "\n\u{2063}";
+pub(crate) const BLOCK_SEPARATOR: &str = "\n\u{2063}";
 
 pub(crate) fn contains_block_marker(text: &str) -> bool {
     text.contains(BLOCK_MARKER)
@@ -240,6 +240,18 @@ pub fn layouts(value: &str) -> Vec<BlockLayout> {
             layout
         })
         .collect()
+}
+
+pub(crate) fn layouts_after_edit(
+    value: &str,
+    range: &Range<usize>,
+    replacement: &str,
+) -> Vec<BlockLayout> {
+    let mut text = String::with_capacity(value.len() - range.len() + replacement.len());
+    text.push_str(&value[..range.start]);
+    text.push_str(replacement);
+    text.push_str(&value[range.end..]);
+    layouts(&text)
 }
 
 fn block_ranges(value: &str) -> Vec<Range<usize>> {

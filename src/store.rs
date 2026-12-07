@@ -1035,6 +1035,21 @@ impl Store {
             "UPDATE blocks SET document_id = ?1, position = ?2, updated_at = unixepoch() WHERE id = ?3",
             params![destination_row,position,row],
         )?;
+        // Match the positions a normal GUI save would produce so a later
+        // camera-only save can't invalidate this receipt's source revision.
+        transaction.execute(
+            "WITH ordered AS MATERIALIZED (
+                 SELECT id, position, row_number() OVER (ORDER BY position) - 1 AS compact
+                 FROM blocks WHERE document_id = ?1
+             )
+             UPDATE blocks SET position = -(SELECT compact + 1 FROM ordered WHERE ordered.id = blocks.id)
+             WHERE id IN (SELECT id FROM ordered WHERE position != compact)",
+            [source_row],
+        )?;
+        transaction.execute(
+            "UPDATE blocks SET position = -position - 1 WHERE document_id = ?1 AND position < 0",
+            [source_row],
+        )?;
         transaction.execute(
             "UPDATE documents SET updated_at = unixepoch() WHERE id IN (?1,?2)",
             params![source_row, destination_row],
@@ -1136,7 +1151,7 @@ impl Store {
             .transpose()
     }
 
-    pub(crate) fn live_text_block_row(&self, public_id: i64) -> Result<Option<i64>, StoreError> {
+    pub(crate) fn block_row(&self, public_id: i64) -> Result<Option<i64>, StoreError> {
         Ok(self
             .connect_read_only()?
             .query_row(
@@ -3606,6 +3621,66 @@ mod tests {
             sequence(&read(2, None)?.cursor)?,
             sequence(&resumed.cursor)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn camera_save_after_outbound_transfer_keeps_the_committed_revision() -> anyhow::Result<()> {
+        use crate::{
+            block_structure::DocumentGuard,
+            workspace::{parse_id, parse_revision},
+        };
+        let path = tempfile::tempdir()?;
+        let store = Store::open(path.path().join("camera.sqlite3"))?;
+        let source = store.load_documents()?.remove(0);
+        let destination = store.create_document()?;
+        let board = Block {
+            kind: BlockKind::Whiteboard,
+            body: whiteboard_with_two_elements(40.),
+            ..Block::empty_text()
+        };
+        store.save_document(
+            source.id,
+            vec![
+                Block {
+                    body: "Move me".into(),
+                    ..Block::empty_text()
+                },
+                board,
+            ],
+            2,
+        )?;
+        let catalog = |document| -> anyhow::Result<BlockCatalog> {
+            store
+                .block_catalog(document)?
+                .ok_or_else(|| anyhow::anyhow!("missing document"))
+        };
+        let guard = |document| -> anyhow::Result<DocumentGuard> {
+            let expected = parse_revision(&catalog(document)?.revision, document)
+                .ok_or_else(|| anyhow::anyhow!("missing document revision"))?;
+            Ok(DocumentGuard { document, expected })
+        };
+        let block = parse_id(&catalog(source.public_id)?.blocks[0].id, "blk_")
+            .ok_or_else(|| anyhow::anyhow!("missing Block ID"))?;
+        let (result, _) = store.transfer_block(
+            Transfer {
+                source: guard(source.public_id)?,
+                destination: guard(destination.public_id)?,
+                block,
+                key: "move-text",
+                relative_to: None,
+            },
+            None,
+        )?;
+        let DocumentResult::BlockTransferred(receipt) = result.result else {
+            anyhow::bail!("transfer failed");
+        };
+        let mut blocks = store.load_document(source.id)?;
+        let mut scene: Scene = serde_json::from_str(&blocks[0].body)?;
+        scene.camera.x += 70.;
+        blocks[0].body = scene.to_json();
+        store.save_document(source.id, blocks, 1)?;
+        assert_eq!(catalog(source.public_id)?.revision, receipt.source_revision);
         Ok(())
     }
 
