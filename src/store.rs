@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui_whiteboard::{Camera, Element, Scene};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::{
@@ -30,6 +30,13 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("Whiteboard scene serialization failed: {0}")]
     WhiteboardScene(#[from] serde_json::Error),
+    #[error("the idempotency key was already used with a different document title")]
+    IdempotencyMismatch,
+}
+
+pub(crate) enum DocumentCreation {
+    New(Document),
+    Replayed { public_id: i64, title: String },
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +113,12 @@ impl Store {
             INSERT INTO documents (id, title, tab_position, active)
                 SELECT 1, 'Scratchpad', 0, 1
                 WHERE NOT EXISTS (SELECT 1 FROM documents);
+            CREATE TABLE IF NOT EXISTS document_creation_receipts (
+                request_key     TEXT PRIMARY KEY NOT NULL,
+                requested_title TEXT,
+                public_id       INTEGER NOT NULL,
+                created_title   TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS blocks (
                 id          INTEGER PRIMARY KEY,
                 document_id INTEGER NOT NULL DEFAULT 1,
@@ -402,26 +415,48 @@ impl Store {
         let title = next_untitled_title(&transaction)?;
         let tab_position = next_tab_position(&transaction)?;
         transaction.execute("UPDATE documents SET active = 0", [])?;
-        transaction.execute(
-            "INSERT INTO documents (title, tab_position, active, updated_at)
-             VALUES (?1, ?2, 1, unixepoch())",
-            params![title, tab_position],
-        )?;
-        let id = transaction.last_insert_rowid();
-        let public_id = transaction.query_row(
-            "SELECT id FROM document_identities WHERE document_id = ?1",
-            [id],
-            |row| row.get(0),
-        )?;
-        let document = Document {
-            id,
-            public_id,
-            title,
-            tab_position: Some(tab_position),
-            active: true,
-        };
+        let document = insert_document(&transaction, title, Some(tab_position), true)?;
         transaction.commit()?;
         Ok(document)
+    }
+
+    pub(crate) fn create_document_for_cli(
+        &self,
+        request_key: &str,
+        title: Option<&str>,
+    ) -> Result<DocumentCreation, StoreError> {
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = transaction
+            .query_row(
+                "SELECT requested_title, public_id, created_title
+                 FROM document_creation_receipts WHERE request_key = ?1",
+                [request_key],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((original_title, public_id, created_title)) = existing {
+            if original_title.as_deref() != title {
+                return Err(StoreError::IdempotencyMismatch);
+            }
+            return Ok(DocumentCreation::Replayed {
+                public_id,
+                title: created_title,
+            });
+        }
+        let created_title = match title {
+            Some(title) => title.to_owned(),
+            None => next_untitled_title(&transaction)?,
+        };
+        let document = insert_document(&transaction, created_title, None, false)?;
+        transaction.execute(
+            "INSERT INTO document_creation_receipts
+             (request_key, requested_title, public_id, created_title)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![request_key, title, document.public_id, document.title],
+        )?;
+        transaction.commit()?;
+        Ok(DocumentCreation::New(document))
     }
 
     pub fn activate_document(&self, document_id: i64) -> Result<(), StoreError> {
@@ -945,6 +980,32 @@ fn update_block(
     )?;
     pending_whiteboard_elements.insert(block_id, elements);
     Ok(())
+}
+
+fn insert_document(
+    transaction: &Transaction<'_>,
+    title: String,
+    tab_position: Option<i64>,
+    active: bool,
+) -> Result<Document, rusqlite::Error> {
+    transaction.execute(
+        "INSERT INTO documents (title, tab_position, active, updated_at)
+         VALUES (?1, ?2, ?3, unixepoch())",
+        params![title, tab_position, active],
+    )?;
+    let id = transaction.last_insert_rowid();
+    let public_id = transaction.query_row(
+        "SELECT id FROM document_identities WHERE document_id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(Document {
+        id,
+        public_id,
+        title,
+        tab_position,
+        active,
+    })
 }
 
 fn next_tab_position(transaction: &Transaction<'_>) -> Result<i64, rusqlite::Error> {

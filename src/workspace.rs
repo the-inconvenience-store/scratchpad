@@ -20,7 +20,10 @@ use directories::ProjectDirs;
 use nix::unistd::{geteuid, getpeereid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{documents::Document, store::Store};
+use crate::{
+    documents::Document,
+    store::{DocumentCreation, Store, StoreError},
+};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_LIMIT: u64 = 4096;
@@ -35,9 +38,22 @@ pub(crate) enum DocumentQuery {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub(crate) enum DocumentWrite {
+    Create { key: String, title: Option<String> },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum DocumentCommand {
+    Read(DocumentQuery),
+    Write(DocumentWrite),
+}
+
+#[derive(Serialize, Deserialize)]
 struct DocumentRequest {
     version: u32,
-    query: DocumentQuery,
+    query: DocumentCommand,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,6 +168,59 @@ impl DocumentQuery {
     }
 }
 
+impl DocumentWrite {
+    pub fn execute(self, store: &Store) -> Result<(DocumentResponse, Option<Document>)> {
+        let Self::Create { key, title } = self;
+        let title = title.as_deref().map(str::trim);
+        if key.trim().is_empty() || key.len() > 128 {
+            return Ok((
+                DocumentResponse::error(
+                    "invalid_input",
+                    "provide a nonempty idempotency key of at most 128 bytes",
+                ),
+                None,
+            ));
+        }
+        if title.is_some_and(|title| title.is_empty() || title.len() > 512) {
+            return Ok((
+                DocumentResponse::error(
+                    "invalid_input",
+                    "provide a nonempty title of at most 512 bytes",
+                ),
+                None,
+            ));
+        }
+        let (summary, new_document) = match store.create_document_for_cli(&key, title) {
+            Ok(DocumentCreation::New(document)) => {
+                (DocumentSummary::new(&document, None), Some(document))
+            }
+            Ok(DocumentCreation::Replayed { public_id, title }) => (
+                DocumentSummary {
+                    id: format!("doc_{public_id}"),
+                    title,
+                    open: false,
+                    active: false,
+                },
+                None,
+            ),
+            Err(StoreError::IdempotencyMismatch) => {
+                return Ok((
+                    DocumentResponse::error(
+                        "idempotency_mismatch",
+                        StoreError::IdempotencyMismatch.to_string(),
+                    ),
+                    None,
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok((
+            DocumentResponse::new(DocumentResult::One { document: summary }),
+            new_document,
+        ))
+    }
+}
+
 pub(crate) struct Workspace {
     directory: PathBuf,
 }
@@ -204,11 +273,19 @@ impl Workspace {
         }
     }
 
-    pub fn query(&self, query: DocumentQuery) -> Result<DocumentResponse> {
+    pub fn execute(&self, command: DocumentCommand) -> Result<DocumentResponse> {
         match self.lock()? {
-            WorkspaceAccess::Owned(owner) => query.resolve_stored(&owner.open_store()?),
+            WorkspaceAccess::Owned(owner) => {
+                let store = owner.open_store()?;
+                match command {
+                    DocumentCommand::Read(query) => query.resolve_stored(&store),
+                    DocumentCommand::Write(write) => {
+                        write.execute(&store).map(|(response, _)| response)
+                    }
+                }
+            }
             WorkspaceAccess::Occupied(file) => {
-                Ok(query_live(file, query).unwrap_or_else(|error| {
+                Ok(query_live(file, command).unwrap_or_else(|error| {
                     DocumentResponse::error(
                         "busy",
                         format!("workspace owner is not ready; try again ({error:#})"),
@@ -287,11 +364,11 @@ impl Drop for DocumentServer {
 }
 
 pub(crate) struct LiveQuery {
-    pub query: DocumentQuery,
+    pub query: DocumentCommand,
     pub reply: mpsc::SyncSender<DocumentResponse>,
 }
 
-fn query_live(file: File, query: DocumentQuery) -> Result<DocumentResponse> {
+fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
     let mut path = String::new();
     file.take(REQUEST_LIMIT).read_to_string(&mut path)?;
     let mut stream = UnixStream::connect(Path::new(&path))?;

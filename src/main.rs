@@ -33,7 +33,7 @@ use crate::{
     settings::install_settings_action,
     spellcheck::install_spellcheck_preference,
     theme_preferences::{ThemePreference, install_bundled_themes},
-    workspace::Workspace,
+    workspace::{DocumentCommand, Workspace},
 };
 
 fn run_app() -> Result<()> {
@@ -135,23 +135,40 @@ fn run_app() -> Result<()> {
             cx.spawn(async move |cx| {
                 while let Ok(workspace::LiveQuery { query, reply }) = document_requests.recv().await
                 {
-                    let response = match document_view.update(cx, |this, _| {
-                        query.resolve(&this.documents, Some(this.active_document_id))
-                    }) {
-                        Ok(response) => response,
-                        Err(_) => {
-                            let store = query_store.clone();
-                            cx.background_executor()
-                                .spawn(async move {
-                                    query.resolve_stored(&store).unwrap_or_else(|error| {
-                                        workspace::DocumentResponse::error(
-                                            "workspace_error",
-                                            format!("{error:#}"),
-                                        )
+                    let response = match query {
+                        DocumentCommand::Read(query) => match document_view.update(cx, |this, _| {
+                            query.resolve(&this.documents, Some(this.active_document_id))
+                        }) {
+                            Ok(response) => response,
+                            Err(_) => {
+                                let store = query_store.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        query.resolve_stored(&store).unwrap_or_else(|error| {
+                                            workspace::DocumentResponse::error(
+                                                "workspace_error",
+                                                format!("{error:#}"),
+                                            )
+                                        })
                                     })
-                                })
-                                .await
-                        }
+                                    .await
+                            }
+                        },
+                        DocumentCommand::Write(write) => match write.execute(&query_store) {
+                            Ok((response, document)) => {
+                                if let Some(document) = document {
+                                    let _ = document_view.update(cx, |this, cx| {
+                                        this.documents.push(document);
+                                        cx.notify();
+                                    });
+                                }
+                                response
+                            }
+                            Err(error) => workspace::DocumentResponse::error(
+                                "workspace_error",
+                                format!("{error:#}"),
+                            ),
+                        },
                     };
                     let _ = reply.send(response);
                 }

@@ -87,3 +87,63 @@ fn headless_document_reads_do_not_open_sqlite_while_owner_is_starting() -> anyho
     assert!(!directory.join("blocks.sqlite3").exists());
     Ok(())
 }
+
+#[test]
+fn document_create_replays_original_receipt_without_adding_a_second_document() -> anyhow::Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()
+    };
+    let first = run(&[
+        "doc",
+        "create",
+        "--title",
+        "Roadmap",
+        "--idempotency-key",
+        "fixture-01",
+    ])?;
+    anyhow::ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let retry = run(&[
+        "doc",
+        "create",
+        "--title",
+        " Roadmap ",
+        "--idempotency-key",
+        "fixture-01",
+    ])?;
+    assert!(retry.status.success());
+    assert_eq!(retry.stdout, first.stdout);
+
+    let mismatch = run(&[
+        "doc",
+        "create",
+        "--title",
+        "Different",
+        "--idempotency-key",
+        "fixture-01",
+    ])?;
+    assert!(!mismatch.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&mismatch.stderr)?["error"]["code"],
+        "idempotency_mismatch"
+    );
+    let listing = run(&["doc", "list"])?;
+    assert!(listing.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&listing.stdout)?;
+    let receipt: serde_json::Value = serde_json::from_slice(&first.stdout)?;
+    assert_eq!(listed["documents"].as_array().map(Vec::len), Some(2));
+    assert_eq!(listed["documents"][1], receipt["document"]);
+    assert_eq!(listed["documents"][1]["open"], false);
+    assert_eq!(listed["documents"][0]["active"], true);
+    Ok(())
+}
