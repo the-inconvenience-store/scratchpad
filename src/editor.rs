@@ -130,7 +130,7 @@ impl Scratchpad {
 
     pub(crate) fn execute_block_structure(
         &mut self,
-        request: BlockStructureRequest,
+        request: BlockStructureRequest<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocumentResponse {
@@ -139,8 +139,9 @@ impl Scratchpad {
             Err(error) => return DocumentResponse::error("workspace_error", format!("{error:#}")),
             Ok(None) => {}
         }
-        let document = request.document();
-        if let Some(error) = self.settle_content_read(|active| active == document, window, cx) {
+        if let Some(document) = request.document_to_settle()
+            && let Some(error) = self.settle_content_read(|active| active == document, window, cx)
+        {
             return error;
         }
         match request.execute(&self.store) {
@@ -172,7 +173,11 @@ impl Scratchpad {
         self.blocks.remove(index);
         self.syntax_styles.remove(index);
         self.whiteboard_thumbnails.remove(index);
+        let mut focus_editor = false;
         if let Some(board) = self.whiteboards.remove(index) {
+            focus_editor = board.read(cx).is_focused(window)
+                || (self.selected_whiteboard == Some(board.entity_id())
+                    && self.whiteboard_preview_focus.is_focused(window));
             let board = board.entity_id();
             self.settled_whiteboards.remove(&board);
             if self.editing_whiteboard == Some(board) {
@@ -200,6 +205,9 @@ impl Scratchpad {
             editor.set_scroll_offset(scroll, cx);
             editor.value()
         });
+        if focus_editor {
+            self.editor.focus_handle(cx).focus(window, cx);
+        }
         self.block_layouts = layouts(&self.editor_document);
         self.pending_block_boundary_move = None;
         self.clear_calculations(cx);

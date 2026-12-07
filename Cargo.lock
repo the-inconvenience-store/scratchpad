@@ -2479,7 +2479,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.5.2"
-source = "git+https://github.com/the-inconvenience-store/gpui-kit?rev=2df5be9a9d0a15d67164e7c43921b2bc3909c305#2df5be9a9d0a15d67164e7c43921b2bc3909c305"
+source = "git+https://github.com/the-inconvenience-store/gpui-kit?rev=486a4517c63aa47c1ea31eb503b5964732ce0997#486a4517c63aa47c1ea31eb503b5964732ce0997"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2562,7 +2562,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-assets"
 version = "0.5.1"
-source = "git+https://github.com/the-inconvenience-store/gpui-kit?rev=2df5be9a9d0a15d67164e7c43921b2bc3909c305#2df5be9a9d0a15d67164e7c43921b2bc3909c305"
+source = "git+https://github.com/the-inconvenience-store/gpui-kit?rev=486a4517c63aa47c1ea31eb503b5964732ce0997#486a4517c63aa47c1ea31eb503b5964732ce0997"
 dependencies = [
  "anyhow",
  "gpui",
@@ -2576,7 +2576,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.5.1"
-source = "git+https://github.com/the-inconvenience-store/gpui-kit?rev=2df5be9a9d0a15d67164e7c43921b2bc3909c305#2df5be9a9d0a15d67164e7c43921b2bc3909c305"
+source = "git+https://github.com/the-inconvenience-store/gpui-kit?rev=486a4517c63aa47c1ea31eb503b5964732ce0997#486a4517c63aa47c1ea31eb503b5964732ce0997"
 dependencies = [
  "proc-macro2",
  "quote",

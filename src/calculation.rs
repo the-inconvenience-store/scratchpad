@@ -273,7 +273,7 @@ pub(crate) fn whiteboard_calculation_ranges(
 
 struct ApplyCalculation {
     editor: Entity<InputState>,
-    document: String,
+    replacements: Vec<(Range<usize>, String)>,
     selection: Range<usize>,
 }
 
@@ -309,7 +309,15 @@ impl Scratchpad {
 
             let _ = cx.update(|window, cx| {
                 apply.editor.update(cx, |editor, cx| {
-                    editor.replace_all(apply.document, window, cx);
+                    editor.replace_ranges_in_own_undo_step(
+                        apply
+                            .replacements
+                            .iter()
+                            .rev()
+                            .map(|(range, text)| (range.clone(), text.as_str())),
+                        window,
+                        cx,
+                    );
                     editor.set_selected_range(apply.selection, cx);
                 });
             });
@@ -349,14 +357,29 @@ impl Scratchpad {
         let old_selection = self.editor.read(cx).selected_range();
         let edit = document_edit(&old_document, &calculated.document);
         let selection = map_selection_after_edit(old_selection, &edit);
+        let replacements: Vec<_> = self
+            .blocks
+            .iter()
+            .zip(&calculated.blocks)
+            .zip(&self.block_layouts)
+            .filter(|((old, new), _)| old.kind == BlockKind::Text && old.body != new.body)
+            .map(|((old, new), layout)| {
+                let edit = document_edit(&old.body, &new.body);
+                let start = layout.range.start;
+                (
+                    start + edit.old.start..start + edit.old.end,
+                    new.body[edit.new].to_owned(),
+                )
+            })
+            .collect();
         self.calculation_results = calculated.results;
         self.calculation_variables = calculated.variables;
-        self.applying_calculation_update = true;
+        self.applying_calculation_update = !replacements.is_empty();
         self.refresh_calculation_decorations(cx);
 
-        Some(ApplyCalculation {
+        self.applying_calculation_update.then(|| ApplyCalculation {
             editor: self.editor.clone(),
-            document: calculated.document,
+            replacements,
             selection,
         })
     }

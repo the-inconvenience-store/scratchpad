@@ -1880,6 +1880,28 @@ fn block_delete_requires_confirmation_and_leaves_no_placeholder_in_the_catalog()
         );
         Ok(serde_json::from_slice(&result.stdout)?)
     };
+    call(
+        &[
+            "block",
+            "delete",
+            "--doc",
+            "bad",
+            "blk_1",
+            "--confirm",
+            "--if-revision",
+            "rev_2_1",
+            "--idempotency-key",
+            "invalid-doc",
+            "--json",
+        ],
+        Some("invalid_input"),
+    )?;
+    assert!(
+        !home
+            .path()
+            .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3")
+            .exists()
+    );
     let created = call(
         &[
             "doc",
@@ -1895,6 +1917,11 @@ fn block_delete_requires_confirmation_and_leaves_no_placeholder_in_the_catalog()
     let doc = created["document"]["id"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("document ID missing"))?;
+    let list = || call(&["block", "list", "--doc", doc, "--json"], None);
+    let empty = list()?;
+    let stale = empty["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("empty document revision missing"))?;
     let file = home.path().join("draft.txt");
     std::fs::write(&file, "remove this exact block\n")?;
     let created = call(
@@ -1915,7 +1942,6 @@ fn block_delete_requires_confirmation_and_leaves_no_placeholder_in_the_catalog()
     let block = created["block"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("Block ID missing"))?;
-    let list = || call(&["block", "list", "--doc", doc, "--json"], None);
     let before = list()?;
     assert_eq!(before["blocks"][0]["id"], block);
     call(
@@ -1947,7 +1973,7 @@ fn block_delete_requires_confirmation_and_leaves_no_placeholder_in_the_catalog()
         block,
         "--confirm",
         "--if-revision",
-        "rev_2_1",
+        stale,
         "--idempotency-key",
         "remove-block",
         "--json",
@@ -1959,5 +1985,10 @@ fn block_delete_requires_confirmation_and_leaves_no_placeholder_in_the_catalog()
     assert_eq!(receipt["deleted_block"], block);
     assert_eq!(list()?["blocks"], serde_json::json!([]));
     assert_eq!(call(&delete, None)?, receipt);
+    delete[9] = "other-delete";
+    assert_eq!(
+        call(&delete, Some("conflict"))?["error"]["current_revision"],
+        receipt["revision"]
+    );
     Ok(())
 }

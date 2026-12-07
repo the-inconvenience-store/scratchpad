@@ -651,15 +651,16 @@ impl Store {
         }
         let target = transaction
             .query_row(
-                "SELECT b.id, b.document_id, v.revision FROM blocks b
-             JOIN block_identities bi ON bi.block_id = b.id
-             JOIN document_identities di ON di.document_id = b.document_id
-             JOIN document_content_versions v ON v.document_id = b.document_id
-             WHERE di.id = ?1 AND bi.public_id = ?2",
+                "SELECT b.id, di.document_id, v.revision FROM document_identities di
+             JOIN document_content_versions v ON v.document_id = di.document_id
+             LEFT JOIN blocks b ON b.document_id = di.document_id AND b.id = (
+                 SELECT block_id FROM block_identities WHERE public_id = ?2
+             )
+             WHERE di.id = ?1",
                 params![document, block],
                 |row| {
                     Ok((
-                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
                     ))
@@ -680,6 +681,9 @@ impl Store {
                 None,
             ));
         }
+        let Some(row) = row else {
+            return Ok((missing_block(), None));
+        };
         transaction.execute("DELETE FROM block_identities WHERE block_id = ?1", [row])?;
         transaction.execute("DELETE FROM blocks WHERE id = ?1", [row])?;
         transaction.execute(
@@ -1227,6 +1231,16 @@ impl Store {
         if self.save_sequence.load(Ordering::SeqCst) != sequence {
             return Ok(None);
         }
+        // The sole blank editor affordance has no identity until the user
+        // gives it content, explicitly selects a syntax, or adds another Block.
+        let placeholder = if matches!(blocks.as_slice(), [block]
+            if block.id.is_none() && block.kind == BlockKind::Text && block.body.is_empty()
+                && !block.syntax_manually_selected)
+        {
+            blocks.pop()
+        } else {
+            None
+        };
         whiteboard_elements.select_document(document_id);
         let mut pending_whiteboard_elements = PendingWhiteboards::default();
         let mut connection = self.connect()?;
@@ -1327,6 +1341,7 @@ impl Store {
                 whiteboard_elements.blocks.remove(&block_id);
             }
         }
+        blocks.extend(placeholder);
         Ok(Some(blocks))
     }
 
@@ -2369,6 +2384,65 @@ mod tests {
         ));
         let _ = fs::remove_file(&path);
         Store::open(path).unwrap_or_else(|error| panic!("temporary store should open: {error}"))
+    }
+
+    #[test]
+    fn upgrading_block_deletion_receipts_preserves_content_preferences_and_empty_editor_saves()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("blocks.sqlite3");
+        let store = Store::open(&path)?;
+        store.set_preference("spellcheck", Some("false"))?;
+        store.save(vec![Block {
+            body: "persisted τ".to_owned(),
+            ..Block::empty_text()
+        }])?;
+        let document = store.load_documents()?[0].public_id;
+        let catalog = store
+            .block_catalog(document)?
+            .ok_or_else(|| anyhow::anyhow!("fixture catalog"))?;
+        let block = crate::workspace::parse_id(&catalog.blocks[0].id, "blk_")
+            .ok_or_else(|| anyhow::anyhow!("fixture Block ID"))?;
+        let revision = crate::workspace::parse_revision(&catalog.revision, document)
+            .ok_or_else(|| anyhow::anyhow!("fixture revision"))?;
+        store
+            .connect()?
+            .execute_batch("DROP TABLE block_structure_receipts")?;
+        drop(store);
+        let store = Store::open(&path)?;
+        assert_eq!(
+            store
+                .get_text_block(document, block)?
+                .map(|snapshot| snapshot.body)
+                .as_deref(),
+            Some("persisted τ")
+        );
+        assert_eq!(
+            store
+                .load_preferences()?
+                .get("spellcheck")
+                .map(String::as_str),
+            Some("false")
+        );
+        let (receipt, row) =
+            store.delete_block(document, block, revision, "delete-after-upgrade", &[2; 32])?;
+        assert!(row.is_some());
+        let saved = store.save(vec![Block::empty_text()])?;
+        assert_eq!(saved, vec![Block::empty_text()]);
+        drop(store);
+        let reopened = Store::open(&path)?;
+        let catalog = reopened
+            .block_catalog(document)?
+            .ok_or_else(|| anyhow::anyhow!("reopened catalog"))?;
+        assert!(catalog.blocks.is_empty());
+        let replay = reopened
+            .block_structure_receipt("delete-after-upgrade", &[2; 32])?
+            .ok_or_else(|| anyhow::anyhow!("receipt missing after migration"))?;
+        assert_eq!(
+            serde_json::to_value(replay)?,
+            serde_json::to_value(receipt)?
+        );
+        Ok(())
     }
 
     #[test]

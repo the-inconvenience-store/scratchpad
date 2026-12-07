@@ -49,7 +49,7 @@ pub(crate) struct BlockDeletion {
     pub revision: String,
 }
 
-pub(crate) enum BlockStructureRequest {
+pub(crate) enum BlockStructureRequest<'a> {
     List {
         document: i64,
     },
@@ -61,7 +61,7 @@ pub(crate) enum BlockStructureRequest {
         document: i64,
         block: i64,
         expected: i64,
-        key: String,
+        key: &'a str,
     },
 }
 
@@ -70,18 +70,18 @@ impl BlockStructureCommand {
         matches!(self, Self::ConfirmBlockDeletion { .. })
     }
 
-    pub(crate) fn prepare(self) -> Result<BlockStructureRequest, &'static str> {
+    pub(crate) fn prepare(&self) -> Result<BlockStructureRequest<'_>, &'static str> {
         let document_id =
             |value: &str| parse_id(value, "doc_").ok_or("provide a document ID from sp doc list");
         let block_id =
             |value: &str| parse_id(value, "blk_").ok_or("provide a Block ID from sp block list");
         Ok(match self {
             Self::ListBlocks { document } => BlockStructureRequest::List {
-                document: document_id(&document)?,
+                document: document_id(document)?,
             },
             Self::PreviewBlockDeletion { document, block } => BlockStructureRequest::Preview {
-                document: document_id(&document)?,
-                block: block_id(&block)?,
+                document: document_id(document)?,
+                block: block_id(block)?,
             },
             Self::ConfirmBlockDeletion {
                 document,
@@ -89,15 +89,15 @@ impl BlockStructureCommand {
                 revision,
                 key,
             } => {
-                let document = document_id(&document)?;
+                let document = document_id(document)?;
                 if key.trim().is_empty() || key.len() > 128 {
                     return Err("provide a nonempty idempotency key of at most 128 bytes");
                 }
-                let expected = parse_revision(&revision, document)
+                let expected = parse_revision(revision, document)
                     .ok_or("provide the revision from the deletion preview")?;
                 BlockStructureRequest::Delete {
                     document,
-                    block: block_id(&block)?,
+                    block: block_id(block)?,
                     expected,
                     key,
                 }
@@ -106,12 +106,11 @@ impl BlockStructureCommand {
     }
 }
 
-impl BlockStructureRequest {
-    pub(crate) fn document(&self) -> i64 {
+impl BlockStructureRequest<'_> {
+    pub(crate) fn document_to_settle(&self) -> Option<i64> {
         match self {
-            Self::List { document }
-            | Self::Preview { document, .. }
-            | Self::Delete { document, .. } => *document,
+            Self::List { document } | Self::Delete { document, .. } => Some(*document),
+            Self::Preview { .. } => None,
         }
     }
 
@@ -153,7 +152,7 @@ impl BlockStructureRequest {
                     document,
                     block,
                     expected,
-                    &key,
+                    key,
                     &delete_fingerprint(document, block, expected),
                 )?);
             }

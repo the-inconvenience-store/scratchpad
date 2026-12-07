@@ -376,7 +376,7 @@ Usage: sp block create --doc <id> --idempotency-key <key> (--stdin | --file <pat
 
 Create appends a Block to a closed document without changing the active tab. Whiteboards start empty.
 List returns persisted Blocks in document order, with their types and the document revision.
-Deletion is permanent. Preview it first, then confirm with the preview revision. Retry the same request with the original key.
+Deletion is permanent. Preview the saved revision, then confirm with that revision. Pending editor edits may cause a conflict. Retry the same request with the original key.
 Get reads live text in the active document. Raw output includes no extra newline.
 Get with --json settles pending editor changes to include their revision. Update requires that revision.
 Text input is UTF-8, at most 1 MiB, and cannot contain the reserved Block separator (U+2063).

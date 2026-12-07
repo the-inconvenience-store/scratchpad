@@ -955,6 +955,11 @@ impl Workspace {
         {
             return Ok(keybind_cli::binding_error(error));
         }
+        if let DocumentCommand::BlockStructure(command) = &command
+            && let Err(message) = command.prepare()
+        {
+            return Ok(DocumentResponse::error("invalid_input", message));
+        }
         match self.lock()? {
             WorkspaceAccess::Owned(owner) => {
                 if matches!(command, DocumentCommand::Session(_)) {

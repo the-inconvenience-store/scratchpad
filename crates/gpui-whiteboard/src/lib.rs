@@ -1179,6 +1179,11 @@ impl WhiteboardView {
         self.focus.focus(window, cx);
     }
 
+    /// Whether this board owns keyboard focus in the window.
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
     /// Whether a text element or shape label currently owns keyboard input.
     pub fn is_editing_text(&self) -> bool {
         self.editing.is_some()
