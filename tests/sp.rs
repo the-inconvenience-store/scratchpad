@@ -1030,6 +1030,13 @@ fn preferences_use_typed_values_and_reset_to_the_listed_default() -> anyhow::Res
             Ok(serde_json::from_slice(&output.stdout)?)
         }
     };
+    call(&["set", "tab-width", "17"], Some("invalid_input"))?;
+    assert!(
+        !home
+            .path()
+            .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3")
+            .exists()
+    );
     let listing = call(&["list"], None)?;
     let rows = listing["preferences"]
         .as_array()

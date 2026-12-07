@@ -874,6 +874,11 @@ impl Workspace {
             },
             read => read,
         };
+        if let DocumentCommand::Preferences(command) = &command
+            && let Err(message) = command.validate()
+        {
+            return Ok(DocumentResponse::error("invalid_input", message));
+        }
         match self.lock()? {
             WorkspaceAccess::Owned(owner) => {
                 if matches!(command, DocumentCommand::Session(_)) {
@@ -1042,6 +1047,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         DocumentCommand::Theme(ThemeRequest::SetTheme { .. }) => {
             Some("inspect the saved selection with sp theme get before retrying")
         }
+        DocumentCommand::Preferences(
+            PreferenceRequest::SetPreference { .. } | PreferenceRequest::ResetPreference { .. },
+        ) => Some("inspect the saved value with sp prefs get <name> before retrying"),
         _ => None,
     };
     let response: Result<DocumentResponse> = write_frame(

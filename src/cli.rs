@@ -879,8 +879,27 @@ Use true or false for a toggle. Reset removes the override and restores the defa
 Example: sp prefs set spellcheck false --json";
     let json = args.last().is_some_and(|arg| arg == "--json");
     let args = if json { &args[..args.len() - 1] } else { args };
-    if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+    let help = match args {
+        [flag] if flag == "--help" || flag == "-h" => Some(USAGE),
+        [leaf, flag] if flag == "--help" || flag == "-h" => match leaf.to_str() {
+            Some("list") => Some(
+                "Usage: sp prefs list [--json]\n\nList saved values, defaults, allowed choices and restart requirements without changing focus.\n\nExample: sp prefs list --json",
+            ),
+            Some("get") => Some(
+                "Usage: sp prefs get <name> [--json]\n\nRead one saved preference without changing it or moving focus.\n\nExample: sp prefs get spellcheck --json",
+            ),
+            Some("set") => Some(
+                "Usage: sp prefs set <name> <value> [--json]\n\nSave a value without moving focus. Applies immediately unless restart_required is true. Find allowed values with sp prefs list.\n\nExample: sp prefs set spellcheck false --json",
+            ),
+            Some("reset") => Some(
+                "Usage: sp prefs reset <name> [--json]\n\nRemove the saved override without moving focus. The default applies immediately unless restart_required is true.\n\nExample: sp prefs reset spellcheck --json",
+            ),
+            _ => Some(USAGE),
+        },
+        _ => None,
+    };
+    if let Some(help) = help {
+        writeln!(io::stdout().lock(), "{help}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let command = match args {
@@ -984,12 +1003,12 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
                 }
             }
             DocumentResult::Preference { preference } => {
-                writeln!(stdout, "{}\t{}", preference.name, preference.value())?
+                serde_json::to_writer_pretty(&mut stdout, &preference)?;
+                writeln!(stdout)?;
             }
             DocumentResult::Preferences { preferences } => {
-                for preference in preferences {
-                    writeln!(stdout, "{}\t{}", preference.name, preference.value())?;
-                }
+                serde_json::to_writer_pretty(&mut stdout, &preferences)?;
+                writeln!(stdout)?;
             }
             DocumentResult::Session { session } => {
                 serde_json::to_writer_pretty(&mut stdout, &session)?;
