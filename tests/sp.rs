@@ -882,6 +882,11 @@ fn theme_selection_rejects_unregistered_names_without_replacing_the_saved_choice
     assert!(!invalid.status.success());
     let error: serde_json::Value = serde_json::from_slice(&invalid.stderr)?;
     assert_eq!(error["error"]["code"], "invalid_input");
+    let typo = call(&["lst"])?;
+    assert!(!typo.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&typo.stderr)?;
+    assert_eq!(error["version"], 1);
+    assert_eq!(error["error"]["code"], "invalid_input");
     let saved: serde_json::Value = serde_json::from_slice(&call(&["get"])?.stdout)?;
     assert_eq!(saved["theme"]["selected"], "Default Dark");
     Ok(())

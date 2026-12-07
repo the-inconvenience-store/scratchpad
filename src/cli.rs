@@ -120,15 +120,12 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
                 false,
             );
         }
-        [arg, command, ..]
+        [arg, rest @ ..]
             if arg == "theme"
-                && matches!(
-                    command.to_str(),
-                    Some("list" | "get" | "set" | "--help" | "-h")
-                )
+                && !rest.is_empty()
                 && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
-            return run_themes(&args[1..]);
+            return run_themes(rest);
         }
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
