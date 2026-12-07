@@ -79,6 +79,9 @@ impl Scratchpad {
         cx: &mut Context<Self>,
     ) -> DocumentResponse {
         if settle_active {
+            if let Some(response) = command.prior_update(&self.store) {
+                return response;
+            }
             let composing = self.editor.update(cx, |editor, cx| {
                 editor.marked_text_range(window, cx).is_some()
             });
@@ -94,6 +97,7 @@ impl Scratchpad {
             if self.dirty_since.is_some()
                 && let Err(error) = self.persist_active_document(cx)
             {
+                self.mark_dirty_and_schedule_save(cx);
                 return DocumentResponse::error(
                     "workspace_error",
                     format!("could not settle the pending editor save: {error}"),
@@ -140,10 +144,12 @@ impl Scratchpad {
         let replacement = SharedString::from(change.body.as_str());
         let editor_document = self.editor.update(cx, |editor, cx| {
             let selection = editor.selected_range();
+            let reversed = !selection.is_empty() && editor.cursor() == selection.start;
             let scroll = editor.scroll_offset();
             editor.set_selected_range(range.clone(), cx);
             editor.replace(replacement, window, cx);
-            editor.set_selected_range(adjust(selection.start)..adjust(selection.end), cx);
+            let (start, end) = (adjust(selection.start), adjust(selection.end));
+            editor.set_selected_range(if reversed { end..start } else { start..end }, cx);
             editor.set_scroll_offset(scroll, cx);
             editor.value()
         });
@@ -218,6 +224,10 @@ impl Scratchpad {
         }
         self.pending_block_boundary_move = None;
         let value = editor.read(cx).value();
+        if value == self.editor_document {
+            self.applying_calculation_update = false;
+            return;
+        }
         let previous_document = self.editor_document.clone();
         let applying_calculation_update = self.applying_calculation_update;
         if applying_calculation_update {

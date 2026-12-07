@@ -92,6 +92,34 @@ impl TextBlockCommand {
         }
     }
 
+    pub(crate) fn prior_update(&self, store: &Store) -> Option<DocumentResponse> {
+        let Self::Update {
+            document,
+            block,
+            revision,
+            key,
+            body,
+        } = self
+        else {
+            return None;
+        };
+        let request = match parse_text_update(document, block, revision, key, body) {
+            Ok(request) => request,
+            Err(message) => return Some(DocumentResponse::error("invalid_input", message)),
+        };
+        match store.text_block_update_receipt(&request) {
+            Ok(Ok(None)) => None,
+            Ok(Ok(Some(revision))) => {
+                Some(update_receipt(block.clone(), request.document, revision))
+            }
+            Ok(Err(error)) => Some(text_error(error, request.document, Some(block.clone()))),
+            Err(error) => Some(DocumentResponse::error(
+                "workspace_error",
+                error.to_string(),
+            )),
+        }
+    }
+
     pub(crate) fn resolve_live(
         &self,
         store: &Store,
@@ -182,30 +210,15 @@ impl TextBlockCommand {
                 key,
                 body,
             } => {
-                let (Some(document), Some(id)) =
-                    (parse_id(&document, "doc_"), parse_id(&block, "blk_"))
-                else {
-                    return invalid("provide a document ID and Block ID");
+                let request = match parse_text_update(&document, &block, &revision, &key, &body) {
+                    Ok(request) => request,
+                    Err(message) => return invalid(message),
                 };
-                let Some(expected_revision) = parse_revision(&revision, document) else {
-                    return invalid("use a revision from sp block get --json for this document");
-                };
-                if let Some(message) = validate_text_mutation(&key, &body) {
-                    return invalid(message);
-                }
-                match store.update_text_block(TextBlockUpdate {
-                    document,
-                    block: id,
-                    expected_revision,
-                    key: &key,
-                    body: &body,
-                })? {
+                let document = request.document;
+                match store.update_text_block(request)? {
                     Ok(commit) => {
                         return Ok((
-                            DocumentResponse::new(DocumentResult::BlockUpdated {
-                                block,
-                                revision: format_revision(document, commit.revision),
-                            }),
+                            update_receipt(block, document, commit.revision),
                             commit.changed.map(|(row, syntax)| TextBlockChange {
                                 row,
                                 syntax,
@@ -246,6 +259,38 @@ fn validate_text_mutation(key: &str, body: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn parse_text_update<'a>(
+    document: &str,
+    block: &str,
+    revision: &str,
+    key: &'a str,
+    body: &'a str,
+) -> std::result::Result<TextBlockUpdate<'a>, &'static str> {
+    let (Some(document), Some(block)) = (parse_id(document, "doc_"), parse_id(block, "blk_"))
+    else {
+        return Err("provide a document ID and Block ID");
+    };
+    let expected_revision = parse_revision(revision, document)
+        .ok_or("use a revision from sp block get --json for this document")?;
+    if let Some(message) = validate_text_mutation(key, body) {
+        return Err(message);
+    }
+    Ok(TextBlockUpdate {
+        document,
+        block,
+        expected_revision,
+        key,
+        body,
+    })
+}
+
+fn update_receipt(block: String, document: i64, revision: i64) -> DocumentResponse {
+    DocumentResponse::new(DocumentResult::BlockUpdated {
+        block,
+        revision: format_revision(document, revision),
+    })
 }
 
 fn text_error(error: TextBlockError, document: i64, block: Option<String>) -> DocumentResponse {

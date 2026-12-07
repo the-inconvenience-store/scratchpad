@@ -469,10 +469,29 @@ impl Store {
         Ok(Ok(public_id))
     }
 
+    pub(crate) fn text_block_update_receipt(
+        &self,
+        request: &TextBlockUpdate<'_>,
+    ) -> TextBlockResult<Option<i64>> {
+        lookup_text_update_receipt(&self.connect_read_only()?, request)
+    }
+
     pub(crate) fn update_text_block(
         &self,
         request: TextBlockUpdate<'_>,
     ) -> TextBlockResult<TextBlockCommit> {
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match lookup_text_update_receipt(&transaction, &request)? {
+            Ok(Some(revision)) => {
+                return Ok(Ok(TextBlockCommit {
+                    revision,
+                    changed: None,
+                }));
+            }
+            Err(error) => return Ok(Err(error)),
+            Ok(None) => {}
+        }
         let TextBlockUpdate {
             document,
             block,
@@ -481,27 +500,6 @@ impl Store {
             body,
         } = request;
         let digest: [u8; 32] = Sha256::digest(body.as_bytes()).into();
-        let mut connection = self.connect()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let receipt = transaction
-            .query_row(
-                "SELECT committed_revision, document_id = ?2 AND block_id = ?3
-                AND expected_revision = ?4 AND body_digest = ?5
-             FROM text_block_update_receipts WHERE request_key = ?1",
-                params![key, document, block, expected_revision, &digest[..]],
-                |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
-            )
-            .optional()?;
-        if let Some((revision, matches)) = receipt {
-            return Ok(if matches {
-                Ok(TextBlockCommit {
-                    revision,
-                    changed: None,
-                })
-            } else {
-                Err(TextBlockError::IdempotencyMismatch)
-            });
-        }
         let target = transaction.query_row(
             "SELECT b.id, b.document_id, b.body = ?3, b.syntax, b.syntax_manually_selected, v.revision
              FROM blocks b
@@ -1320,6 +1318,27 @@ fn update_block(
     )?;
     pending_whiteboard_elements.insert(block_id, elements);
     Ok(())
+}
+
+fn lookup_text_update_receipt(
+    connection: &Connection,
+    request: &TextBlockUpdate<'_>,
+) -> TextBlockResult<Option<i64>> {
+    let receipt = connection.query_row(
+        "SELECT committed_revision, document_id = ?2 AND block_id = ?3 AND expected_revision = ?4, body_digest
+         FROM text_block_update_receipts WHERE request_key = ?1",
+        params![request.key, request.document, request.block, request.expected_revision],
+        |row| Ok((row.get(0)?, row.get::<_, bool>(1)?, row.get::<_, Vec<u8>>(2)?)),
+    ).optional()?;
+    Ok(match receipt {
+        None => Ok(None),
+        Some((revision, true, digest))
+            if digest == Sha256::digest(request.body.as_bytes()).as_slice() =>
+        {
+            Ok(Some(revision))
+        }
+        Some(_) => Err(TextBlockError::IdempotencyMismatch),
+    })
 }
 
 fn insert_document(
