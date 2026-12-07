@@ -1,7 +1,10 @@
 use std::time::Instant;
 
 use anyhow::Context as _;
-use gpui::{Context, IntoElement as _, ParentElement as _, Styled as _, Window, div};
+use gpui::{
+    Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
 use gpui_component::{Sizable as _, button::Button, h_flex, v_flex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -53,6 +56,7 @@ pub(super) struct Suggestion {
     affected_count: usize,
     revision: String,
     status: SuggestionState,
+    reviewing: bool,
 }
 
 enum SuggestionState {
@@ -140,7 +144,7 @@ impl Scratchpad {
                     "this key belongs to a different suggestion",
                 );
             }
-            if prior.epoch != grant.epoch {
+            if prior.epoch != grant.epoch && matches!(prior.status, SuggestionState::Pending(_)) {
                 return AccessError::Reset.response();
             }
             return prior.receipt(grant);
@@ -166,6 +170,7 @@ impl Scratchpad {
         let scope = ScopeFence {
             region: grant.region,
             deadline: grant.deadline,
+            font: self.suggestion_font(grant.board_row, cx),
         };
         let digest = Sha256::digest(grant.token.as_bytes());
         let mut stamp = [0; 16];
@@ -208,6 +213,7 @@ impl Scratchpad {
             affected_count,
             revision,
             status: SuggestionState::Pending(command),
+            reviewing: false,
         };
         let response = suggestion.receipt(grant);
         grant.suggestions.push(suggestion);
@@ -223,7 +229,7 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let (scope, command) = {
+        let (region, deadline, board_row, command) = {
             let Some(grant) = self.collaboration.grants.iter_mut().find(|grant| {
                 grant.serial == serial
                     && Instant::now() < grant.deadline
@@ -245,13 +251,21 @@ impl Scratchpad {
                 suggestion.status = SuggestionState::Dismissed;
                 return Ok(());
             }
+            anyhow::ensure!(
+                suggestion.reviewing,
+                "open the proposal details before accepting"
+            );
             (
-                ScopeFence {
-                    region: grant.region,
-                    deadline: grant.deadline,
-                },
+                grant.region,
+                grant.deadline,
+                grant.board_row,
                 command.clone(),
             )
+        };
+        let scope = ScopeFence {
+            region,
+            deadline,
+            font: self.suggestion_font(board_row, cx),
         };
         let response = self.execute_scoped_whiteboard_apply(command, Some(scope), window, cx);
         match response.result {
@@ -275,6 +289,14 @@ impl Scratchpad {
             DocumentResult::Error(failure) => Err(failure.error.into()),
             _ => anyhow::bail!("workspace returned an unexpected suggestion result"),
         }
+    }
+    fn suggestion_font(&self, row: i64, cx: &gpui::App) -> gpui_whiteboard::Font {
+        self.blocks
+            .iter()
+            .position(|block| block.id == Some(row))
+            .and_then(|index| self.whiteboards[index].as_ref())
+            .map(|board| board.read(cx).text_font())
+            .unwrap_or_default()
     }
 
     pub(super) fn render_suggestions(
@@ -307,22 +329,64 @@ impl Scratchpad {
                             cx.notify();
                         }))
                 };
+                let display = Button::new(("review-suggestion", (serial << 16) | number as u64))
+                    .small()
+                    .outline()
+                    .label(if suggestion.reviewing {
+                        "Hide details"
+                    } else {
+                        "Review"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(item) = this
+                            .collaboration
+                            .grants
+                            .iter_mut()
+                            .find(|grant| grant.serial == serial)
+                            .and_then(|grant| grant.suggestions.get_mut(number - 1))
+                        {
+                            item.reviewing = !item.reviewing;
+                        }
+                        cx.notify();
+                    }));
                 Some(
-                    h_flex()
-                        .gap_2()
-                        .justify_between()
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .child(div().truncate().child(suggestion.title.clone()))
-                                .child(div().text_xs().truncate().child(command.patch.summary())),
-                        )
+                    v_flex()
+                        .gap_1()
                         .child(
                             h_flex()
-                                .gap_1()
-                                .child(control("Accept", true, cx))
-                                .child(control("Dismiss", false, cx)),
+                                .gap_2()
+                                .justify_between()
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .child(div().truncate().child(suggestion.title.clone()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .child(command.patch.summary()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(display)
+                                        .children(
+                                            suggestion
+                                                .reviewing
+                                                .then(|| control("Accept", true, cx)),
+                                        )
+                                        .child(control("Dismiss", false, cx)),
+                                ),
                         )
+                        .children(suggestion.reviewing.then(|| {
+                            div()
+                                .id(("suggestion-details", (serial << 16) | number as u64))
+                                .max_h(px(160.))
+                                .overflow_y_scroll()
+                                .text_xs()
+                                .child(command.patch.review_details())
+                        }))
                         .into_any_element(),
                 )
             })

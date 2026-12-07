@@ -292,6 +292,19 @@ pub(crate) fn bbox(kind: &ElementKind) -> (f32, f32, f32, f32) {
     }
 }
 
+pub(crate) fn measured_text_bounds(text: &TextGeom, font: &crate::Font) -> (f32, f32, f32, f32) {
+    let (width, height) = font.measure(&text.content, text.size);
+    // Include glyph overhang and decoration strokes around the advance box.
+    aabb(&box_padded_corners(
+        text.x,
+        text.y,
+        width,
+        height,
+        text.rotation,
+        text.size * 0.3,
+    ))
+}
+
 /// The collective bounding-box size `(w, h)` of a group of elements (0×0 if
 /// empty). Used to center a template when it's stamped onto a board.
 pub(crate) fn elements_extent(elems: &[Element]) -> (f32, f32) {

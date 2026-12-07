@@ -93,6 +93,14 @@ impl Element {
         bbox(&self.kind)
     }
 
+    /// Layout-aware bounds for permission checks that run before the first canvas paint.
+    pub fn measured_world_bounds(&self, font: &crate::Font) -> (f32, f32, f32, f32) {
+        match &self.kind {
+            ElementKind::Text(text) => crate::geometry::measured_text_bounds(text, font),
+            _ => self.world_bounds(),
+        }
+    }
+
     /// World position of a native connector on this element, including its rotation.
     pub fn connector_position(&self, connector: usize) -> Option<[f32; 2]> {
         crate::geometry::connector_points(&self.kind)

@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use gpui_whiteboard::Element;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
@@ -195,14 +198,13 @@ fn dimensions((left, top, right, bottom): (f32, f32, f32, f32)) -> Option<[f32; 
 }
 
 impl Affected {
-    pub(crate) fn fits_region(&self, region: Region) -> bool {
-        !self.truncated
-            && self.elements.iter().all(|element| {
-                [element.before_edges, element.after_edges]
-                    .into_iter()
-                    .flatten()
-                    .all(|edges| region.contains_edges(edges))
-            })
+    pub(crate) fn restrict_receipt_to(&mut self, region: Region) {
+        self.elements.retain(|element| {
+            [element.before_edges, element.after_edges]
+                .into_iter()
+                .flatten()
+                .any(|edges| region.contains_edges(edges))
+        });
     }
 
     fn expose(&mut self, scope: Option<Region>) -> bool {
@@ -238,20 +240,29 @@ impl Affected {
             elements: Vec::new(),
             truncated: false,
         };
+        let remaining = after.iter().map(|item| item.id).collect::<HashSet<_>>();
+        let old_positions = before
+            .iter()
+            .filter(|item| remaining.contains(&item.id))
+            .enumerate()
+            .map(|(position, item)| (item.id, position))
+            .collect::<HashMap<_, _>>();
         let mut old = before
             .iter()
-            .enumerate()
-            .map(|(i, item)| (item.id, (i, item)))
+            .map(|item| (item.id, item))
             .collect::<HashMap<_, _>>();
-        for (position, item) in after.iter().enumerate() {
+        let mut position = 0;
+        for item in after {
             let prior = old.remove(&item.id);
-            if let Some((prev_position, prev)) = prior
-                && prev_position == position
+            let same_position = prior.is_some() && old_positions.get(&item.id) == Some(&position);
+            position += usize::from(prior.is_some());
+            if let Some(prev) = prior
+                && same_position
                 && (Arc::ptr_eq(prev, item) || prev == item)
             {
                 continue;
             }
-            affected.push(item.id, prior.map(|(_, item)| item.as_ref()), Some(item));
+            affected.push(item.id, prior.map(Arc::as_ref), Some(item));
             if affected.elements.len() == AFFECTED_LIMIT && affected.truncated {
                 return Some(affected);
             }

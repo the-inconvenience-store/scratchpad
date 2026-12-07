@@ -1447,6 +1447,11 @@ impl WhiteboardView {
         cx.notify();
     }
 
+    /// Font used for text and labels on this canvas.
+    pub fn text_font(&self) -> Font {
+        self.font.clone()
+    }
+
     /// Swap the font used to render text (e.g. a user-uploaded face). Build one
     /// with [`Font::from_bytes`].
     pub fn set_font(&mut self, font: Font, cx: &mut Context<Self>) {

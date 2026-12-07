@@ -285,10 +285,54 @@ pub(crate) struct GuardedApply<'a> {
     pub scope: Option<ScopeFence>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ScopeFence {
     pub region: Region,
     pub deadline: Instant,
+    pub font: gpui_whiteboard::Font,
+}
+
+impl ScopeFence {
+    pub(crate) fn changes_fit(
+        &self,
+        before: &[std::sync::Arc<Element>],
+        after: &[Element],
+    ) -> bool {
+        let before = before
+            .iter()
+            .map(|element| (element.id, element.as_ref()))
+            .collect::<HashMap<_, _>>();
+        let after = after
+            .iter()
+            .map(|element| (element.id, element))
+            .collect::<HashMap<_, _>>();
+        let fits = |items: &HashMap<u64, &Element>, element: &Element| {
+            if !self
+                .region
+                .contains_edges(element.measured_world_bounds(&self.font))
+            {
+                return false;
+            }
+            let (ElementKind::Line(segment) | ElementKind::Arrow(segment)) = element.kind else {
+                return true;
+            };
+            [segment.start_anchor, segment.end_anchor]
+                .into_iter()
+                .flatten()
+                .all(|anchor| {
+                    items.get(&anchor.element_id).is_some_and(|target| {
+                        self.region
+                            .contains_edges(target.measured_world_bounds(&self.font))
+                    })
+                })
+        };
+        before
+            .iter()
+            .all(|(id, old)| after.get(id) == Some(old) || fits(&before, old))
+            && after
+                .iter()
+                .all(|(id, new)| before.get(id) == Some(new) || fits(&after, new))
+    }
 }
 
 pub(crate) struct PublishedBoard {
@@ -347,8 +391,13 @@ impl WhiteboardPatch {
         }
     }
 
+    pub(crate) fn review_details(&self) -> String {
+        format!("{:#?}", self.ops)
+    }
+
     // Check every named existing dependency before interpreting the proposal.
-    pub(crate) fn targets_fit(&self, scene: &Scene, region: Region) -> bool {
+    pub(crate) fn targets_fit(&self, scene: &Scene, scope: &ScopeFence) -> bool {
+        let region = scope.region;
         self.ops
             .iter()
             .flat_map(|operation| match operation {
@@ -373,7 +422,9 @@ impl WhiteboardPatch {
                 parse_element_id(id)
                     .ok()
                     .and_then(|id| scene.elements.iter().find(|element| element.id == id))
-                    .is_some_and(|element| region.contains_edges(element.world_bounds()))
+                    .is_some_and(|element| {
+                        region.contains_edges(element.measured_world_bounds(&scope.font))
+                    })
             })
     }
 

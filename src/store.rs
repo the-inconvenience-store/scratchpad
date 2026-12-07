@@ -757,8 +757,8 @@ impl Store {
             .iter()
             .map(|element| element.as_ref().clone())
             .collect();
-        if let Some(scope) = request.scope
-            && !request.patch.targets_fit(&scene, scope.region)
+        if let Some(scope) = &request.scope
+            && !request.patch.targets_fit(&scene, scope)
         {
             return Ok((
                 DocumentResponse::error(
@@ -779,11 +779,8 @@ impl Store {
             .map(Arc::new)
             .collect::<Vec<_>>();
         let mut affected = Affected::between(&before, &after);
-        if let Some(scope) = request.scope {
-            if affected
-                .as_ref()
-                .is_some_and(|affected| !affected.fits_region(scope.region))
-            {
+        if let Some(scope) = &request.scope {
+            if !scope.changes_fit(&before, &scene.elements) {
                 return Ok((
                     DocumentResponse::error(
                         "scope_denied",
@@ -839,6 +836,11 @@ impl Store {
             });
             affected = Some(change.1);
         }
+        if let Some(scope) = &request.scope
+            && let Some(affected) = &mut affected
+        {
+            affected.restrict_receipt_to(scope.region);
+        }
         let report = ApplyReply {
             apply: ApplyReport {
                 document: format!("doc_{}", request.document),
@@ -853,6 +855,7 @@ impl Store {
         };
         if request
             .scope
+            .as_ref()
             .is_some_and(|scope| std::time::Instant::now() >= scope.deadline)
         {
             return Ok((
