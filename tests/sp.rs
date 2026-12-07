@@ -758,6 +758,13 @@ fn deletion_preview_guards_against_content_changes_and_replays_the_receipt() -> 
             Ok(serde_json::from_slice(&result.stdout)?)
         }
     };
+    call(&["doc", "delete", "doc_1", "--dry-run"], Some("not_found"))?;
+    assert!(
+        !home
+            .path()
+            .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3")
+            .exists()
+    );
     let created = call(
         &[
             "doc",
@@ -828,6 +835,10 @@ fn deletion_preview_guards_against_content_changes_and_replays_the_receipt() -> 
     let after = current["deletion_preview"]["revision"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing revision"))?;
+    for flag in ["--dry-run", "--json", "--confirm"] {
+        confirm(after, flag, Some("invalid_input"))?;
+        assert_eq!(call(&["doc", "delete", id, "--dry-run"], None)?, current);
+    }
     let receipt = confirm(after, "delete", None)?;
     assert_eq!(receipt["deleted_document"], id);
     assert_eq!(receipt, confirm(after, "delete", None)?);

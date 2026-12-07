@@ -242,16 +242,27 @@ Example: sp doc delete doc_2 --dry-run --json";
         let mut confirm = false;
         let mut revision = None;
         let mut key = None;
-        let mut args = args.iter().filter(|arg| *arg != "--json");
+        let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.to_str()? {
                 "--dry-run" if !dry_run => dry_run = true,
                 "--confirm" if !confirm => confirm = true,
+                "--json" => {}
                 "--if-revision" if revision.is_none() => {
-                    revision = Some(args.next()?.to_str()?.to_owned())
+                    revision = Some(
+                        args.next()?
+                            .to_str()
+                            .filter(|value| !value.starts_with('-'))?
+                            .to_owned(),
+                    )
                 }
                 "--idempotency-key" if key.is_none() => {
-                    key = Some(args.next()?.to_str()?.to_owned())
+                    key = Some(
+                        args.next()?
+                            .to_str()
+                            .filter(|value| !value.starts_with('-'))?
+                            .to_owned(),
+                    )
                 }
                 _ => return None,
             }

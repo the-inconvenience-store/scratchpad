@@ -43,6 +43,10 @@ pub enum StoreError {
     SupersededSave,
     #[error("text Block exceeds the read limit")]
     TextBlockTooLarge,
+    #[error("could not inspect the Scratchpad database path")]
+    InspectDatabase(#[source] std::io::Error),
+    #[error("the Scratchpad database needs upgrading")]
+    WorkspaceNeedsUpgrade,
 }
 
 pub(crate) enum TextBlockError {
@@ -153,12 +157,41 @@ impl Store {
         Self::open(path)
     }
 
+    pub(crate) fn open_existing_workspace(directory: &Path) -> Result<Option<Self>, StoreError> {
+        let path = directory.join(DATABASE_FILENAME);
+        if !path.try_exists().map_err(StoreError::InspectDatabase)? {
+            if directory
+                .join(LEGACY_DATABASE_FILENAME)
+                .try_exists()
+                .map_err(StoreError::InspectDatabase)?
+            {
+                return Err(StoreError::WorkspaceNeedsUpgrade);
+            }
+            return Ok(None);
+        }
+        let store = Self::at_path(path);
+        let ready: bool = store.connect_read_only()?.query_row(
+            "SELECT count(*) = 2 FROM sqlite_schema
+             WHERE type = 'table' AND name IN ('document_identities', 'document_content_versions')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !ready {
+            return Err(StoreError::WorkspaceNeedsUpgrade);
+        }
+        Ok(Some(store))
+    }
+
+    fn at_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            whiteboard_elements: Arc::default(),
+            save_sequence: Arc::default(),
+        }
+    }
+
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
-        let store = Self {
-            path: path.into(),
-            whiteboard_elements: Arc::new(Mutex::new(WhiteboardElementCache::default())),
-            save_sequence: Arc::new(AtomicU64::new(0)),
-        };
+        let store = Self::at_path(path.into());
         let connection = store.connect()?;
         migrate_legacy_block_table(&connection)?;
         connection.execute_batch(

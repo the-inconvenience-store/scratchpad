@@ -186,13 +186,15 @@ impl Scratchpad {
                 .w(px(420.0))
                 .child(v_flex().gap_1().children(closed.iter().map(|document| {
                     let view = view.clone();
-                    let document_id = document.id;
-                    Button::new(format!("open-document-{document_id}"))
+                    let public_id = document.public_id;
+                    Button::new(format!("open-document-{public_id}"))
                         .ghost()
                         .label(document.title.clone())
                         .on_click(move |_, window, cx| {
                             view.update(cx, |this, cx| {
-                                this.open_document(document_id, window, cx);
+                                if let Some(row) = this.document_row(public_id) {
+                                    this.open_document(row, window, cx);
+                                }
                             });
                             window.close_dialog(cx);
                         })
@@ -409,6 +411,7 @@ impl Scratchpad {
             return;
         };
         let title = document.title.clone();
+        let public_id = document.public_id;
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(title)
@@ -442,7 +445,10 @@ impl Scratchpad {
                             return false;
                         }
                         view.update(cx, |this, cx| {
-                            if let Err(error) = this.rename_tab(document_id, title, cx) {
+                            let Some(row) = this.document_row(public_id) else {
+                                return true;
+                            };
+                            if let Err(error) = this.rename_tab(row, title, cx) {
                                 eprintln!("Could not rename document: {error}");
                                 return false;
                             }
@@ -467,6 +473,7 @@ impl Scratchpad {
             return;
         };
         let title = document.title.clone();
+        let public_id = document.public_id;
         let view = cx.entity();
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let delete_view = view.clone();
@@ -483,11 +490,20 @@ impl Scratchpad {
                 )
                 .on_ok(move |_, window, cx| {
                     delete_view.update(cx, |this, cx| {
-                        this.delete_document(document_id, window, cx);
+                        if let Some(row) = this.document_row(public_id) {
+                            this.delete_document(row, window, cx);
+                        }
                     });
                     true
                 })
         });
+    }
+
+    fn document_row(&self, public_id: i64) -> Option<i64> {
+        self.documents
+            .iter()
+            .find(|document| document.public_id == public_id)
+            .map(|document| document.id)
     }
 
     fn delete_document(&mut self, document_id: i64, window: &mut Window, cx: &mut Context<Self>) {

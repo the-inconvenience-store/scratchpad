@@ -850,7 +850,29 @@ impl Workspace {
         };
         match self.lock()? {
             WorkspaceAccess::Owned(owner) => {
-                let store = owner.open_store()?;
+                let store = if matches!(
+                    command,
+                    DocumentCommand::Deletion(DocumentDeletion::PreviewDocumentDeletion { .. })
+                ) {
+                    match Store::open_existing_workspace(&owner.directory) {
+                        Ok(Some(store)) => store,
+                        Ok(None) => {
+                            return Ok(DocumentResponse::error(
+                                "not_found",
+                                "no Scratchpad workspace exists",
+                            ));
+                        }
+                        Err(StoreError::WorkspaceNeedsUpgrade) => {
+                            return Ok(DocumentResponse::error(
+                                "workspace_upgrade_required",
+                                "open Scratchpad to upgrade the workspace before previewing deletion",
+                            ));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    owner.open_store()?
+                };
                 match command {
                     DocumentCommand::Read(query) => query.resolve_stored(&store),
                     DocumentCommand::Write(write) => {
