@@ -76,10 +76,17 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.editing_whiteboard.is_some()
-            || self.editor.update(cx, |editor, cx| {
-                editor.marked_text_range(window, cx).is_some()
-            })
+        self.editing_whiteboard.is_some() || self.editor_text_composing(window, cx)
+    }
+
+    pub(crate) fn editor_text_composing(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.editor.update(cx, |editor, cx| {
+            editor.marked_text_range(window, cx).is_some()
+        })
     }
 
     pub(crate) fn execute_text_block(

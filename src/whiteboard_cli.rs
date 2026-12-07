@@ -53,6 +53,7 @@ enum Inspection {
         bounds: Option<[f32; 4]>,
         count: usize,
         counts: BTreeMap<ElementType, usize>,
+        regions: Vec<OccupiedRegion>,
     },
     Region {
         bounds: [f32; 4],
@@ -109,6 +110,7 @@ struct ElementSummary {
     kind: ElementType,
     bounds: [f32; 4],
     z_index: usize,
+    geometry: Geometry,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     label_truncated: bool,
@@ -116,6 +118,84 @@ struct ElementSummary {
     start_anchor: Option<Anchor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     end_anchor: Option<Anchor>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Geometry {
+    Box {
+        rect: [f32; 4],
+        rotation: f32,
+        stroke_width: Option<f32>,
+    },
+    Segment {
+        start: [f32; 2],
+        end: [f32; 2],
+        stroke_width: f32,
+    },
+    Text {
+        origin: [f32; 2],
+        size: f32,
+        rotation: f32,
+    },
+    Stroke {
+        points: Vec<[f32; 2]>,
+        point_count: usize,
+        points_truncated: bool,
+        stroke_width: f32,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct OccupiedRegion {
+    bounds: [f32; 4],
+    count: usize,
+}
+
+fn geometry(kind: &ElementKind, detailed: bool) -> Geometry {
+    match kind {
+        ElementKind::Rect(shape)
+        | ElementKind::Ellipse(shape)
+        | ElementKind::Diamond(shape)
+        | ElementKind::Triangle(shape)
+        | ElementKind::RoundRect(shape)
+        | ElementKind::Star(shape)
+        | ElementKind::Hexagon(shape) => Geometry::Box {
+            rect: [shape.x, shape.y, shape.w, shape.h],
+            rotation: shape.rotation,
+            stroke_width: Some(shape.width),
+        },
+        ElementKind::Image(image) => Geometry::Box {
+            rect: [image.x, image.y, image.w, image.h],
+            rotation: image.rotation,
+            stroke_width: None,
+        },
+        ElementKind::Embed(card) => Geometry::Box {
+            rect: [card.x, card.y, card.w, card.h],
+            rotation: 0.0,
+            stroke_width: None,
+        },
+        ElementKind::Line(segment) | ElementKind::Arrow(segment) => Geometry::Segment {
+            start: [segment.x1, segment.y1],
+            end: [segment.x2, segment.y2],
+            stroke_width: segment.width,
+        },
+        ElementKind::Text(text) => Geometry::Text {
+            origin: [text.x, text.y],
+            size: text.size,
+            rotation: text.rotation,
+        },
+        ElementKind::Draw(stroke) => {
+            let limit = if detailed { 65_536 } else { 256 };
+            let count = stroke.points.len();
+            Geometry::Stroke {
+                points: stroke.points[..count.min(limit)].to_vec(),
+                point_count: count,
+                points_truncated: count > limit,
+                stroke_width: stroke.width,
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,7 +219,8 @@ fn extent((left, top, right, bottom): Bounds) -> [f32; 4] {
     [left, top, right - left, bottom - top]
 }
 
-fn summary(element: &Element, z_index: usize, bounds: Bounds) -> ElementSummary {
+fn summary(element: &Element, z_index: usize, bounds: Bounds, detailed: bool) -> ElementSummary {
+    let label_limit = if detailed { 65_536 } else { MAX_LABEL_BYTES };
     let label = match &element.kind {
         ElementKind::Text(text) => Some(text.content.as_str()),
         ElementKind::Embed(card) => Some(card.title.as_str()),
@@ -157,10 +238,10 @@ fn summary(element: &Element, z_index: usize, bounds: Bounds) -> ElementSummary 
         kind: ElementType::from(&element.kind),
         bounds: extent(bounds),
         z_index,
-        label: label.map(|text| {
-            text[..text.floor_char_boundary(MAX_LABEL_BYTES.min(text.len()))].to_owned()
-        }),
-        label_truncated: label.is_some_and(|text| text.len() > MAX_LABEL_BYTES),
+        geometry: geometry(&element.kind, detailed),
+        label: label
+            .map(|text| text[..text.floor_char_boundary(label_limit.min(text.len()))].to_owned()),
+        label_truncated: label.is_some_and(|text| text.len() > label_limit),
         start_anchor,
         end_anchor,
     }
@@ -168,26 +249,73 @@ fn summary(element: &Element, z_index: usize, bounds: Bounds) -> ElementSummary 
 
 fn overview(scene: &Scene) -> Inspection {
     let mut counts = BTreeMap::new();
-    let bounds = scene
+    let bounds: Vec<_> = scene
         .elements
         .iter()
         .map(|element| {
             *counts.entry(ElementType::from(&element.kind)).or_insert(0) += 1;
             element.world_bounds()
         })
-        .reduce(|(x0, y0, x1, y1), (x2, y2, x3, y3)| {
-            (x0.min(x2), y0.min(y2), x1.max(x3), y1.max(y3))
-        });
+        .collect();
+    let board = bounds.iter().copied().reduce(combine_bounds);
+    let regions = board.map_or_else(Vec::new, |board| occupied_regions(bounds, board));
     Inspection::Overview {
-        bounds: bounds.map(extent),
+        bounds: board.map(extent),
         count: scene.elements.len(),
         counts,
+        regions,
     }
+}
+
+fn combine_bounds((x0, y0, x1, y1): Bounds, (x2, y2, x3, y3): Bounds) -> Bounds {
+    (x0.min(x2), y0.min(y2), x1.max(x3), y1.max(y3))
+}
+
+fn occupied_regions(bounds: Vec<Bounds>, board: Bounds) -> Vec<OccupiedRegion> {
+    const GRID: usize = 4;
+    fn bucket(start: f32, end: f32, min: f32, max: f32) -> usize {
+        let (start, end, min, max) = (
+            f64::from(start),
+            f64::from(end),
+            f64::from(min),
+            f64::from(max),
+        );
+        let fraction = ((start + end) / 2.0 - min) / (max - min).max(f64::EPSILON);
+        ((fraction * GRID as f64) as usize).min(GRID - 1)
+    }
+    let mut cells: [Option<(Bounds, usize)>; GRID * GRID] = [None; GRID * GRID];
+    for bound @ (left, top, right, bottom) in bounds {
+        let x = bucket(left, right, board.0, board.2);
+        let y = bucket(top, bottom, board.1, board.3);
+        let cell = &mut cells[y * GRID + x];
+        *cell = Some(cell.map_or((bound, 1), |(current, count)| {
+            (combine_bounds(bound, current), count + 1)
+        }));
+    }
+    cells
+        .into_iter()
+        .flatten()
+        .map(|(bounds, count)| OccupiedRegion {
+            bounds: extent(bounds),
+            count,
+        })
+        .collect()
 }
 
 impl WhiteboardRequest {
     pub(crate) fn is_write(&self) -> bool {
         matches!(self, Self::CreateWhiteboard { .. })
+    }
+
+    pub(crate) fn reads_document(&self, active: i64) -> bool {
+        match self {
+            Self::CreateWhiteboard { .. } => false,
+            Self::WhiteboardOverview { document, .. }
+            | Self::WhiteboardInspectRegion { document, .. }
+            | Self::WhiteboardInspectElement { document, .. } => {
+                parse_id(document, "doc_") == Some(active)
+            }
+        }
     }
 
     pub(crate) fn execute(self, store: &Store) -> Result<DocumentResponse> {
@@ -242,7 +370,7 @@ impl WhiteboardRequest {
                     ));
                 };
                 Inspection::Element {
-                    element: summary(element, index, element.world_bounds()),
+                    element: summary(element, index, element.world_bounds(), true),
                 }
             }
             Self::WhiteboardInspectRegion {
@@ -278,13 +406,7 @@ fn inspect_region(
 ) -> std::result::Result<Inspection, (&'static str, &'static str)> {
     let [x, y, width, height] = region;
     let (right, bottom) = (x + width, y + height);
-    if !(1..=MAX_ELEMENTS).contains(&limit)
-        || !region.into_iter().all(f32::is_finite)
-        || width <= 0.0
-        || height <= 0.0
-        || !right.is_finite()
-        || !bottom.is_finite()
-    {
+    if !(1..=MAX_ELEMENTS).contains(&limit) || !valid_region(region) {
         return Err((
             "invalid_input",
             "use finite --bounds x,y,width,height with positive dimensions and a limit from 1 to 100",
@@ -325,7 +447,7 @@ fn inspect_region(
                 next_cursor = Some(format!("{prefix}{index}"));
                 break;
             }
-            elements.push(summary(element, index, bounds));
+            elements.push(summary(element, index, bounds, false));
         }
     }
     Ok(Inspection::Region {
@@ -397,5 +519,13 @@ fn parse_region(value: &str) -> Option<[f32; 4]> {
     for value in &mut region {
         *value = values.next()?.trim().parse().ok()?;
     }
-    values.next().is_none().then_some(region)
+    (values.next().is_none() && valid_region(region)).then_some(region)
+}
+
+fn valid_region([x, y, width, height]: [f32; 4]) -> bool {
+    [x, y, width, height, x + width, y + height]
+        .into_iter()
+        .all(f32::is_finite)
+        && width > 0.0
+        && height > 0.0
 }

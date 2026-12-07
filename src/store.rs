@@ -250,6 +250,15 @@ impl Store {
             CREATE TRIGGER IF NOT EXISTS version_block_delete AFTER DELETE ON blocks BEGIN
                 UPDATE document_content_versions SET revision = revision + 1 WHERE document_id = OLD.document_id;
             END;
+            CREATE TRIGGER IF NOT EXISTS version_legacy_inline_elements AFTER UPDATE OF body ON blocks
+            WHEN OLD.kind = 'whiteboard' AND NEW.kind = 'whiteboard'
+              AND CASE WHEN json_valid(OLD.body) AND json_valid(NEW.body)
+                       THEN COALESCE(json_extract(OLD.body, '$.elements'), '[]')
+                         != COALESCE(json_extract(NEW.body, '$.elements'), '[]')
+                       ELSE 0 END
+            BEGIN
+                UPDATE document_content_versions SET revision = revision + 1 WHERE document_id = NEW.document_id;
+            END;
             CREATE TRIGGER IF NOT EXISTS version_block_update AFTER UPDATE ON blocks
             WHEN OLD.document_id != NEW.document_id OR OLD.position != NEW.position
               OR OLD.kind != NEW.kind OR OLD.syntax != NEW.syntax

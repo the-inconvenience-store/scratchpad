@@ -431,21 +431,40 @@ fn closed_whiteboard_inspection_scopes_pages_and_stable_ids() -> anyhow::Result<
     let db = home
         .path()
         .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
-    let connection = rusqlite::Connection::open(db)?;
+    let connection = rusqlite::Connection::open(&db)?;
     let id: i64 = connection.query_row(
         "SELECT id FROM blocks WHERE kind = 'whiteboard'",
         [],
         |row| row.get(0),
     )?;
     for (i, x) in [10, 30, 400].into_iter().enumerate() {
-        let kind = serde_json::json!({"rect": {"x":x, "y":10, "w":10, "h":10, "width":1}});
+        let rotation = if i == 2 { 0.25 } else { 0.0 };
+        let kind = serde_json::json!({"rect": {"x":x, "y":10, "w":10, "h":10, "width":1, "rotation":rotation}});
         let element = serde_json::json!({"id":i, "kind":kind, "label":format!("Box {i}")});
         connection.execute(
             "INSERT INTO whiteboard_elements (block_id, element_id, position, element_json) VALUES (?1, ?2, ?3, ?4)",
             rusqlite::params![id, i.to_string(), i, element.to_string()],
         )?;
     }
-    assert_eq!(run(&overview)?["whiteboard"]["counts"]["rect"], 3);
+    let compact = run(&overview)?;
+    assert_eq!(compact["whiteboard"]["counts"]["rect"], 3);
+    assert_eq!(
+        compact["whiteboard"]["regions"].as_array().map(Vec::len),
+        Some(2)
+    );
+    let rotated = run(&[
+        "whiteboard",
+        "inspect",
+        "--doc",
+        doc,
+        board,
+        "--element",
+        "el_2",
+    ])?;
+    assert_eq!(
+        rotated["whiteboard"]["element"]["geometry"]["rotation"],
+        0.25
+    );
     let base = [
         "whiteboard",
         "inspect",
@@ -497,5 +516,60 @@ fn closed_whiteboard_inspection_scopes_pages_and_stable_ids() -> anyhow::Result<
         "conflict"
     );
     assert_eq!(run(&["doc", "get", doc])?["document"]["open"], false);
+
+    // Older workspaces can still have inline elements until the first GUI save.
+    connection.execute("DELETE FROM whiteboard_elements WHERE block_id = ?1", [id])?;
+    let legacy_elements = [10, 30].into_iter().enumerate().map(|(i, x)| {
+        serde_json::json!({"id":i, "kind":{"rect":{"x":x,"y":10,"w":10,"h":10,"width":1}}})
+    }).collect::<Vec<_>>();
+    connection.execute(
+        "UPDATE blocks SET body = ?2 WHERE id = ?1",
+        rusqlite::params![
+            id,
+            serde_json::json!({"elements":legacy_elements}).to_string()
+        ],
+    )?;
+    let legacy = run(&base)?;
+    let cursor = legacy["whiteboard"]["next_cursor"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("expected inline second page"))?;
+    connection.execute(
+        "UPDATE blocks SET body = '{\"elements\":[]}' WHERE id = ?1",
+        [id],
+    )?;
+    let removed = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+        .env("HOME", home.path())
+        .arg("--scratchpad-cli")
+        .args(base)
+        .args(["--cursor", cursor, "--json"])
+        .output()?;
+    assert!(!removed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&removed.stderr)?["error"]["code"],
+        "conflict"
+    );
+
+    let lockfile = db.with_file_name("owner.lock");
+    let owner = std::fs::File::create(lockfile)?;
+    owner.lock()?;
+    let invalid = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+        .env("HOME", home.path())
+        .args([
+            "--scratchpad-cli",
+            "whiteboard",
+            "inspect",
+            "--doc",
+            doc,
+            board,
+            "--bounds",
+            "NaN,0,10,10",
+            "--json",
+        ])
+        .output()?;
+    assert!(!invalid.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&invalid.stderr)?["error"]["code"],
+        "invalid_input"
+    );
     Ok(())
 }

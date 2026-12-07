@@ -83,7 +83,8 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
                 && matches!(
                     command.to_str(),
                     Some("overview" | "inspect" | "--help" | "-h")
-                ) =>
+                )
+                && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
             return run_whiteboards(&args[1..]);
         }
@@ -352,7 +353,7 @@ Usage: sp whiteboard overview --doc <id> <board> [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--json]
        sp whiteboard inspect --doc <id> <board> --element <id> [--json]
 
-Read committed Whiteboard content in world coordinates without moving the viewport.
+Inspect world coordinates without moving the viewport. Finished edits in the active document are saved before reading.
 An element ID is scoped to its Whiteboard. To continue a region read, reuse the same bounds and pass next_cursor.
 
 Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";

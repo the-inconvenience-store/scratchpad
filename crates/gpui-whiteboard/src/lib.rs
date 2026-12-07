@@ -2554,6 +2554,18 @@ impl WhiteboardView {
         &self.scene
     }
 
+    /// A content edit whose final geometry or text is not settled yet.
+    pub fn has_pending_content_change(&self) -> bool {
+        self.pending.is_some()
+            || self.connecting.is_some()
+            || self.drag_from.is_some()
+            || self.resizing.is_some()
+            || self.group_resizing.is_some()
+            || self.endpoint.is_some()
+            || self.rotating.is_some()
+            || self.marked_range.is_some()
+    }
+
     /// Build a local-thumbnail focus spec for the board. The board default has
     /// no natural root, so `Auto` means:
     ///
@@ -2674,6 +2686,7 @@ impl WhiteboardView {
     }
 
     fn geometry_changed(&mut self) {
+        self.scene.next_element_id = self.next_id;
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         self.text_features_dirty = true;
     }
@@ -3037,7 +3050,6 @@ impl WhiteboardView {
             return;
         }
         self.dirty = false;
-        self.scene.next_element_id = self.next_id;
         if let Some(f) = self.on_change.clone() {
             f(window, cx);
         }

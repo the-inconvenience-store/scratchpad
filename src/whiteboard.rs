@@ -37,6 +37,8 @@ use crate::{
     },
     language::{PLAIN_TEXT_ID, detect_syntax},
     model::{Block, BlockKind, BlockLayout},
+    whiteboard_cli::WhiteboardRequest,
+    workspace::DocumentResponse,
 };
 
 static IMAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -672,6 +674,37 @@ impl Scratchpad {
         for board in self.whiteboards.iter().flatten() {
             board.update(cx, |board, cx| board.invalidate_text_features(cx));
         }
+    }
+
+    pub(crate) fn settle_whiteboard_inspection(
+        &mut self,
+        request: &WhiteboardRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DocumentResponse> {
+        let active = self
+            .documents
+            .iter()
+            .find(|document| document.id == self.active_document_id)?;
+        if !request.reads_document(active.public_id) {
+            return None;
+        }
+        if self.editor_text_composing(window, cx)
+            || self
+                .active_whiteboard()
+                .is_some_and(|board| board.read(cx).has_pending_content_change())
+        {
+            return Some(DocumentResponse::error(
+                "busy",
+                "finish the current content edit before inspecting the Whiteboard",
+            ));
+        }
+        self.settle_active_document(cx).err().map(|error| {
+            DocumentResponse::error(
+                "workspace_error",
+                format!("could not settle the pending Whiteboard save: {error}"),
+            )
+        })
     }
 
     fn whiteboard_changed(&mut self, board_id: EntityId, cx: &mut Context<Self>) {
