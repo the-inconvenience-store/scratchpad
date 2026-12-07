@@ -41,6 +41,7 @@ Enable the `sp` command in Scratchpad’s **Settings → Integrations**. After
 updating from an older release, enable it again to replace the legacy launcher.
 `sp` opens Scratchpad, `sp <file>` imports a file into the active document,
 and `sp --help` and `sp --version` work without opening the app.
+Use `sp open -- <file>` for a filename that looks like an option or command.
 
 ## Performance benchmarks
 
