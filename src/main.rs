@@ -139,8 +139,7 @@ fn run_app() -> Result<()> {
                 scratchpad.start_cli_open_task(open_rx_for_window, window, cx);
                 scratchpad
             });
-            let document_view = view.downgrade();
-            cx.spawn(async move |cx| {
+            view.update(cx, |_, cx| cx.spawn_in(window, async move |document_view, cx| {
                 while let Ok(workspace::LiveQuery { query, reply }) = document_requests.recv().await
                 {
                     let response = match query {
@@ -185,33 +184,31 @@ fn run_app() -> Result<()> {
                             }
                         }
                         DocumentCommand::TextBlock(command) => {
-                            if let Ok(Some(response)) = document_view.update(cx, |this, _| {
-                                let active = this
-                                    .documents
-                                    .iter()
-                                    .find(|document| document.id == this.active_document_id)?;
+                            let mut pending = Some(command);
+                            let live = document_view.update_in(cx, |this, window, cx| {
+                                let command = pending.as_ref()?;
+                                let active = this.documents.iter().find(|document| document.id == this.active_document_id)?;
+                                let settle_active = command.settles_active_document(active.public_id);
+                                if command.is_update() || settle_active {
+                                    return pending.take().map(|command| this.execute_text_block(command, settle_active, window, cx));
+                                }
                                 command.resolve_live(&this.store, active.public_id, &this.blocks)
-                            }) {
-                                let _ = reply.send(response);
-                                continue;
+                            });
+                            match (live, pending) {
+                                (Ok(Some(response)), _) => response,
+                                (_, Some(command)) if !command.is_update() => {
+                                    let store = query_store.clone();
+                                    cx.background_executor().spawn(async move {
+                                        command.execute_stored(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
+                                    }).await
+                                }
+                                _ => workspace::DocumentResponse::error("busy", "Scratchpad is closing; retry with the original idempotency key"),
                             }
-                            let store = query_store.clone();
-                            cx.background_executor()
-                                .spawn(async move {
-                                    command.execute(&store).unwrap_or_else(|error| {
-                                        workspace::DocumentResponse::error(
-                                            "workspace_error",
-                                            format!("{error:#}"),
-                                        )
-                                    })
-                                })
-                                .await
                         }
                     };
                     let _ = reply.send(response);
                 }
-            })
-            .detach();
+            }).detach());
             cx.new(|cx| Root::new(view, window, cx))
         }) {
             eprintln!("failed to open Scratchpad window: {error}");

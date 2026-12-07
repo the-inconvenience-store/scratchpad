@@ -480,22 +480,27 @@ impl Scratchpad {
     }
 
     fn save_active_document(&mut self, cx: &gpui::App) {
+        if let Err(error) = self.persist_active_document(cx) {
+            eprintln!("Scratchpad save failed: {error}");
+        }
+    }
+
+    pub(crate) fn persist_active_document(
+        &mut self,
+        cx: &gpui::App,
+    ) -> Result<(), crate::store::StoreError> {
         self.save_task.take();
         self.serialize_dirty_whiteboards_now(cx);
         let blocks = self.blocks.clone();
         let changed_block_count = self.changed_block_count();
-        match self
-            .store
-            .save_document(self.active_document_id, blocks, changed_block_count)
-        {
-            Ok(saved) => {
-                self.blocks = saved;
-                self.dirty_since = None;
-                self.dirty_block_ids.clear();
-                self.dirty_whiteboard_ids.clear();
-            }
-            Err(error) => eprintln!("Scratchpad save failed: {error}"),
-        }
+        let saved =
+            self.store
+                .save_document(self.active_document_id, blocks, changed_block_count)?;
+        self.blocks = saved;
+        self.dirty_since = None;
+        self.dirty_block_ids.clear();
+        self.dirty_whiteboard_ids.clear();
+        Ok(())
     }
 
     fn open_documents(&self) -> Vec<&Document> {

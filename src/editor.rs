@@ -1,7 +1,7 @@
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, Focusable as _, Font, Hsla, IntoElement,
-    ParentElement as _, Pixels, SharedString, Styled as _, TextRun, Window, canvas, div, fill,
-    point, px, size,
+    AnyElement, App, ClipboardItem, Context, Entity, EntityInputHandler as _, Focusable as _, Font,
+    Hsla, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, TextRun, Window,
+    canvas, div, fill, point, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, RopeExt as _,
@@ -21,6 +21,7 @@ use crate::{
         Block, BlockKind, BlockLayout, block_index_at, encode_for_editor, insert_block_at, layouts,
         split_block_at, sync_blocks, text_for_selection,
     },
+    workspace::{DocumentResponse, TextBlockChange, TextBlockCommand},
 };
 
 const LINE_NUMBER_HORIZONTAL_INSET: Pixels = px(4.0);
@@ -70,6 +71,95 @@ enum WhiteboardMoveDirection {
 }
 
 impl Scratchpad {
+    pub(crate) fn execute_text_block(
+        &mut self,
+        command: TextBlockCommand,
+        settle_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
+        if settle_active {
+            let composing = self.editor.update(cx, |editor, cx| {
+                editor.marked_text_range(window, cx).is_some()
+            });
+            if composing || self.editing_whiteboard.is_some() {
+                return DocumentResponse::error(
+                    "busy",
+                    "finish the current editor or Whiteboard interaction and retry",
+                );
+            }
+            // The save reserves a newer sequence before joining the store writer.
+            // No older snapshot can commit past it, including one already queued
+            // on a worker whose GPUI task has been canceled.
+            if self.dirty_since.is_some()
+                && let Err(error) = self.persist_active_document(cx)
+            {
+                return DocumentResponse::error(
+                    "workspace_error",
+                    format!("could not settle the pending editor save: {error}"),
+                );
+            }
+        }
+        match command.execute(&self.store) {
+            Ok((response, change)) => {
+                if settle_active && let Some(change) = change {
+                    self.publish_text_block(change, window, cx);
+                }
+                response
+            }
+            Err(error) => DocumentResponse::error("workspace_error", format!("{error:#}")),
+        }
+    }
+
+    fn publish_text_block(
+        &mut self,
+        change: TextBlockChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .blocks
+            .iter()
+            .position(|block| block.id == Some(change.row))
+        else {
+            return;
+        };
+        let range = self.block_layouts[index].range.clone();
+        let adjust = |offset: usize| {
+            if offset <= range.start {
+                offset
+            } else if offset >= range.end {
+                offset - range.end + range.start + change.body.len()
+            } else {
+                range.start
+                    + change
+                        .body
+                        .floor_char_boundary((offset - range.start).min(change.body.len()))
+            }
+        };
+        let replacement = SharedString::from(change.body.as_str());
+        let editor_document = self.editor.update(cx, |editor, cx| {
+            let selection = editor.selected_range();
+            let scroll = editor.scroll_offset();
+            editor.set_selected_range(range.clone(), cx);
+            editor.replace(replacement, window, cx);
+            editor.set_selected_range(adjust(selection.start)..adjust(selection.end), cx);
+            editor.set_scroll_offset(scroll, cx);
+            editor.value()
+        });
+        self.blocks[index].body = change.body;
+        self.blocks[index].syntax = change.syntax;
+        self.editor_document = editor_document;
+        self.block_layouts = layouts(&self.editor_document);
+        self.syntax_styles[index] = Self::build_block_syntax_styles(&self.blocks[index], cx);
+        self.pending_block_boundary_move = None;
+        self.clear_calculations(cx);
+        self.refresh_syntax_decorations(cx);
+        self.schedule_spellcheck(cx);
+        self.schedule_calculations(window, cx);
+        self.request_editor_layout_refresh();
+        cx.notify();
+    }
     pub(crate) fn append_text_block(
         &mut self,
         text: String,

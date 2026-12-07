@@ -68,7 +68,10 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
         [arg, rest @ ..] if arg == "doc" && !rest.is_empty() => return run_documents(rest),
         [arg, command, ..]
             if arg == "block"
-                && matches!(command.to_str(), Some("create" | "get" | "--help" | "-h")) =>
+                && matches!(
+                    command.to_str(),
+                    Some("create" | "get" | "update" | "--help" | "-h")
+                ) =>
         {
             return run_blocks(&args[1..]);
         }
@@ -161,9 +164,11 @@ fn run_blocks(args: &[OsString]) -> Result<ExitCode> {
     const USAGE: &str = "\
 Usage: sp block create --doc <id> --idempotency-key <key> (--stdin | --file <path>) [--json]
        sp block get --doc <id> <block> [--raw | --json]
+       sp block update --doc <id> <block> --if-revision <revision> --idempotency-key <key> (--stdin | --file <path>) [--json]
 
 Create appends a text Block to a closed document without changing the active tab.
 Get reads live text in the active document. Raw output includes no extra newline.
+Get with --json settles pending editor changes to include their revision. Update requires that revision.
 Text input is UTF-8, at most 1 MiB, and cannot contain the reserved Block separator (U+2063).
 
 Example: printf 'first line\\n' | sp block create --doc doc_2 --idempotency-key example --stdin --json";
@@ -185,10 +190,13 @@ fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
         return Ok(None);
     };
     let create = command == "create";
-    if !create && command != "get" {
+    let update = command == "update";
+    let writes = create || update;
+    if !writes && command != "get" {
         return Ok(None);
     }
     let (mut document, mut key, mut input, mut block) = (None, None, None, None);
+    let mut revision = None;
     let (mut json, mut raw) = (false, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
@@ -202,7 +210,16 @@ fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
                     return Ok(None);
                 }
             }
-            Some("--idempotency-key") if create && key.is_none() => {
+            Some("--if-revision") if update && revision.is_none() => {
+                revision = options
+                    .next()
+                    .and_then(|arg| arg.to_str())
+                    .filter(|value| value.starts_with("rev_"));
+                if revision.is_none() {
+                    return Ok(None);
+                }
+            }
+            Some("--idempotency-key") if writes && key.is_none() => {
                 key = options
                     .next()
                     .and_then(|arg| arg.to_str())
@@ -211,23 +228,23 @@ fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
                     return Ok(None);
                 }
             }
-            Some("--stdin") if create && input.is_none() => input = Some(None),
-            Some("--file") if create && input.is_none() => match options.next() {
+            Some("--stdin") if writes && input.is_none() => input = Some(None),
+            Some("--file") if writes && input.is_none() => match options.next() {
                 Some(path) if !path.as_encoded_bytes().starts_with(b"--") => {
                     input = Some(Some(path))
                 }
                 _ => return Ok(None),
             },
             Some("--json") if !json && !raw => json = true,
-            Some("--raw") if !create && !raw && !json => raw = true,
+            Some("--raw") if !writes && !raw && !json => raw = true,
             Some(value) if !create && block.is_none() && value.starts_with("blk_") => {
                 block = Some(value)
             }
             _ => return Ok(None),
         }
     }
-    Ok(match (document, key, input, block) {
-        (Some(document), Some(key), Some(input), None) => {
+    Ok(match (document, key, input, block.zip(revision), block) {
+        (Some(document), Some(key), Some(input), update, _) if create || update.is_some() => {
             fn read_body(source: impl io::Read) -> Result<String> {
                 let mut bytes = Vec::new();
                 source.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
@@ -240,15 +257,26 @@ fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
                 }
                 None => read_body(io::stdin().lock())?,
             };
-            Some(TextBlockCommand::CreateTextBlock {
-                document: document.to_owned(),
-                key: key.to_owned(),
-                body,
+            Some(if let Some((block, revision)) = update {
+                TextBlockCommand::Update {
+                    document: document.to_owned(),
+                    block: block.to_owned(),
+                    revision: revision.to_owned(),
+                    key: key.to_owned(),
+                    body,
+                }
+            } else {
+                TextBlockCommand::Create {
+                    document: document.to_owned(),
+                    key: key.to_owned(),
+                    body,
+                }
             })
         }
-        (Some(document), None, None, Some(block)) => Some(TextBlockCommand::GetTextBlock {
+        (Some(document), None, None, None, Some(block)) if !writes => Some(TextBlockCommand::Get {
             document: document.to_owned(),
             block: block.to_owned(),
+            with_revision: json,
         }),
         _ => None,
     })
@@ -279,6 +307,9 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
             DocumentResult::One { document } => write_document(&mut stdout, &document)?,
             DocumentResult::Text { body, .. } => stdout.write_all(body.as_bytes())?,
             DocumentResult::BlockCreated { block } => writeln!(stdout, "{block}")?,
+            DocumentResult::BlockUpdated { block, revision } => {
+                writeln!(stdout, "{block}\t{revision}")?
+            }
             DocumentResult::Error { .. } => {}
         }
     }

@@ -278,5 +278,51 @@ fn text_block_stdin_is_lossless_and_scoped_to_the_closed_document() -> anyhow::R
     let listing: serde_json::Value = serde_json::from_slice(&listing.stdout)?;
     assert_eq!(listing["documents"][0]["active"], true);
     assert_eq!(listing["documents"][1]["open"], false);
+
+    let get = || -> anyhow::Result<serde_json::Value> {
+        let output = command(&["block", "get", "--doc", document, block, "--json"]).output()?;
+        anyhow::ensure!(output.status.success(), "{:?}", output.stderr);
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let initial = get()?;
+    let path = home.path().join("replacement.txt");
+    let replacement = "revised\r\ncafé\n";
+    std::fs::write(&path, replacement)?;
+    let update = |revision: &str, key: &str| -> anyhow::Result<_> {
+        Ok(command(&[
+            "block",
+            "update",
+            "--doc",
+            document,
+            block,
+            "--if-revision",
+            revision,
+            "--idempotency-key",
+            key,
+            "--file",
+            path.to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 fixture path"))?,
+            "--json",
+        ])
+        .output()?)
+    };
+    let revision = initial["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("revision missing from Block read"))?;
+    let committed = update(revision, "first-update")?;
+    anyhow::ensure!(committed.status.success(), "{:?}", committed.stderr);
+    let after = get()?;
+    assert_eq!(after["body"], replacement);
+    assert_ne!(after["revision"], initial["revision"]);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&committed.stdout)?["revision"],
+        after["revision"]
+    );
+    let stale = update(revision, "stale-update")?;
+    assert!(!stale.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&stale.stderr)?;
+    assert_eq!(error["error"]["code"], "conflict");
+    assert_eq!(error["error"]["current_revision"], after["revision"]);
+    assert_eq!(update(revision, "first-update")?.stdout, committed.stdout);
     Ok(())
 }

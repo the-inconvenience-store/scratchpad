@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     documents::Document,
-    store::{DocumentCreation, Store, StoreError, TextBlockError},
+    store::{DocumentCreation, Store, StoreError, TextBlockError, TextBlockUpdate},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -47,25 +47,63 @@ pub(crate) enum DocumentWrite {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum TextBlockCommand {
-    GetTextBlock {
+    #[serde(rename = "get_text_block")]
+    Get {
         document: String,
         block: String,
+        #[serde(default)]
+        with_revision: bool,
     },
-    CreateTextBlock {
+    #[serde(rename = "create_text_block")]
+    Create {
         document: String,
+        key: String,
+        body: String,
+    },
+    #[serde(rename = "update_text_block")]
+    Update {
+        document: String,
+        block: String,
+        revision: String,
         key: String,
         body: String,
     },
 }
 
+pub(crate) struct TextBlockChange {
+    pub row: i64,
+    pub syntax: String,
+    pub body: String,
+}
+
 impl TextBlockCommand {
+    pub(crate) fn is_update(&self) -> bool {
+        matches!(self, Self::Update { .. })
+    }
+    pub(crate) fn settles_active_document(&self, active: i64) -> bool {
+        match self {
+            Self::Get {
+                document,
+                with_revision: true,
+                ..
+            }
+            | Self::Update { document, .. } => parse_id(document, "doc_") == Some(active),
+            _ => false,
+        }
+    }
+
     pub(crate) fn resolve_live(
         &self,
         store: &Store,
         active_document: i64,
         blocks: &[crate::model::Block],
     ) -> Option<DocumentResponse> {
-        let Self::GetTextBlock { document, block } = self else {
+        let Self::Get {
+            document,
+            block,
+            with_revision: false,
+        } = self
+        else {
             return None;
         };
         if parse_id(document, "doc_") != Some(active_document) {
@@ -81,87 +119,173 @@ impl TextBlockCommand {
                         })
                     })
                     .map(|block| block.body.clone());
-                text_block_response(block.clone(), body)
+                text_block_response(block.clone(), body, None)
             }
             Err(error) => DocumentResponse::error("workspace_error", error.to_string()),
         })
     }
 
-    pub(crate) fn execute(self, store: &Store) -> Result<DocumentResponse> {
+    pub(crate) fn execute_stored(self, store: &Store) -> Result<DocumentResponse> {
+        self.execute(store).map(|(response, _)| response)
+    }
+
+    pub(crate) fn execute(
+        self,
+        store: &Store,
+    ) -> Result<(DocumentResponse, Option<TextBlockChange>)> {
+        let response = |response| Ok((response, None));
+        let invalid = |message| response(DocumentResponse::error("invalid_input", message));
         let result = match self {
-            Self::GetTextBlock { document, block } => {
+            Self::Get {
+                document,
+                block,
+                with_revision,
+            } => {
                 let (Some(document), Some(id)) =
                     (parse_id(&document, "doc_"), parse_id(&block, "blk_"))
                 else {
-                    return Ok(DocumentResponse::error(
-                        "invalid_input",
-                        "provide a document ID and Block ID",
-                    ));
+                    return invalid("provide a document ID and Block ID");
                 };
-                return Ok(text_block_response(
-                    block,
-                    store.get_text_block(document, id)?,
-                ));
+                let (body, revision) =
+                    store
+                        .get_text_block(document, id)?
+                        .map_or((None, None), |snapshot| {
+                            (
+                                Some(snapshot.body),
+                                with_revision.then(|| format_revision(document, snapshot.revision)),
+                            )
+                        });
+                return response(text_block_response(block, body, revision));
             }
-            Self::CreateTextBlock {
+            Self::Create {
                 document,
                 key,
                 body,
             } => {
                 let Some(document) = parse_id(&document, "doc_") else {
-                    return Ok(DocumentResponse::error(
-                        "invalid_input",
-                        "provide a document ID",
-                    ));
+                    return invalid("provide a document ID");
                 };
-                if key.trim().is_empty() || key.len() > 128 {
-                    return Ok(DocumentResponse::error(
-                        "invalid_input",
-                        "provide a nonempty idempotency key of at most 128 bytes",
-                    ));
-                }
-                if body.len() > TEXT_LIMIT || crate::model::contains_block_marker(&body) {
-                    return Ok(DocumentResponse::error(
-                        "invalid_input",
-                        "text must fit in 1 MiB and must not contain the reserved U+2063 Block separator",
-                    ));
+                if let Some(message) = validate_text_mutation(&key, &body) {
+                    return invalid(message);
                 }
                 match store.create_text_block(document, &key, &body)? {
                     Ok(id) => DocumentResult::BlockCreated {
                         block: format!("blk_{id}"),
                     },
-                    Err(TextBlockError::NotFound) => {
-                        return Ok(DocumentResponse::error(
-                            "not_found",
-                            "target document not found",
+                    Err(error) => return response(text_error(error, document, None)),
+                }
+            }
+            Self::Update {
+                document,
+                block,
+                revision,
+                key,
+                body,
+            } => {
+                let (Some(document), Some(id)) =
+                    (parse_id(&document, "doc_"), parse_id(&block, "blk_"))
+                else {
+                    return invalid("provide a document ID and Block ID");
+                };
+                let Some(expected_revision) = parse_revision(&revision, document) else {
+                    return invalid("use a revision from sp block get --json for this document");
+                };
+                if let Some(message) = validate_text_mutation(&key, &body) {
+                    return invalid(message);
+                }
+                match store.update_text_block(TextBlockUpdate {
+                    document,
+                    block: id,
+                    expected_revision,
+                    key: &key,
+                    body: &body,
+                })? {
+                    Ok(commit) => {
+                        return Ok((
+                            DocumentResponse::new(DocumentResult::BlockUpdated {
+                                block,
+                                revision: format_revision(document, commit.revision),
+                            }),
+                            commit.changed.map(|(row, syntax)| TextBlockChange {
+                                row,
+                                syntax,
+                                body,
+                            }),
                         ));
                     }
-                    Err(TextBlockError::OpenDocument) => {
-                        return Ok(DocumentResponse::error(
-                            "busy",
-                            "close the target document tab before creating a Block",
-                        ));
-                    }
-                    Err(TextBlockError::IdempotencyMismatch) => {
-                        return Ok(DocumentResponse::error(
-                            "idempotency_mismatch",
-                            "the key was used to create a Block with different text or in a different document",
-                        ));
-                    }
+                    Err(error) => return response(text_error(error, document, Some(block))),
                 }
             }
         };
-        Ok(DocumentResponse::new(result))
+        response(DocumentResponse::new(result))
     }
 }
 
-fn text_block_response(block: String, body: Option<String>) -> DocumentResponse {
+fn text_block_response(
+    block: String,
+    body: Option<String>,
+    revision: Option<String>,
+) -> DocumentResponse {
     match body {
-        Some(body) => DocumentResponse::new(DocumentResult::Text { block, body }),
+        Some(body) => DocumentResponse::new(DocumentResult::Text {
+            block,
+            body,
+            revision,
+        }),
         None => {
             DocumentResponse::error("not_found", "text Block not found in the selected document")
         }
     }
+}
+
+fn validate_text_mutation(key: &str, body: &str) -> Option<&'static str> {
+    if key.trim().is_empty() || key.len() > 128 {
+        Some("provide a nonempty idempotency key of at most 128 bytes")
+    } else if body.len() > TEXT_LIMIT || crate::model::contains_block_marker(body) {
+        Some("text must fit in 1 MiB and must not contain the reserved U+2063 Block separator")
+    } else {
+        None
+    }
+}
+
+fn text_error(error: TextBlockError, document: i64, block: Option<String>) -> DocumentResponse {
+    match error {
+        TextBlockError::NotFound => {
+            DocumentResponse::error("not_found", "document or text Block not found")
+        }
+        TextBlockError::OpenDocument => DocumentResponse::error(
+            "busy",
+            "close the target document tab before creating a Block",
+        ),
+        TextBlockError::IdempotencyMismatch => DocumentResponse::error(
+            "idempotency_mismatch",
+            "the key was already used with a different request",
+        ),
+        TextBlockError::Conflict(revision) => {
+            let revision = format_revision(document, revision);
+            DocumentResponse::new(DocumentResult::Error {
+                error: QueryError {
+                    code: "conflict".to_owned(),
+                    message: format!(
+                        "document changed; re-read it with sp block get --json (current revision {revision})"
+                    ),
+                    current_revision: Some(revision),
+                    document: Some(format!("doc_{document}")),
+                    block,
+                },
+            })
+        }
+    }
+}
+
+fn format_revision(document: i64, revision: i64) -> String {
+    format!("rev_{document}_{revision}")
+}
+
+fn parse_revision(value: &str, document: i64) -> Option<i64> {
+    let (id, revision) = value.strip_prefix("rev_")?.split_once('_')?;
+    (id.parse::<i64>().ok()? == document).then_some(())?;
+    parse_id(revision, "")
 }
 
 fn parse_id(value: &str, prefix: &str) -> Option<i64> {
@@ -205,11 +329,28 @@ impl DocumentSummary {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum DocumentResult {
-    List { documents: Vec<DocumentSummary> },
-    One { document: DocumentSummary },
-    Text { block: String, body: String },
-    BlockCreated { block: String },
-    Error { error: QueryError },
+    List {
+        documents: Vec<DocumentSummary>,
+    },
+    One {
+        document: DocumentSummary,
+    },
+    Text {
+        block: String,
+        body: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
+    BlockUpdated {
+        block: String,
+        revision: String,
+    },
+    BlockCreated {
+        block: String,
+    },
+    Error {
+        error: QueryError,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +365,12 @@ pub(crate) struct DocumentResponse {
 pub(crate) struct QueryError {
     code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block: Option<String>,
 }
 
 impl DocumentResponse {
@@ -239,6 +386,9 @@ impl DocumentResponse {
             error: QueryError {
                 code: code.to_owned(),
                 message: message.into(),
+                current_revision: None,
+                document: None,
+                block: None,
             },
         })
     }
@@ -419,7 +569,7 @@ impl Workspace {
                     DocumentCommand::Write(write) => {
                         write.execute(&store).map(|(response, _)| response)
                     }
-                    DocumentCommand::TextBlock(command) => command.execute(&store),
+                    DocumentCommand::TextBlock(command) => command.execute_stored(&store),
                 }
             }
             WorkspaceAccess::Occupied(file) => {
@@ -514,7 +664,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
     let is_write = matches!(
         &query,
         DocumentCommand::Write(_)
-            | DocumentCommand::TextBlock(TextBlockCommand::CreateTextBlock { .. })
+            | DocumentCommand::TextBlock(
+                TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. }
+            )
     );
     let response: Result<DocumentResponse> = write_frame(
         &mut stream,

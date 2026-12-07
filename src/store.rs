@@ -46,9 +46,28 @@ pub(crate) enum TextBlockError {
     NotFound,
     OpenDocument,
     IdempotencyMismatch,
+    Conflict(i64),
 }
 
 pub(crate) type TextBlockResult<T> = Result<Result<T, TextBlockError>, StoreError>;
+
+pub(crate) struct TextBlockSnapshot {
+    pub body: String,
+    pub revision: i64,
+}
+
+pub(crate) struct TextBlockUpdate<'a> {
+    pub document: i64,
+    pub block: i64,
+    pub expected_revision: i64,
+    pub key: &'a str,
+    pub body: &'a str,
+}
+
+pub(crate) struct TextBlockCommit {
+    pub revision: i64,
+    pub changed: Option<(i64, String)>,
+}
 
 pub(crate) enum DocumentCreation {
     New(Document),
@@ -201,6 +220,51 @@ impl Store {
                 public_id INTEGER NOT NULL,
                 body_digest BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS document_content_versions (
+                document_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL DEFAULT 1
+            );
+            INSERT OR IGNORE INTO document_content_versions (document_id) SELECT id FROM documents;
+            CREATE TRIGGER IF NOT EXISTS start_document_version AFTER INSERT ON documents BEGIN
+                INSERT INTO document_content_versions (document_id) VALUES (NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS version_block_insert AFTER INSERT ON blocks BEGIN
+                UPDATE document_content_versions SET revision = revision + 1 WHERE document_id = NEW.document_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS version_block_delete AFTER DELETE ON blocks BEGIN
+                UPDATE document_content_versions SET revision = revision + 1 WHERE document_id = OLD.document_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS version_block_update AFTER UPDATE ON blocks
+            WHEN OLD.document_id != NEW.document_id OR OLD.position != NEW.position
+              OR OLD.kind != NEW.kind OR OLD.syntax != NEW.syntax
+              OR OLD.syntax_manually_selected != NEW.syntax_manually_selected
+              OR (NEW.kind = 'text' AND OLD.body != NEW.body)
+            BEGIN
+                UPDATE document_content_versions SET revision = revision + 1
+                  WHERE document_id IN (OLD.document_id, NEW.document_id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS version_element_insert AFTER INSERT ON whiteboard_elements BEGIN
+                UPDATE document_content_versions SET revision = revision + 1
+                  WHERE document_id = (SELECT document_id FROM blocks WHERE id = NEW.block_id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS version_element_delete AFTER DELETE ON whiteboard_elements BEGIN
+                UPDATE document_content_versions SET revision = revision + 1
+                  WHERE document_id = (SELECT document_id FROM blocks WHERE id = OLD.block_id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS version_element_update AFTER UPDATE ON whiteboard_elements
+            WHEN OLD.position != NEW.position OR OLD.element_json != NEW.element_json
+            BEGIN
+                UPDATE document_content_versions SET revision = revision + 1
+                  WHERE document_id = (SELECT document_id FROM blocks WHERE id = NEW.block_id);
+            END;
+            CREATE TABLE IF NOT EXISTS text_block_update_receipts (
+                request_key TEXT PRIMARY KEY NOT NULL,
+                document_id INTEGER NOT NULL,
+                block_id INTEGER NOT NULL,
+                expected_revision INTEGER NOT NULL,
+                body_digest BLOB NOT NULL,
+                committed_revision INTEGER NOT NULL
+            );
             ",
         )?;
         migrate_legacy_keybinding_ids(&connection)?;
@@ -313,16 +377,22 @@ impl Store {
         &self,
         document: i64,
         block: i64,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<Option<TextBlockSnapshot>, StoreError> {
         Ok(self
             .connect_read_only()?
             .query_row(
-                "SELECT b.body FROM blocks b
+                "SELECT b.body, v.revision FROM blocks b
              JOIN block_identities bi ON bi.block_id = b.id
              JOIN document_identities di ON di.document_id = b.document_id
+             JOIN document_content_versions v ON v.document_id = b.document_id
              WHERE di.id = ?1 AND bi.public_id = ?2 AND b.kind = 'text'",
                 params![document, block],
-                |row| row.get(0),
+                |row| {
+                    Ok(TextBlockSnapshot {
+                        body: row.get(0)?,
+                        revision: row.get(1)?,
+                    })
+                },
             )
             .optional()?)
     }
@@ -397,6 +467,88 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok(Ok(public_id))
+    }
+
+    pub(crate) fn update_text_block(
+        &self,
+        request: TextBlockUpdate<'_>,
+    ) -> TextBlockResult<TextBlockCommit> {
+        let TextBlockUpdate {
+            document,
+            block,
+            expected_revision,
+            key,
+            body,
+        } = request;
+        let digest: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let receipt = transaction
+            .query_row(
+                "SELECT committed_revision, document_id = ?2 AND block_id = ?3
+                AND expected_revision = ?4 AND body_digest = ?5
+             FROM text_block_update_receipts WHERE request_key = ?1",
+                params![key, document, block, expected_revision, &digest[..]],
+                |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        if let Some((revision, matches)) = receipt {
+            return Ok(if matches {
+                Ok(TextBlockCommit {
+                    revision,
+                    changed: None,
+                })
+            } else {
+                Err(TextBlockError::IdempotencyMismatch)
+            });
+        }
+        let target = transaction.query_row(
+            "SELECT b.id, b.document_id, b.body = ?3, b.syntax, b.syntax_manually_selected, v.revision
+             FROM blocks b
+             JOIN block_identities bi ON bi.block_id = b.id
+             JOIN document_identities di ON di.document_id = b.document_id
+             JOIN document_content_versions v ON v.document_id = b.document_id
+             WHERE di.id = ?1 AND bi.public_id = ?2 AND b.kind = 'text'",
+            params![document, block, body],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, bool>(2)?,
+                row.get::<_, String>(3)?, row.get::<_, bool>(4)?, row.get::<_, i64>(5)?)),
+        ).optional()?;
+        let Some((row, document_row, unchanged, mut syntax, manual_syntax, revision)) = target
+        else {
+            return Ok(Err(TextBlockError::NotFound));
+        };
+        if revision != expected_revision {
+            return Ok(Err(TextBlockError::Conflict(revision)));
+        }
+        let (revision, changed) = if unchanged {
+            (revision, None)
+        } else {
+            if !manual_syntax {
+                syntax = crate::language::detect_syntax(body).id.to_owned();
+            }
+            transaction.execute(
+                "UPDATE blocks SET body = ?2, syntax = ?3, updated_at = unixepoch() WHERE id = ?1",
+                params![row, body, syntax],
+            )?;
+            let revision = transaction.query_row(
+                "SELECT revision FROM document_content_versions WHERE document_id = ?1",
+                [document_row],
+                |row| row.get(0),
+            )?;
+            transaction.execute(
+                "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
+                [document_row],
+            )?;
+            (revision, Some((row, syntax)))
+        };
+        transaction.execute(
+            "INSERT INTO text_block_update_receipts
+                 (request_key, document_id, block_id, expected_revision, body_digest, committed_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![key, document, block, expected_revision, &digest[..], revision],
+        )?;
+        transaction.commit()?;
+        Ok(Ok(TextBlockCommit { revision, changed }))
     }
 
     #[cfg(test)]
@@ -1271,10 +1423,13 @@ mod tests {
         next.extend(saved);
         let next = store.save(next)?;
         assert_eq!(
-            store.get_text_block(1, retained)?.as_deref(),
+            store
+                .get_text_block(1, retained)?
+                .map(|snapshot| snapshot.body)
+                .as_deref(),
             Some("edited")
         );
-        assert_eq!(store.get_text_block(1, removed)?, None);
+        assert!(store.get_text_block(1, removed)?.is_none());
         assert_ne!(public_id(&next[0])?, removed);
         Ok(())
     }
@@ -1295,7 +1450,10 @@ mod tests {
             .map_err(|_| anyhow::anyhow!("closed document rejected the Block"))?;
         store.save_snapshot(1, vec![Block::empty_text()], 1, queued)?;
         assert_eq!(
-            store.get_text_block(1, created)?.as_deref(),
+            store
+                .get_text_block(1, created)?
+                .map(|snapshot| snapshot.body)
+                .as_deref(),
             Some("from CLI")
         );
         assert_eq!(store.load_document(1)?[0].body, "final GUI text");
@@ -1315,7 +1473,7 @@ mod tests {
             .create_text_block(document.public_id, "text-fixture", body)?
             .map_err(|_| anyhow::anyhow!("text creation failed"))?;
         store.delete_document(document.id)?;
-        assert_eq!(store.get_text_block(document.public_id, created)?, None);
+        assert!(store.get_text_block(document.public_id, created)?.is_none());
         let replay = store
             .create_text_block(document.public_id, "text-fixture", body)?
             .map_err(|_| anyhow::anyhow!("creation receipt was lost on delete"))?;
