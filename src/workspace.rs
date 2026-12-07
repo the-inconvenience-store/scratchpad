@@ -33,6 +33,7 @@ use crate::{
     },
     theme_preferences::{ThemeReport, ThemeRequest},
     whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
+    whiteboard_render::{WhiteboardRenderInput, WhiteboardRenderReport},
     whiteboard_watch::{WatchBatch, WatchRequest},
 };
 
@@ -348,7 +349,7 @@ pub(crate) fn format_revision(document: i64, revision: i64) -> String {
     format!("rev_{document}_{revision}")
 }
 
-fn parse_revision(value: &str, document: i64) -> Option<i64> {
+pub(crate) fn parse_revision(value: &str, document: i64) -> Option<i64> {
     let (id, revision) = value.strip_prefix("rev_")?.split_once('_')?;
     (id.parse::<i64>().ok()? == document).then_some(())?;
     parse_id(revision, "")
@@ -631,6 +632,12 @@ pub(crate) enum DocumentResult {
     Whiteboard {
         whiteboard: WhiteboardReport,
     },
+    WhiteboardRenderInput {
+        render_input: WhiteboardRenderInput,
+    },
+    WhiteboardRender {
+        render: WhiteboardRenderReport,
+    },
     Search {
         matches: Vec<SearchHit>,
         truncated: bool,
@@ -710,6 +717,23 @@ impl DocumentResponse {
                 current_revision: None,
                 document: None,
                 block: None,
+            },
+        })
+    }
+
+    pub(crate) fn revision_conflict(
+        document: String,
+        block: String,
+        revision: String,
+        message: &'static str,
+    ) -> Self {
+        Self::new(DocumentResult::Error {
+            error: QueryError {
+                code: "conflict".to_owned(),
+                message: message.to_owned(),
+                current_revision: Some(revision),
+                document: Some(document),
+                block: Some(block),
             },
         })
     }
@@ -905,6 +929,7 @@ impl Workspace {
                     DocumentCommand::Deletion(DocumentDeletion::PreviewDocumentDeletion { .. })
                         | DocumentCommand::Watch(_)
                         | DocumentCommand::Diagnostics(DiagnosticsRequest::SpellcheckBlock { .. })
+                        | DocumentCommand::Whiteboard(WhiteboardRequest::WhiteboardRender { .. })
                 ) {
                     match Store::open_existing_workspace(&owner.directory) {
                         Ok(Some(store)) => store,

@@ -19,7 +19,8 @@ directories = "6.0"
 fend-core = "1.5.8"
 getrandom = "0.4"
 gpui = { git = "https://github.com/zed-industries/zed" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "runtime_shaders"] }
+# The pinned GPUI exposes its no-window Metal renderer under test-support.
+gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "runtime_shaders", "test-support"] }
 gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "f07891005fd9db2daace3fe6a1f1e4b57e70e96c", features = ["tree-sitter-languages"] }
 gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "f07891005fd9db2daace3fe6a1f1e4b57e70e96c" }
 gpui-whiteboard = { path = "crates/gpui-whiteboard" }
@@ -27,6 +28,7 @@ image = "0.25"
 lsp-types = "0.97"
 os-spellcheck = { git = "https://github.com/packetThrower/zorite", package = "os-spellcheck" }
 numbat-exchange-rates = { version = "0.6.0", features = ["fetch-exchangerates"] }
+resvg = "0.46"
 rusqlite = { version = "0.37", features = ["bundled"] }
 ropey = { version = "=2.0.0-beta.1", features = ["metric_lines_lf", "metric_utf16"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -46,7 +48,6 @@ nix = { version = "0.31", features = ["socket", "user"] }
 [dev-dependencies]
 criterion = "0.5"
 gpui = { git = "https://github.com/zed-industries/zed", features = ["bench"] }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "runtime_shaders", "test-support"] }
 
 [[bench]]
 name = "document_render"

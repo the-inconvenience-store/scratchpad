@@ -100,7 +100,7 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
             if arg == "whiteboard"
                 && matches!(
                     command.to_str(),
-                    Some("overview" | "inspect" | "watch" | "session" | "--help" | "-h")
+                    Some("overview" | "inspect" | "render" | "watch" | "session" | "--help" | "-h")
                 )
                 && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
@@ -570,10 +570,16 @@ fn run_whiteboards(args: &[OsString]) -> Result<ExitCode> {
     {
         return run_whiteboard_sessions(rest);
     }
+    if let [command, rest @ ..] = args
+        && command == "render"
+    {
+        return run_whiteboard_render(rest);
+    }
     const USAGE: &str = "\
 Usage: sp whiteboard overview --doc <id> <board> [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--json]
        sp whiteboard inspect --doc <id> <board> --element <id> [--json]
+       sp whiteboard render --help
        sp whiteboard watch --help
        sp whiteboard session --help
 
@@ -600,6 +606,72 @@ Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
         _ => parse_inspection(args).map(DocumentCommand::Whiteboard),
     };
     output_response(execute_command(command, USAGE), json)
+}
+
+fn run_whiteboard_render(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp whiteboard render --doc <id> <board> --at <revision> --bounds <x,y,width,height> --output <png> [--json]
+
+Render a region without opening the tab or moving the camera. Read the revision with sp whiteboard overview.
+The PNG uses the saved theme. The output path must not already exist.
+Image coordinates are (world point minus the bounds origin) times pixels_per_world_unit.
+
+Example: sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,540 --output review.png --json";
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Some((command, output)) = parse_whiteboard_render(args) else {
+        return output_response(DocumentResponse::error("invalid_input", USAGE), json);
+    };
+    let response = execute_command(Some(DocumentCommand::Whiteboard(command)), USAGE);
+    let response = match response.result {
+        DocumentResult::WhiteboardRenderInput { render_input } => match render_input.render(output)
+        {
+            Ok(render) => DocumentResponse::new(DocumentResult::WhiteboardRender { render }),
+            Err(error) => DocumentResponse::error("render_error", format!("{error:#}")),
+        },
+        DocumentResult::Error { .. } => response,
+        _ => DocumentResponse::error(
+            "unsupported_version",
+            "restart Scratchpad with a version that supports region rendering",
+        ),
+    };
+    output_response(response, json)
+}
+
+fn parse_whiteboard_render(args: &[OsString]) -> Option<(WhiteboardRequest, &Path)> {
+    let [flag, document, board, options @ ..] = args else {
+        return None;
+    };
+    if flag != "--doc" {
+        return None;
+    }
+    let mut at = None;
+    let mut bounds = None;
+    let mut output = None;
+    let (pairs, []) = options.as_chunks::<2>() else {
+        return None;
+    };
+    for [flag, value] in pairs {
+        match flag.to_str()? {
+            "--at" if at.is_none() => at = Some(value.to_str()?),
+            "--bounds" if bounds.is_none() => bounds = Some(parse_region(value.to_str()?)?),
+            "--output" if output.is_none() && !value.is_empty() => output = Some(Path::new(value)),
+            _ => return None,
+        }
+    }
+    Some((
+        WhiteboardRequest::WhiteboardRender {
+            document: document.to_str()?.to_owned(),
+            board: board.to_str()?.to_owned(),
+            bounds: bounds?,
+            at: at?.to_owned(),
+        },
+        output?,
+    ))
 }
 
 fn run_whiteboard_sessions(args: &[OsString]) -> Result<ExitCode> {
@@ -1008,8 +1080,11 @@ Example: sp keybind set create-block-after secondary-alt-j --json";
 }
 
 fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
-    if matches!(response.result, DocumentResult::SpellingInput { .. }) {
-        bail!("unexpected internal spelling input");
+    if matches!(
+        response.result,
+        DocumentResult::SpellingInput { .. } | DocumentResult::WhiteboardRenderInput { .. }
+    ) {
+        bail!("unexpected internal input");
     }
     if let DocumentResult::Error { error } = &response.result {
         let mut stderr = io::stderr().lock();
@@ -1099,7 +1174,13 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
                 writeln!(stdout)?;
             }
             DocumentResult::Watch { .. } => bail!("Whiteboard watch requires --ndjson"),
-            DocumentResult::SpellingInput { .. } => bail!("unexpected internal spelling input"),
+            DocumentResult::SpellingInput { .. } | DocumentResult::WhiteboardRenderInput { .. } => {
+                bail!("unexpected internal input")
+            }
+            DocumentResult::WhiteboardRender { render } => {
+                serde_json::to_writer_pretty(&mut stdout, &render)?;
+                writeln!(stdout)?;
+            }
             DocumentResult::Error { .. } => {}
         }
     }

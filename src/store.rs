@@ -381,10 +381,16 @@ impl Store {
     }
 
     pub(crate) fn whiteboard_images_dir(&self) -> Result<PathBuf, StoreError> {
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let path = parent.join("whiteboard-images");
+        let path = self.whiteboard_assets_path();
         fs::create_dir_all(&path).map_err(StoreError::CreateWhiteboardImageDirectory)?;
         Ok(path)
+    }
+
+    pub(crate) fn whiteboard_assets_path(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("whiteboard-images")
     }
 
     pub(crate) fn load_whiteboard_templates(&self) -> Result<Vec<WhiteboardTemplate>, StoreError> {

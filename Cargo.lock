@@ -6109,6 +6109,7 @@ dependencies = [
  "nix",
  "numbat-exchange-rates",
  "os-spellcheck",
+ "resvg 0.46.0",
  "ropey",
  "rusqlite",
  "serde",

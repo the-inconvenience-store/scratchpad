@@ -398,6 +398,173 @@ fn tab_lifecycle_keeps_identity_and_text_across_independent_invocations() -> any
 }
 
 #[test]
+fn whiteboard_render_captures_known_world_coordinates_and_refuses_stale_output()
+-> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()
+    };
+    let run = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+        let result = sp(args)?;
+        anyhow::ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(serde_json::from_slice(&result.stdout)?)
+    };
+    let doc = run(&["doc", "create", "--idempotency-key", "render-doc"])?;
+    let doc = doc["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+    let made = run(&[
+        "block",
+        "create",
+        "--doc",
+        doc,
+        "--kind",
+        "whiteboard",
+        "--idempotency-key",
+        "render-board",
+    ])?;
+    let board = made["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing Whiteboard ID"))?;
+    let directory = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad");
+    let connection = rusqlite::Connection::open(directory.join("blocks.sqlite3"))?;
+    let (row, before): (i64, String) = connection.query_row(
+        "SELECT id, body FROM blocks WHERE kind = 'whiteboard'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let fill = serde_json::json!({
+        "id": 0, "kind": { "rect": { "x": 5020, "y": 7020, "w": 25, "h": 20, "width": 1, "rotation": 0.25 }},
+        "fill": 0xd40077ff_u32
+    });
+    connection.execute(
+        "INSERT INTO whiteboard_elements (block_id, element_id, position, element_json) VALUES (?1,'0',0,?2)",
+        rusqlite::params![row, fill.to_string()],
+    )?;
+    let images = directory.join("whiteboard-images");
+    std::fs::create_dir_all(&images)?;
+    let bitmap_path = images.join("rotated.png");
+    image::RgbaImage::from_fn(8, 8, |x, _| {
+        image::Rgba(if x < 4 {
+            [250, 60, 25, 255]
+        } else {
+            [0, 176, 90, 255]
+        })
+    })
+    .save(&bitmap_path)?;
+    let svg_path = images.join("square.svg");
+    std::fs::write(
+        &svg_path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#2364dc"/></svg>"##,
+    )?;
+    for element in [
+        serde_json::json!({"id":1, "kind":{"image":{"src":bitmap_path, "x":5060, "y":7008, "w":20, "h":20, "rotation":std::f32::consts::FRAC_PI_2}}}),
+        serde_json::json!({"id":2, "kind":{"image":{"src":svg_path, "x":5060, "y":7037, "w":20, "h":20}}}),
+        serde_json::json!({"id":3, "kind":{"text":{"x":5006, "y":7050, "size":14, "content":"Type"}}, "stroke":0x225ef4ff_u32}),
+    ] {
+        let id = element["id"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("missing fixture element ID"))?;
+        connection.execute(
+            "INSERT INTO whiteboard_elements (block_id, element_id, position, element_json) VALUES (?1,?2,?3,?4)",
+            rusqlite::params![row, id.to_string(), id, element.to_string()],
+        )?;
+    }
+    let current = run(&["whiteboard", "overview", "--doc", doc, board])?;
+    let revision = current["whiteboard"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing board revision"))?;
+    let path = home.path().join("render.png");
+    let png = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("expected UTF-8 fixture path"))?;
+    let rendered = run(&[
+        "whiteboard",
+        "render",
+        "--doc",
+        doc,
+        board,
+        "--at",
+        revision,
+        "--bounds",
+        "5000,7000,96,72",
+        "--output",
+        png,
+    ])?;
+    let metadata = &rendered["render"];
+    assert_eq!(metadata["revision"], revision);
+    assert_eq!(
+        serde_json::from_value::<[f32; 4]>(metadata["world_bounds"].clone())?,
+        [5000., 7000., 96., 72.]
+    );
+    let image = image::open(&path)?.to_rgba8();
+    assert_eq!(metadata["width_px"], image.width());
+    assert_eq!(metadata["height_px"], image.height());
+    let scale = metadata["pixels_per_world_unit"]
+        .as_f64()
+        .ok_or_else(|| anyhow::anyhow!("missing world scale"))?;
+    let pixel = |x: f64, y: f64| image.get_pixel((x * scale) as u32, (y * scale) as u32).0;
+    assert_eq!(pixel(30., 30.), [212, 0, 119, 255]);
+    assert_eq!(pixel(70., 12.), [250, 60, 25, 255]);
+    assert_eq!(pixel(70., 24.), [0, 176, 90, 255]);
+    assert_eq!(pixel(70., 46.), [35, 100, 220, 255]);
+    assert!(
+        image.enumerate_pixels().any(|(x, y, pixel)| {
+            x < (45. * scale) as u32
+                && y > (49. * scale) as u32
+                && pixel[0] < 120
+                && pixel[1] < 150
+                && pixel[2] > 180
+        }),
+        "expected rasterized font outlines below the rectangle"
+    );
+    assert_eq!(
+        connection.query_row("SELECT body FROM blocks WHERE id = ?1", [row], |row| row
+            .get::<_, String>(
+            0
+        ))?,
+        before
+    );
+    assert_eq!(run(&["doc", "get", doc])?["document"]["open"], false);
+    connection.execute("DELETE FROM whiteboard_elements WHERE block_id = ?1", [row])?;
+    let stale_path = home.path().join("stale.png");
+    let stale_path = stale_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("expected UTF-8 fixture path"))?;
+    let stale = sp(&[
+        "whiteboard",
+        "render",
+        "--doc",
+        doc,
+        board,
+        "--at",
+        revision,
+        "--bounds",
+        "5000,7000,96,72",
+        "--output",
+        stale_path,
+    ])?;
+    assert!(!stale.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&stale.stderr)?["error"]["code"],
+        "conflict"
+    );
+    assert!(!std::path::Path::new(stale_path).exists());
+    Ok(())
+}
+
+#[test]
 fn closed_whiteboard_inspection_scopes_pages_and_stable_ids() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let run = |args: &[&str]| -> anyhow::Result<serde_json::Value> {

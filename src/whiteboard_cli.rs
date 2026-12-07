@@ -7,7 +7,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     collaboration::Region,
     store::{ClosedBlockInput, Store},
-    workspace::{DocumentResponse, DocumentResult, create_closed_block, format_revision, parse_id},
+    theme_preferences::ThemePreference,
+    whiteboard_render::{WhiteboardRenderInput, supported_region},
+    workspace::{
+        DocumentResponse, DocumentResult, create_closed_block, format_revision, parse_id,
+        parse_revision,
+    },
 };
 
 const MAX_ELEMENTS: usize = 100;
@@ -35,6 +40,12 @@ pub(crate) enum WhiteboardRequest {
         document: String,
         board: String,
         element: String,
+    },
+    WhiteboardRender {
+        document: String,
+        board: String,
+        bounds: [f32; 4],
+        at: String,
     },
 }
 
@@ -314,15 +325,14 @@ impl WhiteboardRequest {
             Self::CreateWhiteboard { .. } => false,
             Self::WhiteboardOverview { document, .. }
             | Self::WhiteboardInspectRegion { document, .. }
-            | Self::WhiteboardInspectElement { document, .. } => {
-                parse_id(document, "doc_") == Some(active)
-            }
+            | Self::WhiteboardInspectElement { document, .. }
+            | Self::WhiteboardRender { document, .. } => parse_id(document, "doc_") == Some(active),
         }
     }
 
     pub(crate) fn scope_target(&self) -> Option<(&str, &str, Option<[f32; 4]>)> {
         match self {
-            Self::CreateWhiteboard { .. } => None,
+            Self::CreateWhiteboard { .. } | Self::WhiteboardRender { .. } => None,
             Self::WhiteboardOverview { document, board }
             | Self::WhiteboardInspectElement {
                 document, board, ..
@@ -353,6 +363,9 @@ impl WhiteboardRequest {
             | Self::WhiteboardInspectRegion {
                 document, board, ..
             }
+            | Self::WhiteboardRender {
+                document, board, ..
+            }
             | Self::WhiteboardInspectElement {
                 document, board, ..
             } => (document, board),
@@ -372,6 +385,47 @@ impl WhiteboardRequest {
             ));
         };
         let revision = format_revision(document_id, snapshot.revision);
+        if let Self::WhiteboardRender { bounds, at, .. } = &self {
+            if scoped.is_some() {
+                return Ok(DocumentResponse::error(
+                    "scope_denied",
+                    "this collaboration session does not authorize an image export",
+                ));
+            }
+            if !supported_region(*bounds) {
+                return Ok(DocumentResponse::error(
+                    "invalid_input",
+                    "use finite positive bounds no larger than 10240 world units on either side",
+                ));
+            }
+            let Some(expected) = parse_revision(at, document_id) else {
+                return Ok(DocumentResponse::error(
+                    "invalid_input",
+                    "use a revision from sp whiteboard overview on this document",
+                ));
+            };
+            if expected != snapshot.revision {
+                return Ok(DocumentResponse::revision_conflict(
+                    document.clone(),
+                    board.clone(),
+                    revision,
+                    "the document changed; read its current Whiteboard revision before rendering",
+                ));
+            }
+            return Ok(DocumentResponse::new(
+                DocumentResult::WhiteboardRenderInput {
+                    render_input: WhiteboardRenderInput {
+                        document: document.clone(),
+                        board: board.clone(),
+                        revision,
+                        bounds: *bounds,
+                        scene: snapshot.scene,
+                        assets: store.whiteboard_assets_path(),
+                        theme: ThemePreference::load(store)?,
+                    },
+                },
+            ));
+        }
         let mut scene = snapshot.scene;
         if let Some(scope) = scoped {
             scene
@@ -429,7 +483,9 @@ impl WhiteboardRequest {
                 Ok(inspection) => inspection,
                 Err((code, message)) => return Ok(DocumentResponse::error(code, message)),
             },
-            Self::CreateWhiteboard { .. } => unreachable!("creation returns before inspecting"),
+            Self::CreateWhiteboard { .. } | Self::WhiteboardRender { .. } => {
+                unreachable!("handled before inspecting")
+            }
         };
         Ok(DocumentResponse::new(DocumentResult::Whiteboard {
             whiteboard: WhiteboardReport {

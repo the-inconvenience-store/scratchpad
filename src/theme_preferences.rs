@@ -43,7 +43,7 @@ const BUNDLED_THEMES: &[(&str, &str)] = &[
     ("twilight.json", include_str!("../themes/twilight.json")),
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ThemePreference {
     theme_name: String,
 }

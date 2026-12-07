@@ -22,6 +22,7 @@ mod theme_preferences;
 mod whiteboard;
 mod whiteboard_cli;
 mod whiteboard_digest;
+mod whiteboard_render;
 mod whiteboard_watch;
 mod workspace;
 
