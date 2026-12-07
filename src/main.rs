@@ -131,11 +131,8 @@ fn run_app() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os();
-    if args
-        .next()
-        .is_some_and(|program| cli::invoked_as_cli(&program))
-    {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == cli::ENTRY_ARG) {
         return match cli::run(args.collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

@@ -1,9 +1,9 @@
 use std::{
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
     io::{self, ErrorKind, Write as _},
-    os::unix::{ffi::OsStringExt as _, fs::symlink},
+    os::unix::{ffi::OsStringExt as _, fs::PermissionsExt as _},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -20,6 +20,19 @@ use crate::{
 const BUNDLE_ID: &str = "dev.scratchpad.Scratchpad";
 const LEGACY_CLI_SCRIPT: &[u8] =
     b"#!/bin/sh\nexec /usr/bin/open -b dev.scratchpad.Scratchpad -- \"$@\"\n";
+// Resolve the registered bundle on every invocation; an installed command must
+// keep working after its app bundle moves.
+const CLI_SCRIPT: &[u8] = br#"#!/bin/sh
+executable=$(/usr/bin/osascript -l JavaScript -e '
+ObjC.import("AppKit");
+const url = $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier("dev.scratchpad.Scratchpad");
+if (url.isNil()) throw Error("Scratchpad.app is not registered with macOS");
+const executable = ObjC.unwrap($.NSBundle.bundleWithURL(url).executablePath);
+if (!executable) throw Error("Cannot find the Scratchpad executable");
+executable;
+') || exit 1
+exec "$executable" --scratchpad-cli "$@"
+"#;
 const HELP: &str = "\
 Usage: sp
        sp <file>...
@@ -31,9 +44,7 @@ Options:
   -h, --help     Print help without opening Scratchpad
   -V, --version  Print the Scratchpad version";
 
-pub(crate) fn invoked_as_cli(program: &OsStr) -> bool {
-    Path::new(program).file_name() == Some(OsStr::new("sp"))
-}
+pub(crate) const ENTRY_ARG: &str = "--scratchpad-cli";
 
 pub(crate) fn run(args: Vec<OsString>) -> Result<()> {
     let paths = match args.as_slice() {
@@ -45,7 +56,7 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<()> {
             writeln!(io::stdout().lock(), "sp {}", env!("CARGO_PKG_VERSION"))?;
             return Ok(());
         }
-        [arg, rest @ ..] if arg == "open" => {
+        [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
                 &rest[1..]
             } else {
@@ -140,21 +151,30 @@ impl Scratchpad {
 }
 
 pub fn installed_path() -> Option<PathBuf> {
-    let executable = executable_path().ok()?;
     candidate_paths().into_iter().find(|path| {
-        matches!(
-            installation_at(path, &executable),
-            Ok(Installation::Current)
-        )
+        matches!(installation_at(path), Ok(Installation::Current))
+            && fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
     })
 }
 
 pub fn install() -> Result<PathBuf> {
-    let executable = executable_path().context("could not locate the Scratchpad executable")?;
+    install_in(candidate_paths())
+}
+
+fn install_in(candidates: Vec<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = candidates.iter().find(|path| {
+        matches!(
+            installation_at(path),
+            Ok(Installation::Legacy | Installation::Current)
+        )
+    }) {
+        install_at(path).with_context(|| format!("could not update {}", path.display()))?;
+        return Ok(path.clone());
+    }
 
     let mut candidate_error = None;
-    for path in candidate_paths() {
-        match install_at(&path, &executable) {
+    for path in candidates {
+        match install_at(&path) {
             Ok(()) => return Ok(path),
             Err(error)
                 if matches!(
@@ -177,9 +197,8 @@ pub fn install() -> Result<PathBuf> {
 }
 
 pub fn uninstall() -> Result<()> {
-    let executable = executable_path().context("could not locate the Scratchpad executable")?;
     for path in candidate_paths() {
-        let installation = installation_at(&path, &executable)
+        let installation = installation_at(&path)
             .with_context(|| format!("could not inspect {}", path.display()))?;
         if matches!(installation, Installation::Current | Installation::Legacy) {
             fs::remove_file(&path)
@@ -218,46 +237,53 @@ enum Installation {
     Other,
 }
 
-fn installation_at(path: &Path, executable: &Path) -> io::Result<Installation> {
+fn installation_at(path: &Path) -> io::Result<Installation> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Installation::Missing),
         Err(error) => return Err(error),
     };
-    if metadata.is_symlink() && fs::read_link(path)? == executable {
-        return Ok(Installation::Current);
-    }
-    if metadata.is_file()
-        && metadata.len() == LEGACY_CLI_SCRIPT.len() as u64
-        && fs::read(path)? == LEGACY_CLI_SCRIPT
+    if !metadata.is_file()
+        || ![CLI_SCRIPT.len(), LEGACY_CLI_SCRIPT.len()].contains(&(metadata.len() as usize))
     {
-        return Ok(Installation::Legacy);
+        return Ok(Installation::Other);
     }
-    Ok(Installation::Other)
+    Ok(match fs::read(path)?.as_slice() {
+        CLI_SCRIPT => Installation::Current,
+        LEGACY_CLI_SCRIPT => Installation::Legacy,
+        _ => Installation::Other,
+    })
 }
 
-fn install_at(path: &Path, executable: &Path) -> io::Result<()> {
+fn install_at(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "command path has no parent"))?;
     fs::create_dir_all(parent)?;
-    match installation_at(path, executable)? {
-        Installation::Missing => symlink(executable, path),
-        Installation::Current => Ok(()),
-        Installation::Legacy => {
-            let staging = tempfile::tempdir_in(parent)?;
-            let link = staging.path().join("sp");
-            symlink(executable, &link)?;
-            fs::rename(link, path)
+    let installation = installation_at(path)?;
+    let permissions = fs::Permissions::from_mode(0o755);
+    match installation {
+        Installation::Current => return fs::set_permissions(path, permissions),
+        Installation::Other => {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "{} already exists and was not created by Scratchpad",
+                    path.display()
+                ),
+            ));
         }
-        Installation::Other => Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            format!(
-                "{} already exists and was not created by Scratchpad",
-                path.display()
-            ),
-        )),
+        Installation::Legacy | Installation::Missing => {}
     }
+    let mut staging = tempfile::NamedTempFile::new_in(parent)?;
+    staging.write_all(CLI_SCRIPT)?;
+    staging.as_file().set_permissions(permissions)?;
+    match installation {
+        Installation::Legacy => staging.persist(path),
+        _ => staging.persist_noclobber(path),
+    }
+    .map(|_| ())
+    .map_err(|error| error.error)
 }
 
 fn path_from_file_url(url: &str) -> Result<PathBuf> {
@@ -312,7 +338,7 @@ mod tests {
         fs::write(&path, "someone else's command")
             .unwrap_or_else(|error| panic!("existing command should be written: {error}"));
 
-        let error = install_at(&path, &directory.path().join("scratchpad"))
+        let error = install_at(&path)
             .err()
             .unwrap_or_else(|| panic!("existing command should not be overwritten"));
         assert_eq!(
@@ -323,15 +349,18 @@ mod tests {
     }
 
     #[test]
-    fn install_at_should_upgrade_the_legacy_launcher() -> io::Result<()> {
+    fn install_should_upgrade_the_legacy_launcher_in_place() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("sp");
-        let executable = directory.path().join("scratchpad");
-        fs::write(&path, LEGACY_CLI_SCRIPT)?;
+        let preferred = directory.path().join("first/sp");
+        let existing = directory.path().join("sp");
+        fs::write(&existing, LEGACY_CLI_SCRIPT)?;
 
-        install_at(&path, &executable)?;
+        let installed = install_in(vec![preferred.clone(), existing.clone()])?;
 
-        assert_eq!(fs::read_link(path)?, executable);
+        assert_eq!(installed, existing);
+        assert!(!preferred.exists());
+        assert_eq!(fs::read(&existing)?, CLI_SCRIPT);
+        assert_ne!(existing.metadata()?.permissions().mode() & 0o111, 0);
         Ok(())
     }
 }
