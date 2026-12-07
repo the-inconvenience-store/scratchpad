@@ -102,6 +102,7 @@ pub(crate) enum SessionRequest {
     },
     ApplyWhiteboardEdit {
         token: String,
+        epoch: u64,
         request: crate::whiteboard_apply::ApplyRequest,
     },
 }
@@ -320,6 +321,9 @@ pub(crate) async fn dispatch_session_request(
                         watch.defer_digest = pending_before || defer;
                         watch.session_epoch = Some(permit.epoch);
                     }
+                    if let DocumentResult::Whiteboard { whiteboard } = &mut response.result {
+                        whiteboard.session_epoch = Some(permit.epoch);
+                    }
                     response
                 }
                 Ok(Err(error)) => error.response(),
@@ -335,9 +339,11 @@ pub(crate) async fn dispatch_session_request(
                 this.submit_whiteboard_suggestion(&token, &title, request, window, cx)
             })
             .unwrap_or_else(|_| unavailable()),
-        SessionRequest::ApplyWhiteboardEdit { token, request } => {
-            edits::dispatch(&token, request, view, cx).await
-        }
+        SessionRequest::ApplyWhiteboardEdit {
+            token,
+            epoch,
+            request,
+        } => edits::dispatch(&token, epoch, request, view, cx).await,
         command => match view.update(cx, |this, cx| this.session_control(command, cx)) {
             Ok(result) => result.unwrap_or_else(failed),
             Err(_) => unavailable(),
@@ -559,6 +565,29 @@ impl Scratchpad {
             && let DocumentResult::Error(failure) = response.result
         {
             return Err(failure.error.into());
+        }
+        let pending = &self.collaboration.grants[index];
+        if matches!((control, state), (Control::Approve, State::Pending))
+            && let Some(edit) = &pending.edit
+        {
+            let font = self.suggestion_font(pending.board_row, cx);
+            let valid = self
+                .store
+                .get_whiteboard(pending.document, pending.board)?
+                .is_some_and(|board| {
+                    edit.text_elements.iter().all(|id| {
+                        crate::whiteboard_apply::text_replacement_fits(
+                            &board.scene,
+                            id,
+                            Region(edit.bounds),
+                            &font,
+                        )
+                    })
+                });
+            anyhow::ensure!(
+                valid,
+                "Edit permission requires existing, unstyled text without connectors inside the approved write region."
+            );
         }
         let grant = &mut self.collaboration.grants[index];
         match (control, grant.state) {

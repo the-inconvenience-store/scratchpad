@@ -435,6 +435,14 @@ impl Scratchpad {
                         }
                     }
                     Ok(None) => {}
+                    Err(error)
+                        if error.is_writer_busy()
+                            && this.active_document_id == document_id
+                            && this.save_generation == generation
+                            && this.dirty_since.is_some() =>
+                    {
+                        this.start_save_task(SAVE_DEBOUNCE, cx);
+                    }
                     Err(error) => eprintln!("Scratchpad save failed: {error}"),
                 }
                 cx.notify();

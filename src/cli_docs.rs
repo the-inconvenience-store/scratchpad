@@ -13,7 +13,7 @@ use crate::{
     block_structure::{BlockCatalog, BlockMoveReceipts, BlockSplit},
     cli::capture_help,
     collaboration::SuggestionReceipt,
-    whiteboard_apply::{ApplyReply, Diagram, WhiteboardPatch},
+    whiteboard_apply::{ApplyReply, Diagram, TextEditPatch, WhiteboardPatch},
     whiteboard_digest::WhiteboardDigest,
     whiteboard_revert::RevertReply,
     whiteboard_watch::journal::{HistoryDetail, HistoryList, WorkspaceEvent},
@@ -99,7 +99,7 @@ commands! {
     "whiteboard overview": Read, Json, "sp whiteboard overview --doc doc_2 blk_1 --json";
     "whiteboard inspect": Read, Json, "sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
     "whiteboard apply": Write, Json, "sp whiteboard apply --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --dry-run --json" => ApplyReply;
-    "whiteboard edit": Write, Json, "sp whiteboard edit --session \"$session\" --doc doc_2 blk_1 --if-revision rev_2_5 --file summary.json --idempotency-key summary-01 --json" => ApplyReply;
+    "whiteboard edit": Write, Json, "sp whiteboard edit --session \"$session\" --epoch \"$epoch\" --doc doc_2 blk_1 --if-revision rev_2_5 --file summary.json --idempotency-key summary-01 --json" => ApplyReply;
     "whiteboard diagram import": Write, Json, "sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --file flow.json --dry-run --json" => ApplyReply;
     "whiteboard suggest": Approval, Json, "sp whiteboard suggest --session \"$session\" --title 'Connect source to sink' --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --idempotency-key review-01 --json" => SuggestionReceipt;
     "whiteboard render": File, Json, "sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,540 --output review.png --json";
@@ -215,6 +215,7 @@ impl Command {
             "--if-destination-revision",
             "--idempotency-key",
             "--session",
+            "--epoch",
         ]
         .into_iter()
         .filter(|flag| flags.contains(flag))
@@ -349,9 +350,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                     Some(("request", schema_for!(WhiteboardPatch)))
                 }
                 Some("request") if command.path == "whiteboard edit" => {
-                    let mut patch = schema_for!(WhiteboardPatch);
-                    patch.insert("description".to_owned(),"Allow only update operations with changes.text and IDs named in the active Edit grant.".into());
-                    Some(("request", patch))
+                    Some(("request", schema_for!(TextEditPatch)))
                 }
                 Some("request") if command.path == "whiteboard diagram import" => {
                     Some(("request", schema_for!(Diagram)))

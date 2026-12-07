@@ -62,6 +62,14 @@ pub enum StoreError {
     WorkspaceNeedsUpgrade,
 }
 
+impl StoreError {
+    pub(crate) fn is_writer_busy(&self) -> bool {
+        matches!(self, Self::WriterBusy)
+            || matches!(self, Self::Sqlite(rusqlite::Error::SqliteFailure(err,_))
+                if matches!(err.code,rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    }
+}
+
 pub(crate) enum TextBlockError {
     NotFound,
     OpenDocument,
@@ -1231,6 +1239,15 @@ impl Store {
         whiteboard_batch_receipt(&self.connect_read_only()?, request)
     }
 
+    pub(crate) fn try_whiteboard_apply_receipt(
+        &self,
+        request: &GuardedApply<'_>,
+    ) -> Result<Option<DocumentResponse>, StoreError> {
+        let connection = self.connect_read_only()?;
+        connection.busy_timeout(Duration::ZERO)?;
+        whiteboard_batch_receipt(&connection, request)
+    }
+
     pub(crate) fn apply_whiteboard(
         &self,
         request: GuardedApply<'_>,
@@ -1242,14 +1259,7 @@ impl Store {
         &self,
         request: GuardedApply<'_>,
     ) -> Result<(DocumentResponse, Option<PublishedBoard>), StoreError> {
-        self.apply_whiteboard_transaction(request,false).map_err(|error| {
-            if matches!(&error, StoreError::Sqlite(rusqlite::Error::SqliteFailure(err,_))
-                if matches!(err.code,rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) {
-                StoreError::WriterBusy
-            } else {
-                error
-            }
-        })
+        self.apply_whiteboard_transaction(request, false)
     }
 
     fn apply_whiteboard_transaction(
@@ -1374,6 +1384,15 @@ impl Store {
         let mut publish = None;
         if !preview && let Some(delta) = affected.take() {
             let recovery = Recovery::encode(&before, &after, Some(&applied.order_subjects))?;
+            if recovery.is_none() && request.scope.as_ref().is_some_and(|scope| scope.text_only) {
+                return Ok((
+                    DocumentResponse::error(
+                        "not_revertible",
+                        "this edit cannot be retained for reversal; review it as a suggestion instead",
+                    ),
+                    None,
+                ));
+            }
             let change = JournalChange {
                 row,
                 affected: delta,
@@ -3601,6 +3620,48 @@ mod tests {
                 {{"id":2,"kind":{{"rect":{{"x":20.0,"y":0.0,"w":10.0,"h":10.0,"width":1.0}}}}}}
             ]}}"#
         )
+    }
+
+    #[test]
+    fn automatic_text_replacement_rejects_an_unrecordable_inverse() -> anyhow::Result<()> {
+        use crate::collaboration::Region;
+        use crate::whiteboard_apply::{ApplyRequest, ScopeFence};
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path().join("inverse-cap.sqlite3"))?;
+        let body = serde_json::to_string(&serde_json::json!({
+            "elements":[{"id":0,"kind":{"text":{"x":10.,"y":10.,"size":1.,"content":"\"".repeat(550_000)}}}]
+        }))?;
+        store.save(vec![Block {
+            kind: BlockKind::Whiteboard,
+            body,
+            ..Block::empty_text()
+        }])?;
+        let snapshot = store
+            .get_whiteboard(1, 1)?
+            .ok_or_else(|| anyhow::anyhow!("missing board"))?;
+        let request: ApplyRequest = serde_json::from_value(serde_json::json!({
+            "document":"doc_1","board":"blk_1","revision":format_revision(1,snapshot.revision),
+            "key":"must-remain-reversible","patch":{"version":1,"ops":[{"op":"update","id":"el_0","changes":{"text":"Replacement"}}]}
+        }))?;
+        let mut guarded = request.prepare().map_err(anyhow::Error::msg)?;
+        guarded.scope = Some(ScopeFence {
+            region: Region([0., 0., 1_000_000., 100.]),
+            deadline: std::time::Instant::now() + Duration::from_secs(10),
+            font: gpui_whiteboard::Font::default(),
+            attribution: None,
+            text_only: true,
+        });
+        let (response, _) = store.try_apply_whiteboard(guarded)?;
+        let DocumentResult::Error(failure) = response.result else {
+            anyhow::bail!("text edit unexpectedly committed");
+        };
+        assert_eq!(failure.error.code, "not_revertible");
+        let after = store
+            .get_whiteboard(1, 1)?
+            .ok_or_else(|| anyhow::anyhow!("missing board"))?;
+        assert_eq!(after.revision, snapshot.revision);
+        assert_eq!(after.scene.elements, snapshot.scene.elements);
+        Ok(())
     }
 
     #[test]

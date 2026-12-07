@@ -32,6 +32,51 @@ pub(crate) struct WhiteboardPatch {
     ops: Vec<Operation>,
 }
 
+/// Scoped Edit input; converted into the normal patch used by the writer.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TextEditPatch {
+    #[schemars(range(min = 1, max = 1))]
+    version: u32,
+    #[schemars(length(min = 1, max = 8))]
+    ops: Vec<TextEdit>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum TextEdit {
+    Update { id: String, changes: TextEditFields },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TextEditFields {
+    text: String,
+}
+
+impl From<TextEditPatch> for WhiteboardPatch {
+    fn from(patch: TextEditPatch) -> Self {
+        Self {
+            version: patch.version,
+            ops: patch
+                .ops
+                .into_iter()
+                .map(|TextEdit::Update { id, changes }| Operation::Update {
+                    id,
+                    changes: Update {
+                        text: Some(changes.text),
+                        bounds: None,
+                        stroke: None,
+                        fill: None,
+                        label: None,
+                        styles: None,
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
@@ -437,6 +482,10 @@ impl WhiteboardPatch {
     // Check every named existing dependency before interpreting the proposal.
     pub(crate) fn targets_fit(&self, scene: &Scene, scope: &ScopeFence) -> bool {
         let region = scope.region;
+        if scope.text_only {
+            return self.ops.iter().all(|operation|
+                matches!(operation,Operation::Update{id,..} if text_replacement_fits(scene,id,scope.region,&scope.font)));
+        }
         self.ops
             .iter()
             .flat_map(|operation| match operation {
@@ -602,6 +651,31 @@ impl WhiteboardPatch {
                 .collect(),
         })
     }
+}
+
+pub(crate) fn text_replacement_fits(
+    scene: &Scene,
+    id: &str,
+    region: Region,
+    font: &gpui_whiteboard::Font,
+) -> bool {
+    let Ok(id) = parse_element_id(id) else {
+        return false;
+    };
+    scene.elements.iter().any(|element| {
+        element.id == id
+            && matches!(element.kind, ElementKind::Text(_))
+            && element.styles.is_empty()
+            && region.contains_edges(element.measured_world_bounds(font))
+    }) && !scene.elements.iter().any(|element| {
+        let (ElementKind::Line(segment) | ElementKind::Arrow(segment)) = element.kind else {
+            return false;
+        };
+        [segment.start_anchor, segment.end_anchor]
+            .into_iter()
+            .flatten()
+            .any(|anchor| anchor.element_id == id)
+    })
 }
 
 fn valid_coordinate(n: f32) -> bool {

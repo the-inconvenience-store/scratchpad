@@ -54,6 +54,8 @@ pub(crate) struct WhiteboardReport {
     board: String,
     revision: String,
     watch_cursor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_epoch: Option<u64>,
     #[serde(flatten)]
     result: Inspection,
 }
@@ -496,6 +498,7 @@ impl WhiteboardRequest {
                 board: board.clone(),
                 revision,
                 watch_cursor: snapshot.watch_cursor,
+                session_epoch: None,
                 result,
             },
         }))

@@ -775,10 +775,14 @@ fn installed_help_leads_to_an_offline_revision_checked_update() -> anyhow::Resul
     assert!(watch_error["properties"].get("error").is_some());
     let edit_schema: serde_json::Value =
         serde_json::from_str(&sp(&["docs", "whiteboard", "edit", "--schema"])?)?;
-    assert!(
-        edit_schema["description"]
-            .as_str()
-            .is_some_and(|description| description.contains("changes.text"))
+    assert_eq!(edit_schema["properties"]["ops"]["maxItems"], 8);
+    assert_eq!(
+        edit_schema["$defs"]["TextEdit"]["oneOf"][0]["properties"]["op"]["const"],
+        "update"
+    );
+    assert_eq!(
+        edit_schema["$defs"]["TextEditFields"]["required"],
+        serde_json::json!(["text"])
     );
     assert!(sp(&["whiteboard", "edit", "--help"])?.contains("explicitly approved elements"));
     let update_help = sp(&["block", "update", "--help"])?;
@@ -1404,6 +1408,8 @@ fn suggestion_submission_requires_a_running_authorized_workspace() -> anyhow::Re
         "edit",
         "--session",
         &token,
+        "--epoch",
+        "1",
         "--doc",
         "doc_1",
         "blk_1",

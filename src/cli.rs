@@ -24,7 +24,7 @@ use crate::{
     preferences_cli::PreferenceRequest,
     search_cli::parse_search,
     theme_preferences::ThemeRequest,
-    whiteboard_apply::{ApplyCommand, ApplyRequest, Diagram, MAX_PATCH_BYTES},
+    whiteboard_apply::{ApplyCommand, ApplyRequest, Diagram, MAX_PATCH_BYTES, TextEditPatch},
     whiteboard_cli::{WhiteboardRequest, parse_inspection, parse_region},
     whiteboard_digest::{DigestBuffer, DigestTrigger},
     whiteboard_watch::{
@@ -889,6 +889,7 @@ Example: sp whiteboard suggest --session \"$session\" --title 'Connect source to
 #[derive(Clone, Copy)]
 enum BatchInput {
     Patch,
+    TextEdit,
     Diagram,
 }
 
@@ -919,7 +920,7 @@ Use sp docs whiteboard diagram import --schema for the input schema. Preview wri
 
 Example: sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --file flow.json --dry-run --json";
     let usage = match input {
-        BatchInput::Patch => PATCH_USAGE,
+        BatchInput::Patch | BatchInput::TextEdit => PATCH_USAGE,
         BatchInput::Diagram => DIAGRAM_USAGE,
     };
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
@@ -943,16 +944,16 @@ Example: sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --
 
 fn run_whiteboard_edit(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
     const USAGE: &str = "\
-Usage: sp whiteboard edit --session <token> --doc <id> <board> --if-revision <revision> --file <patch> --idempotency-key <key> [--json]
+Usage: sp whiteboard edit --session <token> --epoch <session_epoch> --doc <id> <board> --if-revision <revision> --file <patch> --idempotency-key <key> [--json]
 
 Replace text in explicitly approved elements of an active Edit session.
 Use a version 1 patch with update operations containing only changes.text.
-Use - for stdin. Read the current revision with sp whiteboard inspect --session.
-Text must fit the approved write region before and after the edit. To propose
-other changes, use a separate review. Retry an unknown outcome with the same
-patch, revision, and key.
+Use - for stdin. Read both revision and session_epoch with sp whiteboard inspect
+--session. Only existing, unstyled native text without attached edges is eligible.
+Text must fit the write region before and after the edit. Retry an unknown outcome
+with the same patch, revision, epoch, and key; after Resume, re-read before planning.
 
-Example: sp whiteboard edit --session \"$session\" --doc doc_2 blk_1 --if-revision rev_2_5 --file summary.json --idempotency-key summary-01 --json";
+Example: sp whiteboard edit --session \"$session\" --epoch \"$epoch\" --doc doc_2 blk_1 --if-revision rev_2_5 --file summary.json --idempotency-key summary-01 --json";
     if matches!(args,[flag] if flag == "--help" || flag == "-h") {
         writeln!(help, "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
@@ -962,23 +963,27 @@ Example: sp whiteboard edit --session \"$session\" --doc doc_2 blk_1 --if-revisi
         _ => (args, false),
     };
     let response = match command_args {
-        [flag, token, rest @ ..] if flag == "--session" => {
-            match parse_whiteboard_apply(rest, BatchInput::Patch) {
-                Ok(Some(request))
-                    if request.key.is_some()
-                        && token.to_str().is_some_and(|token| token.len() == 64) =>
-                {
+        [session, token, at, epoch, rest @ ..] if session == "--session" && at == "--epoch" => {
+            match (
+                token.to_str(),
+                epoch.to_str().and_then(|epoch| epoch.parse().ok()),
+                parse_whiteboard_apply(rest, BatchInput::TextEdit),
+            ) {
+                (Some(token), Some(epoch), Ok(Some(request))) if request.key.is_some() => {
                     execute_command(
-                        token.to_str().map(|token| {
-                            DocumentCommand::Session(SessionRequest::ApplyWhiteboardEdit {
+                        Some(DocumentCommand::Session(
+                            SessionRequest::ApplyWhiteboardEdit {
                                 token: token.to_owned(),
+                                epoch,
                                 request,
-                            })
-                        }),
+                            },
+                        )),
                         USAGE,
                     )
                 }
-                Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
+                (_, _, Err(error)) => {
+                    DocumentResponse::error("invalid_input", format!("{error:#}"))
+                }
                 _ => DocumentResponse::error("invalid_input", USAGE),
             }
         }
@@ -1048,6 +1053,9 @@ fn parse_whiteboard_apply(args: &[OsString], input: BatchInput) -> Result<Option
         BatchInput::Patch => {
             serde_json::from_slice(&bytes).context("invalid Whiteboard patch JSON")?
         }
+        BatchInput::TextEdit => serde_json::from_slice::<TextEditPatch>(&bytes)
+            .context("automatic edits require an update with changes.text only")?
+            .into(),
         BatchInput::Diagram => serde_json::from_slice::<Diagram>(&bytes)
             .context("invalid Whiteboard diagram JSON")?
             .into_patch()

@@ -730,9 +730,10 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<DocumentResponse> {
-        match self.store.whiteboard_apply_receipt(&request) {
+        match self.store.try_whiteboard_apply_receipt(&request) {
             Ok(Some(receipt)) => return Some(receipt),
             Ok(None) => {}
+            Err(error) if error.is_writer_busy() => return None,
             Err(error) => {
                 return Some(DocumentResponse::error(
                     "workspace_error",
@@ -751,7 +752,7 @@ impl Scratchpad {
             return None;
         }
         let result = self.store.try_apply_whiteboard(request);
-        if matches!(&result, Err(StoreError::WriterBusy)) {
+        if result.as_ref().is_err_and(StoreError::is_writer_busy) {
             return None;
         }
         Some(self.publish_whiteboard_transaction(result, cx))

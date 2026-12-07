@@ -34,6 +34,7 @@ impl EditPermission {
 
 pub(super) async fn dispatch(
     token: &str,
+    epoch: u64,
     command: ApplyRequest,
     view: &WeakEntity<Scratchpad>,
     cx: &mut AsyncWindowContext,
@@ -67,7 +68,6 @@ pub(super) async fn dispatch(
     );
     guarded.key = Some(&key);
     let stop = Instant::now() + RETRY_WINDOW;
-    let mut epoch = None;
     loop {
         // Try to acquire the ordered writer without blocking the UI. Only the owner turn
         // that validates this epoch can commit and publish; no async gap after it wins.
@@ -78,7 +78,7 @@ pub(super) async fn dispatch(
             if let Err(error) = grant.authorize_active() {
                 return Some(error.response());
             }
-            if *epoch.get_or_insert(grant.epoch) != grant.epoch {
+            if epoch != grant.epoch {
                 return Some(DocumentResponse::error("session_reset_required","the session changed while the edit was pending; read its current state before planning another edit"));
             }
             let Some(permission) = grant.edit.as_ref() else {
