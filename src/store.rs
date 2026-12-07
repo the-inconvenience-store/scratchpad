@@ -763,13 +763,18 @@ impl Store {
     pub fn activate_document(&self, document_id: i64) -> Result<(), StoreError> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let tab_position = transaction
-            .query_row(
-                "SELECT tab_position FROM documents WHERE id = ?1",
-                [document_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )?
-            .unwrap_or(next_tab_position(&transaction)?);
+        let (position, active) = transaction.query_row(
+            "SELECT tab_position, active FROM documents WHERE id = ?1",
+            [document_id],
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?)),
+        )?;
+        if position.is_some() && active {
+            return Ok(());
+        }
+        let tab_position = match position {
+            Some(position) => position,
+            None => next_tab_position(&transaction)?,
+        };
         transaction.execute("UPDATE documents SET active = 0", [])?;
         transaction.execute(
             "UPDATE documents
@@ -782,20 +787,40 @@ impl Store {
     }
 
     pub fn close_document(&self, document_id: i64) -> Result<(), StoreError> {
-        let connection = self.connect()?;
-        connection.execute(
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active: bool = transaction.query_row(
+            "SELECT active FROM documents WHERE id = ?1",
+            [document_id],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
             "UPDATE documents
              SET active = 0, tab_position = NULL, updated_at = unixepoch()
-             WHERE id = ?1",
+             WHERE id = ?1 AND (tab_position IS NOT NULL OR active = 1)",
             [document_id],
         )?;
+        if active {
+            let next = transaction.query_row(
+                "SELECT id FROM documents WHERE tab_position IS NOT NULL ORDER BY tab_position LIMIT 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            ).optional()?;
+            if let Some(next) = next {
+                transaction.execute("UPDATE documents SET active = 1 WHERE id = ?1", [next])?;
+            } else {
+                let title = next_untitled_title(&transaction)?;
+                insert_document(&transaction, title, Some(0), true)?;
+            }
+        }
+        transaction.commit()?;
         Ok(())
     }
 
     pub fn rename_document(&self, document_id: i64, title: &str) -> Result<(), StoreError> {
         let connection = self.connect()?;
         connection.execute(
-            "UPDATE documents SET title = ?2, updated_at = unixepoch() WHERE id = ?1",
+            "UPDATE documents SET title = ?2, updated_at = unixepoch() WHERE id = ?1 AND title != ?2",
             params![document_id, title],
         )?;
         Ok(())

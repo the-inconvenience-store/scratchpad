@@ -20,6 +20,8 @@ use crate::{
     keybinds::{CloseDocument, CreateDocument, DeleteDocument, OpenDocument, RenameDocument},
     language::detect_syntax,
     model::{Block, BlockKind, encode_for_editor, layouts},
+    store::StoreError,
+    workspace::{DocumentResponse, DocumentTab, TabAction},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +40,38 @@ impl Document {
 }
 
 impl Scratchpad {
+    pub(crate) fn execute_document_tab(
+        &mut self,
+        command: DocumentTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
+        let (row, action) = match command.prepare(&self.documents) {
+            Ok(target) => target,
+            Err((code, message)) => return DocumentResponse::error(code, message),
+        };
+        let switches_editor = match &action {
+            TabAction::Open => row != self.active_document_id,
+            TabAction::Close => row == self.active_document_id,
+            TabAction::Rename(_) => false,
+        };
+        if switches_editor && self.editor_interaction_pending(window, cx) {
+            return DocumentResponse::error(
+                "busy",
+                "finish the current editor or Whiteboard interaction and retry",
+            );
+        }
+        let result = match action {
+            TabAction::Open => self.switch_to_document(row, true, window, cx),
+            TabAction::Close => self.close_tab(row, window, cx),
+            TabAction::Rename(title) => self.rename_tab(row, title, cx),
+        };
+        match result {
+            Ok(()) => DocumentTab::response(&self.documents, row, Some(self.active_document_id)),
+            Err(error) => DocumentResponse::error("workspace_error", format!("{error:#}")),
+        }
+    }
+
     pub(crate) fn create_document(
         &mut self,
         _: &CreateDocument,
@@ -54,8 +88,9 @@ impl Scratchpad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if save_current {
-            self.save_active_document(cx);
+        if save_current && let Err(error) = self.settle_active_document(cx) {
+            eprintln!("Could not save the current document: {error}");
+            return;
         }
         match self.store.create_document() {
             Ok(document) => {
@@ -228,7 +263,9 @@ impl Scratchpad {
     }
 
     fn open_document(&mut self, document_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_to_document(document_id, true, window, cx);
+        if let Err(error) = self.switch_to_document(document_id, true, window, cx) {
+            eprintln!("Could not open document: {error}");
+        }
     }
 
     fn switch_to_document(
@@ -237,70 +274,84 @@ impl Scratchpad {
         save_current: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), StoreError> {
         if document_id == self.active_document_id {
             self.editor.focus_handle(cx).focus(window, cx);
-            return;
+            return Ok(());
         }
         if save_current {
-            self.save_active_document(cx);
+            self.settle_active_document(cx)?;
         }
-        match self
-            .store
-            .activate_document(document_id)
-            .and_then(|_| self.store.load_document(document_id))
-        {
-            Ok(blocks) => {
-                self.active_document_id = document_id;
-                let next_tab_position = self
-                    .documents
-                    .iter()
-                    .filter_map(|document| document.tab_position)
-                    .max()
-                    .map_or(0, |position| position + 1);
-                if let Some(document) = self
-                    .documents
-                    .iter_mut()
-                    .find(|document| document.id == document_id)
-                    && document.tab_position.is_none()
-                {
-                    document.tab_position = Some(next_tab_position);
-                }
-                for document in &mut self.documents {
-                    document.active = document.id == document_id;
-                }
-                self.replace_active_document(blocks, window, cx);
-            }
-            Err(error) => eprintln!("Could not open document: {error}"),
-        }
+        let blocks = self.store.load_document(document_id)?;
+        self.store.activate_document(document_id)?;
+        self.documents = self.store.load_documents()?;
+        self.active_document_id = document_id;
+        self.replace_active_document(blocks, window, cx);
+        Ok(())
     }
 
     fn close_document(&mut self, document_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if document_id == self.active_document_id {
-            self.save_active_document(cx);
-        }
-        if let Err(error) = self.store.close_document(document_id) {
+        if let Err(error) = self.close_tab(document_id, window, cx) {
             eprintln!("Could not close document: {error}");
-            return;
         }
+    }
+
+    fn close_tab(
+        &mut self,
+        document_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), StoreError> {
+        let was_active = document_id == self.active_document_id;
+        if was_active {
+            self.settle_active_document(cx)?;
+        }
+        // Load the next tab before committing the close. An unreadable next
+        // document must not leave the GUI editing a tab the store closed.
+        let next_blocks = if was_active {
+            self.open_documents()
+                .into_iter()
+                .find(|document| document.id != document_id)
+                .map(|next| self.store.load_document(next.id))
+                .transpose()?
+        } else {
+            None
+        };
+        self.store.close_document(document_id)?;
+        let documents = self.store.load_documents()?;
+        if was_active {
+            let next = documents
+                .iter()
+                .find(|document| document.active)
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?
+                .id;
+            let blocks = next_blocks.unwrap_or_else(|| vec![Block::empty_text()]);
+            self.documents = documents;
+            self.active_document_id = next;
+            self.replace_active_document(blocks, window, cx);
+        } else {
+            self.documents = documents;
+            cx.notify();
+        }
+        Ok(())
+    }
+
+    fn rename_tab(
+        &mut self,
+        document_id: i64,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), StoreError> {
+        self.store.rename_document(document_id, &title)?;
         if let Some(document) = self
             .documents
             .iter_mut()
             .find(|document| document.id == document_id)
         {
-            document.tab_position = None;
-            document.active = false;
+            document.title = title;
         }
-        if document_id != self.active_document_id {
-            cx.notify();
-            return;
-        }
-
-        if let Some(next_id) = self.open_documents().first().map(|document| document.id) {
-            self.switch_to_document(next_id, false, window, cx);
-        } else {
-            self.create_document_internal(false, window, cx);
-        }
+        cx.notify();
+        Ok(())
     }
 
     fn open_rename_dialog(
@@ -350,21 +401,12 @@ impl Scratchpad {
                             return false;
                         }
                         view.update(cx, |this, cx| {
-                            match this.store.rename_document(document_id, &title) {
-                                Ok(()) => {
-                                    if let Some(document) = this
-                                        .documents
-                                        .iter_mut()
-                                        .find(|document| document.id == document_id)
-                                    {
-                                        document.title = title;
-                                    }
-                                    cx.notify();
-                                }
-                                Err(error) => eprintln!("Could not rename document: {error}"),
+                            if let Err(error) = this.rename_tab(document_id, title, cx) {
+                                eprintln!("Could not rename document: {error}");
+                                return false;
                             }
-                        });
-                        true
+                            true
+                        })
                     }
                 })
         });
@@ -425,10 +467,15 @@ impl Scratchpad {
             cx.notify();
             return;
         }
-        if let Some(next_id) = self.open_documents().first().map(|document| document.id) {
-            self.switch_to_document(next_id, false, window, cx);
-        } else if let Some(next_id) = self.documents.first().map(|document| document.id) {
-            self.switch_to_document(next_id, false, window, cx);
+        let next = self
+            .open_documents()
+            .first()
+            .map(|document| document.id)
+            .or_else(|| self.documents.first().map(|document| document.id));
+        if let Some(next) = next {
+            if let Err(error) = self.switch_to_document(next, false, window, cx) {
+                eprintln!("Could not open a different document: {error}");
+            }
         } else {
             self.create_document_internal(false, window, cx);
         }
@@ -479,23 +526,27 @@ impl Scratchpad {
         cx.notify();
     }
 
-    fn save_active_document(&mut self, cx: &gpui::App) {
-        if let Err(error) = self.persist_active_document(cx) {
-            eprintln!("Scratchpad save failed: {error}");
-        }
-    }
-
-    pub(crate) fn persist_active_document(
+    pub(crate) fn settle_active_document(
         &mut self,
-        cx: &gpui::App,
-    ) -> Result<(), crate::store::StoreError> {
+        cx: &mut Context<Self>,
+    ) -> Result<(), StoreError> {
+        if self.dirty_since.is_none() {
+            return Ok(());
+        }
         self.save_task.take();
         self.serialize_dirty_whiteboards_now(cx);
-        let blocks = self.blocks.clone();
         let changed_block_count = self.changed_block_count();
-        let saved =
-            self.store
-                .save_document(self.active_document_id, blocks, changed_block_count)?;
+        let saved = match self.store.save_document(
+            self.active_document_id,
+            self.blocks.clone(),
+            changed_block_count,
+        ) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.mark_dirty_and_schedule_save(cx);
+                return Err(error);
+            }
+        };
         self.blocks = saved;
         self.dirty_since = None;
         self.dirty_block_ids.clear();

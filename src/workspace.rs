@@ -344,6 +344,81 @@ pub(crate) enum DocumentCommand {
     Read(DocumentQuery),
     Write(DocumentWrite),
     TextBlock(TextBlockCommand),
+    Tab(DocumentTab),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DocumentTab {
+    pub id: String,
+    #[serde(flatten)]
+    pub action: TabAction,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "command", content = "title", rename_all = "snake_case")]
+pub(crate) enum TabAction {
+    Open,
+    Close,
+    Rename(String),
+}
+
+impl DocumentTab {
+    pub(crate) fn prepare(
+        mut self,
+        documents: &[Document],
+    ) -> std::result::Result<(i64, TabAction), (&'static str, &'static str)> {
+        let id = parse_id(&self.id, "doc_")
+            .ok_or(("invalid_input", "provide a document ID from sp doc list"))?;
+        if let TabAction::Rename(title) = &mut self.action {
+            let trimmed = title.trim();
+            if trimmed.is_empty() || trimmed.len() > 512 {
+                return Err((
+                    "invalid_input",
+                    "provide a nonempty title of at most 512 bytes",
+                ));
+            }
+            if title.len() != trimmed.len() {
+                *title = trimmed.to_owned();
+            }
+        }
+        let target = documents
+            .iter()
+            .find(|document| document.public_id == id)
+            .ok_or(("not_found", "document not found; see sp doc list"))?;
+        Ok((target.id, self.action))
+    }
+
+    pub(crate) fn response(
+        documents: &[Document],
+        row: i64,
+        active: Option<i64>,
+    ) -> DocumentResponse {
+        match documents.iter().find(|document| document.id == row) {
+            Some(document) => DocumentResponse::new(DocumentResult::One {
+                document: DocumentSummary::new(document, active),
+            }),
+            None => DocumentResponse::error("not_found", "document not found; see sp doc list"),
+        }
+    }
+
+    fn execute_stored(self, store: &Store) -> Result<DocumentResponse> {
+        let documents = store.load_documents()?;
+        let (row, action) = match self.prepare(&documents) {
+            Ok(prepared) => prepared,
+            Err((code, message)) => return Ok(DocumentResponse::error(code, message)),
+        };
+        match action {
+            TabAction::Rename(title) => store.rename_document(row, &title)?,
+            TabAction::Open => store.activate_document(row)?,
+            TabAction::Close => store.close_document(row)?,
+        }
+        let documents = store.load_documents()?;
+        let active = documents
+            .iter()
+            .find(|document| document.active)
+            .map(|document| document.id);
+        Ok(Self::response(&documents, row, active))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -615,6 +690,7 @@ impl Workspace {
                         write.execute(&store).map(|(response, _)| response)
                     }
                     DocumentCommand::TextBlock(command) => command.execute_stored(&store),
+                    DocumentCommand::Tab(command) => command.execute_stored(&store),
                 }
             }
             WorkspaceAccess::Occupied(file) => {
@@ -706,13 +782,16 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
     file.take(REQUEST_LIMIT).read_to_string(&mut path)?;
     let mut stream = UnixStream::connect(Path::new(&path))?;
     verify_peer(&stream)?;
-    let is_write = matches!(
-        &query,
+    let recovery = match &query {
         DocumentCommand::Write(_)
-            | DocumentCommand::TextBlock(
-                TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. }
-            )
-    );
+        | DocumentCommand::TextBlock(
+            TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. },
+        ) => Some("retry with the original idempotency key"),
+        DocumentCommand::Tab(_) => {
+            Some("inspect the current state with sp doc get before retrying")
+        }
+        _ => None,
+    };
     let response: Result<DocumentResponse> = write_frame(
         &mut stream,
         &DocumentRequest {
@@ -723,15 +802,15 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
     .and_then(|()| read_frame(stream, RESPONSE_LIMIT));
     let response = match response {
         Ok(response) => response,
-        Err(error) if is_write => {
-            return Ok(DocumentResponse::error(
-                "unknown_outcome",
-                format!(
-                    "the write may have committed; retry with the original idempotency key ({error:#})"
-                ),
-            ));
+        Err(error) => {
+            return match recovery {
+                Some(recovery) => Ok(DocumentResponse::error(
+                    "unknown_outcome",
+                    format!("the write may have committed; {recovery} ({error:#})"),
+                )),
+                None => Err(error),
+            };
         }
-        Err(error) => return Err(error),
     };
     if response.version != VERSION {
         return Ok(DocumentResponse::error(

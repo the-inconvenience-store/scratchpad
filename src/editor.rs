@@ -71,6 +71,17 @@ enum WhiteboardMoveDirection {
 }
 
 impl Scratchpad {
+    pub(crate) fn editor_interaction_pending(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.editing_whiteboard.is_some()
+            || self.editor.update(cx, |editor, cx| {
+                editor.marked_text_range(window, cx).is_some()
+            })
+    }
+
     pub(crate) fn execute_text_block(
         &mut self,
         command: TextBlockCommand,
@@ -82,10 +93,7 @@ impl Scratchpad {
             if let Some(response) = command.prior_update(&self.store) {
                 return response;
             }
-            let composing = self.editor.update(cx, |editor, cx| {
-                editor.marked_text_range(window, cx).is_some()
-            });
-            if composing || self.editing_whiteboard.is_some() {
+            if self.editor_interaction_pending(window, cx) {
                 return DocumentResponse::error(
                     "busy",
                     "finish the current editor or Whiteboard interaction and retry",
@@ -94,10 +102,7 @@ impl Scratchpad {
             // The save reserves a newer sequence before joining the store writer.
             // No older snapshot can commit past it, including one already queued
             // on a worker whose GPUI task has been canceled.
-            if self.dirty_since.is_some()
-                && let Err(error) = self.persist_active_document(cx)
-            {
-                self.mark_dirty_and_schedule_save(cx);
+            if let Err(error) = self.settle_active_document(cx) {
                 return DocumentResponse::error(
                     "workspace_error",
                     format!("could not settle the pending editor save: {error}"),

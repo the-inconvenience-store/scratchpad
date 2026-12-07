@@ -183,6 +183,9 @@ fn run_app() -> Result<()> {
                                 ),
                             }
                         }
+                        DocumentCommand::Tab(command) => document_view
+                            .update_in(cx, |this, window, cx| this.execute_document_tab(command, window, cx))
+                            .unwrap_or_else(|_| workspace::DocumentResponse::error("busy", "Scratchpad is closing; retry the tab command")),
                         DocumentCommand::TextBlock(command) => {
                             let mut pending = Some(command);
                             let live = document_view.update_in(cx, |this, window, cx| {

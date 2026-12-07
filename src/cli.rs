@@ -18,7 +18,7 @@ use crate::{
     language::{detect_syntax, syntax_for_path},
     workspace::{
         DocumentCommand, DocumentQuery, DocumentResponse, DocumentResult, DocumentSummary,
-        DocumentWrite, TEXT_LIMIT, TextBlockCommand, Workspace,
+        DocumentTab, DocumentWrite, TEXT_LIMIT, TabAction, TextBlockCommand, Workspace,
     },
 };
 
@@ -45,6 +45,7 @@ Usage: sp
        sp doc list [--json]
        sp doc get <id> [--json]
        sp doc create --idempotency-key <key> [--title <title>] [--json]
+       sp doc --help
        sp block --help
 
 With no arguments, open Scratchpad. With files, import them into the active document.
@@ -116,13 +117,25 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
 }
 
 fn run_documents(args: &[OsString]) -> Result<ExitCode> {
-    const USAGE: &str = "Usage: sp doc list [--json]\n       sp doc get <id> [--json]\n       sp doc create --idempotency-key <key> [--title <title>] [--json]\n\nCreate a closed document. Repeat an identical request with the same key to recover its receipt.\nFor a title that looks like a flag, use --title=<title>.";
+    const USAGE: &str = "\
+Usage: sp doc list [--json]
+       sp doc get <id> [--json]
+       sp doc create --idempotency-key <key> [--title <title>] [--json]
+       sp doc rename <id> --title <title> [--json]
+       sp doc open <id> [--json]
+       sp doc close <id> [--json]
+
+Create leaves the document closed; repeat the same key to recover its receipt.
+Open selects the document tab. Close keeps the document and all its Blocks.
+For a title that looks like an option, use --title=<title>.
+
+Example: sp doc open doc_2 --json";
     let json = args.last().is_some_and(|arg| arg == "--json");
     let unparsed = args;
     let args = if json { &args[..args.len() - 1] } else { args };
     if matches!(args, [arg] if arg == "--help" || arg == "-h")
         || matches!(args, [command, option]
-            if (command == "list" || command == "get" || command == "create") && (option == "--help" || option == "-h"))
+            if matches!(command.to_str(), Some("list" | "get" | "create" | "rename" | "open" | "close")) && (option == "--help" || option == "-h"))
     {
         writeln!(io::stdout().lock(), "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
@@ -141,12 +154,29 @@ fn run_documents(args: &[OsString]) -> Result<ExitCode> {
                 [command, id] if command == "get" => id
                     .to_str()
                     .map(|id| DocumentCommand::Read(DocumentQuery::Get { id: id.to_owned() })),
+                [command, id] if command == "open" => tab_command(id, TabAction::Open),
+                [command, id] if command == "close" => tab_command(id, TabAction::Close),
+                [command, id, flag, title] if command == "rename" && flag == "--title" => title
+                    .to_str()
+                    .filter(|title| !title.starts_with("--"))
+                    .and_then(|title| tab_command(id, TabAction::Rename(title.to_owned()))),
+                [command, id, option] if command == "rename" => option
+                    .to_str()
+                    .and_then(|option| option.strip_prefix("--title="))
+                    .and_then(|title| tab_command(id, TabAction::Rename(title.to_owned()))),
                 _ => None,
             },
             json,
         )
     };
     output_response(execute_command(command, USAGE), json)
+}
+
+fn tab_command(id: &OsString, action: TabAction) -> Option<DocumentCommand> {
+    Some(DocumentCommand::Tab(DocumentTab {
+        id: id.to_str()?.to_owned(),
+        action,
+    }))
 }
 
 fn execute_command(command: Option<DocumentCommand>, usage: &str) -> DocumentResponse {

@@ -326,3 +326,69 @@ fn text_block_stdin_is_lossless_and_scoped_to_the_closed_document() -> anyhow::R
     assert_eq!(update(revision, "first-update")?.stdout, committed.stdout);
     Ok(())
 }
+
+#[test]
+fn tab_lifecycle_keeps_identity_and_text_across_independent_invocations() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let run = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        anyhow::ensure!(output.status.success(), "{:?}", output.stderr);
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let saved_document = run(&["doc", "create", "--idempotency-key", "tab-fixture"])?;
+    let id = saved_document["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+    let path = home.path().join("body.txt");
+    let text = "café\nwrapped\n";
+    std::fs::write(&path, text)?;
+    let receipt = run(&[
+        "block",
+        "create",
+        "--doc",
+        id,
+        "--idempotency-key",
+        "tab-fixture-block",
+        "--file",
+        path.to_str()
+            .ok_or_else(|| anyhow::anyhow!("input path was not UTF-8"))?,
+    ])?;
+    let block = receipt["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing Block ID"))?;
+    let initial = run(&["block", "get", "--doc", id, block])?;
+    let opened = run(&["doc", "open", id])?;
+    assert_eq!(opened["document"]["active"], true);
+    let renamed = run(&["doc", "rename", id, "--title", "  Workbench "])?;
+    assert_eq!(renamed["document"]["id"], id);
+    assert_eq!(renamed["document"]["title"], "Workbench");
+    let closed = run(&["doc", "close", id])?;
+    assert_eq!(closed["document"]["open"], false);
+    assert_eq!(run(&["doc", "get", "doc_1"])?["document"]["active"], true);
+    assert_eq!(run(&["doc", "close", id])?, closed);
+    let reopened = run(&["doc", "open", id])?;
+    assert_eq!(reopened["document"]["active"], true);
+    assert_eq!(reopened["document"]["title"], "Workbench");
+    assert_eq!(run(&["block", "get", "--doc", id, block])?, initial);
+
+    run(&["doc", "close", "doc_1"])?;
+    run(&["doc", "close", id])?;
+    let after_last_close = run(&["doc", "list"])?;
+    run(&["doc", "close", id])?;
+    assert_eq!(run(&["doc", "list"])?, after_last_close);
+    assert_eq!(
+        after_last_close["documents"].as_array().map(|documents| {
+            documents
+                .iter()
+                .filter(|document| document["open"] == true && document["active"] == true)
+                .count()
+        }),
+        Some(1),
+    );
+    Ok(())
+}
