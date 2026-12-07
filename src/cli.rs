@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, ErrorKind, Read as _, Write},
+    io::{self, ErrorKind, Read, Write},
     os::unix::{ffi::OsStringExt as _, fs::PermissionsExt as _},
     path::{Path, PathBuf},
     process::Command,
@@ -24,6 +24,7 @@ use crate::{
     preferences_cli::PreferenceRequest,
     search_cli::parse_search,
     theme_preferences::ThemeRequest,
+    whiteboard_apply::{ApplyCommand, ApplyRequest, MAX_PATCH_BYTES},
     whiteboard_cli::{WhiteboardRequest, parse_inspection, parse_region},
     whiteboard_digest::DigestBuffer,
     whiteboard_watch::{BoardChange, WatchRequest},
@@ -600,10 +601,16 @@ fn run_whiteboards(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> 
     {
         return run_whiteboard_render(rest, help);
     }
+    if let [command, rest @ ..] = args
+        && command == "apply"
+    {
+        return run_whiteboard_apply(rest, help);
+    }
     const USAGE: &str = "\
 Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --element <id> [--session <token>] [--json]
+       sp whiteboard apply --help
        sp whiteboard render --help
        sp whiteboard watch --help
        sp whiteboard session --help
@@ -631,6 +638,95 @@ Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
         _ => parse_inspection(args).map(DocumentCommand::Whiteboard),
     };
     output_response(execute_command(command, USAGE), json)
+}
+
+fn run_whiteboard_apply(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp whiteboard apply --doc <id> <board> --if-revision <revision> --file <patch> --dry-run [--json]
+       sp whiteboard apply --doc <id> <board> --if-revision <revision> --file <patch> --idempotency-key <key> [--json]
+
+Preview or atomically apply up to 128 versioned operations without changing focus. Use - for stdin.
+Preview changes no elements or IDs; its references are provisional. For the schema, run sp docs whiteboard apply --schema.
+Read the current revision with sp whiteboard overview. If the outcome is unknown, retry the same file, revision and key.
+
+Example: sp whiteboard apply --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --dry-run --json";
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        writeln!(help, "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    let response = match parse_whiteboard_apply(args) {
+        Ok(Some(command)) => execute_command(
+            Some(DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(
+                command,
+            ))),
+            USAGE,
+        ),
+        Ok(None) => DocumentResponse::error("invalid_input", USAGE),
+        Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
+    };
+    output_response(response, json)
+}
+
+fn parse_whiteboard_apply(args: &[OsString]) -> Result<Option<ApplyRequest>> {
+    let [flag, document, board, options @ ..] = args else {
+        return Ok(None);
+    };
+    let Some((document, board)) = document.to_str().zip(board.to_str()) else {
+        return Ok(None);
+    };
+    if flag != "--doc" {
+        return Ok(None);
+    }
+    let mut revision = None;
+    let mut file = None;
+    let mut key = None;
+    let mut dry_run = false;
+    let mut options = options.iter();
+    while let Some(flag) = options.next() {
+        match flag.to_str() {
+            Some("--if-revision") if revision.is_none() => {
+                revision = options.next().and_then(|value| value.to_str())
+            }
+            Some("--file") if file.is_none() => file = options.next(),
+            Some("--idempotency-key") if key.is_none() && !dry_run => {
+                key = options.next().and_then(|value| value.to_str())
+            }
+            Some("--dry-run") if !dry_run && key.is_none() => dry_run = true,
+            _ => return Ok(None),
+        }
+    }
+    let (Some(revision), Some(file)) = (revision, file) else {
+        return Ok(None);
+    };
+    if !dry_run && key.is_none() {
+        return Ok(None);
+    }
+    fn patch_bytes(reader: impl Read) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_PATCH_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= MAX_PATCH_BYTES,
+            "Whiteboard patches cannot exceed 256 KiB"
+        );
+        Ok(bytes)
+    }
+    let bytes = if file == "-" {
+        patch_bytes(io::stdin().lock())?
+    } else {
+        patch_bytes(fs::File::open(file).context("could not open the Whiteboard patch file")?)?
+    };
+    let patch = serde_json::from_slice(&bytes).context("invalid Whiteboard patch JSON")?;
+    Ok(Some(ApplyRequest {
+        document: document.to_owned(),
+        board: board.to_owned(),
+        revision: revision.to_owned(),
+        patch,
+        key: key.map(str::to_owned),
+    }))
 }
 
 fn run_whiteboard_render(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
@@ -1211,6 +1307,10 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
                 writeln!(stdout)?;
             }
             DocumentResult::Watch { .. } => bail!("Whiteboard watch requires --ndjson"),
+            DocumentResult::AppliedWhiteboard(reply) => {
+                serde_json::to_writer_pretty(&mut stdout, &reply.apply)?;
+                writeln!(stdout)?;
+            }
             DocumentResult::SpellingInput { .. } | DocumentResult::WhiteboardRenderReady { .. } => {
                 bail!("unexpected internal input")
             }

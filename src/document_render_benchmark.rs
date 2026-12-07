@@ -24,6 +24,7 @@ mod spellcheck;
 mod store;
 mod theme_preferences;
 mod whiteboard;
+mod whiteboard_apply;
 mod whiteboard_cli;
 mod whiteboard_digest;
 mod whiteboard_render;

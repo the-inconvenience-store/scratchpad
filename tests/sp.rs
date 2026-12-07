@@ -714,6 +714,167 @@ fn whiteboard_render_captures_known_world_coordinates_and_refuses_stale_output()
 }
 
 #[test]
+fn whiteboard_apply_previews_atomically_and_persists_native_anchor_ids() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .output()
+    };
+    let json = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+        let output = sp(args)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let index = json(&["docs", "whiteboard", "--json"])?;
+    assert!(index["commands"].as_array().is_some_and(|commands| {
+        commands
+            .iter()
+            .any(|entry| entry["path"] == "whiteboard apply")
+    }));
+    let document = json(&[
+        "doc",
+        "create",
+        "--idempotency-key",
+        "atomic-diagram",
+        "--json",
+    ])?;
+    let doc = document["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("document ID is missing"))?;
+    let created = json(&[
+        "block",
+        "create",
+        "--kind",
+        "whiteboard",
+        "--doc",
+        doc,
+        "--idempotency-key",
+        "atomic-board",
+        "--json",
+    ])?;
+    let board = created["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Whiteboard ID is missing"))?;
+    let overview = || json(&["whiteboard", "overview", "--doc", doc, board, "--json"]);
+    let before = overview()?;
+    let revision = before["whiteboard"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Whiteboard revision is missing"))?;
+    let patch = home.path().join("diagram.json");
+    let file = patch
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("fixture path must be UTF-8"))?;
+    let mut data = serde_json::json!({"version": 1, "ops": [
+        {"op": "create", "ref": "source", "element": {"kind": "rect", "bounds": {"x": 20, "y": 20, "width": 100, "height": 55}, "label": "Source"}},
+        {"op": "create", "ref": "sink", "element": {"kind": "rect", "bounds": {"x": 240, "y": 30, "width": 100, "height": 55}, "label": "Sink"}},
+        {"op": "connect", "from": {"ref": "source", "side": "right"}, "to": {"ref": "sink", "side": "left"}}
+    ]});
+    std::fs::write(&patch, data.to_string())?;
+    let prefix = [
+        "whiteboard",
+        "apply",
+        "--doc",
+        doc,
+        board,
+        "--if-revision",
+        revision,
+        "--file",
+        file,
+    ];
+    let run = |options: &[&str]| -> anyhow::Result<serde_json::Value> {
+        json(&[prefix.as_slice(), options, &["--json"]].concat())
+    };
+    assert_eq!(run(&["--dry-run"])?["apply"]["dry_run"], true);
+    assert_eq!(overview()?, before);
+    data["ops"][2]["to"]["ref"] = "absent".into();
+    std::fs::write(&patch, data.to_string())?;
+    let options = ["--idempotency-key", "connected-diagram"];
+    let invalid = sp(&[prefix.as_slice(), options.as_slice(), &["--json"]].concat())?;
+    assert!(!invalid.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&invalid.stderr)?["error"]["code"],
+        "invalid_input"
+    );
+    assert_eq!(overview()?, before);
+    data["ops"][2]["to"]["ref"] = "sink".into();
+    std::fs::write(&patch, data.to_string())?;
+    let receipt = run(&options)?;
+    assert_eq!(receipt["apply"]["dry_run"], false);
+    assert_eq!(receipt, run(&options)?);
+    assert_eq!(overview()?["whiteboard"]["count"], 3);
+    let drawing = json(&[
+        "whiteboard",
+        "inspect",
+        "--doc",
+        doc,
+        board,
+        "--bounds",
+        "0,0,500,300",
+        "--json",
+    ])?;
+    let elements = drawing["whiteboard"]["elements"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected drawn elements"))?;
+    let source = elements
+        .iter()
+        .find(|element| element["label"] == "Source")
+        .ok_or_else(|| anyhow::anyhow!("missing Source"))?;
+    let sink = elements
+        .iter()
+        .find(|element| element["label"] == "Sink")
+        .ok_or_else(|| anyhow::anyhow!("missing Sink"))?;
+    let arrow = elements
+        .iter()
+        .find(|element| element["kind"] == "arrow")
+        .ok_or_else(|| anyhow::anyhow!("missing native arrow"))?;
+    assert_eq!(arrow["start_anchor"]["element"], source["id"]);
+    assert_eq!(arrow["end_anchor"]["element"], sink["id"]);
+    let applied_revision = receipt["apply"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing applied revision"))?;
+    let current = overview()?;
+    for invalid_ops in [
+        serde_json::json!([{"op":"delete", "id": source["id"]}]),
+        serde_json::json!([{"op":"update", "id": source["id"], "changes": {
+            "label":{"set":"é"}, "styles":[{"start":1,"end":2,"style":{"bold":true}}]
+        }}]),
+    ] {
+        std::fs::write(
+            &patch,
+            serde_json::json!({"version":1,"ops":invalid_ops}).to_string(),
+        )?;
+        let rejected = sp(&[
+            "whiteboard",
+            "apply",
+            "--doc",
+            doc,
+            board,
+            "--if-revision",
+            applied_revision,
+            "--file",
+            file,
+            "--idempotency-key",
+            "rejected-edge",
+            "--json",
+        ])?;
+        assert!(!rejected.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rejected.stderr)?["error"]["code"],
+            "invalid_input"
+        );
+        assert_eq!(overview()?, current);
+    }
+    Ok(())
+}
+
+#[test]
 fn closed_whiteboard_inspection_scopes_pages_and_stable_ids() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let run = |args: &[&str]| -> anyhow::Result<serde_json::Value> {

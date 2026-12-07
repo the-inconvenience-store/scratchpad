@@ -351,11 +351,7 @@ pub(crate) fn connector_world_pos_in(
     elements
         .iter()
         .find(|element| element.id == anchor.element_id)
-        .and_then(|element| {
-            connector_points(&element.kind)
-                .get(anchor.connector)
-                .copied()
-        })
+        .and_then(|element| element.connector_position(anchor.connector))
 }
 
 /// Whether `(wx, wy)` falls within an element's bounds, padded by `pad` (world).

@@ -37,6 +37,7 @@ use crate::{
     },
     language::{PLAIN_TEXT_ID, detect_syntax},
     model::{Block, BlockKind, BlockLayout},
+    whiteboard_apply::{ApplyRequest, PublishedBoard},
     workspace::DocumentResponse,
 };
 
@@ -694,6 +695,43 @@ impl Scratchpad {
                         .as_ref()
                         .is_some_and(|board| board.entity_id() == active.entity_id())
             })
+    }
+
+    pub(crate) fn execute_whiteboard_apply(
+        &mut self,
+        command: ApplyRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
+        let request = match command.prepare() {
+            Ok(request) => request,
+            Err(message) => return DocumentResponse::error("invalid_input", message),
+        };
+        match self.store.whiteboard_apply_receipt(&request) {
+            Ok(Some(receipt)) => return receipt,
+            Ok(None) => {}
+            Err(error) => return DocumentResponse::error("workspace_error", format!("{error:#}")),
+        }
+        if let Some(error) =
+            self.settle_content_read(|active| active == request.document, window, cx)
+        {
+            return error;
+        }
+        match self.store.apply_whiteboard(request) {
+            Ok((response, Some(PublishedBoard { row, scene, body }))) => {
+                if let Some(index) = self.blocks.iter().position(|block| block.id == Some(row)) {
+                    self.blocks[index].body = body;
+                    if let Some(board) = &self.whiteboards[index] {
+                        board.update(cx, |board, cx| board.publish_external_scene(scene, cx));
+                    }
+                    self.refresh_whiteboard_thumbnails(cx);
+                    cx.notify();
+                }
+                response
+            }
+            Ok((response, None)) => response,
+            Err(error) => DocumentResponse::error("workspace_error", format!("{error:#}")),
+        }
     }
 
     pub(crate) fn settle_content_read(

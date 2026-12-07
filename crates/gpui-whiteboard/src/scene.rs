@@ -58,6 +58,31 @@ impl Element {
     pub fn world_bounds(&self) -> (f32, f32, f32, f32) {
         bbox(&self.kind)
     }
+
+    /// World position of a native connector on this element, including its rotation.
+    pub fn connector_position(&self, connector: usize) -> Option<[f32; 2]> {
+        crate::geometry::connector_points(&self.kind)
+            .get(connector)
+            .copied()
+    }
+
+    pub(crate) fn content_eq(&self, other: &Self) -> bool {
+        let (ElementKind::Text(left), ElementKind::Text(right)) = (&self.kind, &other.kind) else {
+            return self == other;
+        };
+        left.x == right.x
+            && left.y == right.y
+            && left.content == right.content
+            && left.rotation == right.rotation
+            && left.size == right.size
+            && self.id == other.id
+            && self.stroke == other.stroke
+            && self.fill == other.fill
+            && self.label == other.label
+            && self.label_color == other.label_color
+            && self.styles == other.styles
+            && self.mindmap == other.mindmap
+    }
 }
 
 /// One board element: a stable id plus its geometry/kind.

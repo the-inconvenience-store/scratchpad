@@ -32,6 +32,7 @@ use crate::{
         TextBlockError, TextBlockUpdate,
     },
     theme_preferences::{ThemeReport, ThemeRequest},
+    whiteboard_apply::{ApplyCommand, ApplyReply},
     whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
     whiteboard_render::{WhiteboardRenderReady, WhiteboardRenderReport},
     whiteboard_watch::{WatchBatch, WatchRequest},
@@ -368,6 +369,7 @@ pub(crate) enum DocumentCommand {
     TextBlock(TextBlockCommand),
     Tab(DocumentTab),
     Whiteboard(WhiteboardRequest),
+    Apply(ApplyCommand),
     Search(SearchRequest),
     Diagnostics(DiagnosticsRequest),
     Deletion(DocumentDeletion),
@@ -634,6 +636,7 @@ pub(crate) enum DocumentResult {
         matches: Vec<SearchHit>,
         truncated: bool,
     },
+    AppliedWhiteboard(ApplyReply),
     Diagnostics {
         diagnostics: DiagnosticsReport,
     },
@@ -973,6 +976,15 @@ impl Workspace {
                     DocumentCommand::TextBlock(command) => command.execute_stored(&store),
                     DocumentCommand::Tab(command) => command.execute_stored(&store),
                     DocumentCommand::Whiteboard(command) => command.execute(&store),
+                    DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(command)) => {
+                        match command.prepare() {
+                            Ok(request) => store
+                                .apply_whiteboard(request)
+                                .map(|(response, _)| response)
+                                .map_err(Into::into),
+                            Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
+                        }
+                    }
                     DocumentCommand::Search(command) => command.execute(&store, None),
                     DocumentCommand::Diagnostics(command) => {
                         command.execute(&store, Arc::default())

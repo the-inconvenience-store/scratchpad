@@ -2983,6 +2983,162 @@ impl WhiteboardView {
         }
     }
 
+    /// Publish an already persisted scene without emitting another change event.
+    /// Older snapshots retain the external change until they overlap its edits.
+    pub fn publish_external_scene(&mut self, mut scene: Scene, cx: &mut Context<Self>) {
+        let old = self
+            .scene
+            .elements
+            .iter()
+            .map(|element| (element.id, element))
+            .collect::<HashMap<_, _>>();
+        let new = scene
+            .elements
+            .iter()
+            .map(|element| (element.id, element))
+            .collect::<HashMap<_, _>>();
+        let changed: HashSet<_> = old
+            .iter()
+            .filter_map(|(&id, element)| {
+                new.get(&id)
+                    .is_none_or(|updated| !element.content_eq(updated))
+                    .then_some(id)
+            })
+            .collect();
+        let old_order = self
+            .scene
+            .elements
+            .iter()
+            .map(|element| element.id)
+            .filter(|id| new.contains_key(id));
+        let order_changed = old_order.ne(scene
+            .elements
+            .iter()
+            .map(|element| element.id)
+            .filter(|id| old.contains_key(id)));
+        let ranks = order_changed.then(|| {
+            scene
+                .elements
+                .iter()
+                .enumerate()
+                .map(|(rank, element)| (element.id, rank))
+                .collect::<HashMap<_, _>>()
+        });
+        let added: Vec<_> = scene
+            .elements
+            .iter()
+            .filter(|element| !old.contains_key(&element.id))
+            .collect();
+        for stack in [&mut self.history, &mut self.redo] {
+            let mut retain_from = 0;
+            for (index, snapshot) in stack.iter_mut().enumerate().rev() {
+                let matching = snapshot
+                    .elements
+                    .iter()
+                    .filter(|element| changed.contains(&element.id))
+                    .filter(|element| {
+                        old.get(&element.id)
+                            .is_some_and(|previous| element.content_eq(previous))
+                    })
+                    .count();
+                if matching != changed.len() {
+                    retain_from = index + 1;
+                    break;
+                }
+                snapshot.elements.retain_mut(|element| {
+                    if !changed.contains(&element.id) {
+                        return true;
+                    }
+                    let Some(&updated) = new.get(&element.id) else {
+                        return false;
+                    };
+                    element.clone_from(updated);
+                    true
+                });
+                snapshot
+                    .elements
+                    .extend(added.iter().map(|&element| element.clone()));
+                if let Some(ranks) = &ranks {
+                    // Preserve slots occupied by unrelated elements already deleted in the live
+                    // scene. Reorder only the records that still participate in the current board.
+                    let targets = snapshot
+                        .elements
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, element)| {
+                            ranks.contains_key(&element.id).then_some(index)
+                        })
+                        .collect::<Vec<_>>();
+                    let mut ordered = targets
+                        .iter()
+                        .map(|&index| snapshot.elements[index].clone())
+                        .collect::<Vec<_>>();
+                    ordered.sort_unstable_by_key(|element| ranks.get(&element.id).copied());
+                    for (target, element) in targets.into_iter().zip(ordered) {
+                        snapshot.elements[target] = element;
+                    }
+                }
+                let updates: Option<Vec<_>> = snapshot
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, element)| {
+                        let (ElementKind::Line(segment) | ElementKind::Arrow(segment)) =
+                            element.kind
+                        else {
+                            return None;
+                        };
+                        let anchors = [segment.start_anchor, segment.end_anchor];
+                        let published = !old.contains_key(&element.id)
+                            && new.contains_key(&element.id)
+                            || changed.contains(&element.id);
+                        let removed_anchor = anchors.iter().flatten().any(|anchor| {
+                            old.contains_key(&anchor.element_id)
+                                && !new.contains_key(&anchor.element_id)
+                        });
+                        if !published && !removed_anchor {
+                            return None;
+                        }
+                        let mut segment = segment;
+                        for (anchor, end) in anchors.into_iter().zip([
+                            (&mut segment.x1, &mut segment.y1),
+                            (&mut segment.x2, &mut segment.y2),
+                        ]) {
+                            if let Some(anchor) = anchor {
+                                let Some([x, y]) =
+                                    connector_world_pos_in(&snapshot.elements, anchor)
+                                else {
+                                    return Some(None);
+                                };
+                                (*end.0, *end.1) = (x, y);
+                            }
+                        }
+                        Some(Some((index, segment)))
+                    })
+                    .collect();
+                let Some(updates) = updates else {
+                    retain_from = index + 1;
+                    break;
+                };
+                for (index, segment) in updates {
+                    if let ElementKind::Line(current) | ElementKind::Arrow(current) =
+                        &mut snapshot.elements[index].kind
+                    {
+                        *current = segment;
+                    }
+                }
+                snapshot.next_element_id = scene.next_element_id;
+            }
+            stack.drain(..retain_from);
+        }
+        self.selected.retain(|id| new.contains_key(id));
+        scene.camera = self.scene.camera;
+        self.next_id = self.next_id.max(scene.next_element_id);
+        self.scene = scene;
+        self.geometry_changed();
+        cx.notify();
+    }
+
     /// Delete the selected elements.
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.is_empty() {

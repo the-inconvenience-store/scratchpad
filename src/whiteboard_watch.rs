@@ -34,7 +34,7 @@ const RETAINED_CHANGES: usize = 2048;
 const PAGE: usize = 32;
 const AFFECTED_LIMIT: usize = 64;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct AffectedElement {
     pub(crate) element: String,
     pub(crate) before: Option<[f32; 4]>,
@@ -45,7 +45,7 @@ pub(crate) struct AffectedElement {
     after_edges: Option<(f32, f32, f32, f32)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct Affected {
     pub(crate) elements: Vec<AffectedElement>,
     pub(crate) truncated: bool,
@@ -277,28 +277,34 @@ impl Affected {
     }
 }
 
-pub(crate) fn record_human_changes(
+pub(crate) fn record_changes(
     transaction: &Transaction<'_>,
-    changes: Vec<(i64, Affected)>,
-) -> Result<(), StoreError> {
+    changes: &[(i64, Affected)],
+    origin: &'static str,
+) -> Result<Option<i64>, StoreError> {
     if changes.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut append = transaction.prepare(
         "INSERT INTO whiteboard_change_log (board, document, revision, origin, affected_json)
-         SELECT bi.public_id, di.id, v.revision, 'human', json_set(?2, '$.committed_at_ms', ?3)
+         SELECT bi.public_id, di.id, v.revision, ?4, json_set(?2, '$.committed_at_ms', ?3)
          FROM blocks b JOIN block_identities bi ON bi.block_id = b.id
          JOIN document_identities di ON di.document_id = b.document_id
          JOIN document_content_versions v ON v.document_id = b.document_id
          WHERE b.id = ?1 AND b.kind = 'whiteboard'",
     )?;
     let committed_at_ms = chrono::Utc::now().timestamp_millis();
+    let mut last = None;
     for (block_row, affected) in changes {
-        append.execute(params![
+        if append.execute(params![
             block_row,
-            serde_json::to_string(&affected)?,
-            committed_at_ms
-        ])?;
+            serde_json::to_string(affected)?,
+            committed_at_ms,
+            origin
+        ])? != 0
+        {
+            last = Some(transaction.last_insert_rowid());
+        }
     }
     let cutoff: Option<i64> = transaction
         .query_row(
@@ -317,7 +323,7 @@ pub(crate) fn record_human_changes(
             [cutoff],
         )?;
     }
-    Ok(())
+    Ok(last)
 }
 
 fn parse_cursor(value: &str, board: i64) -> Option<i64> {
@@ -328,6 +334,10 @@ fn parse_cursor(value: &str, board: i64) -> Option<i64> {
 
 pub(crate) fn cursor(board: i64, sequence: i64) -> String {
     format!("watch_{board}_{sequence}")
+}
+
+pub(crate) fn change_id(sequence: i64) -> String {
+    format!("chg_{sequence}")
 }
 
 pub(crate) fn latest_sequence(connection: &Connection) -> Result<i64, StoreError> {
@@ -390,7 +400,7 @@ pub(crate) fn read(
             let sequence: i64 = row.get(0)?;
             changes.push(BoardChange {
                 cursor: cursor(board, sequence),
-                change_id: format!("chg_{sequence}"),
+                change_id: change_id(sequence),
                 document: format!("doc_{document}"),
                 board: format!("blk_{board}"),
                 revision: format_revision(document, row.get(1)?),

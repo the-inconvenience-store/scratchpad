@@ -21,7 +21,9 @@ use crate::{
     documents::Document,
     model::{Block, BlockKind},
     search_cli::{SearchHit, SearchOverlay},
+    whiteboard_apply::{ApplyReply, ApplyReport, GuardedApply, PublishedBoard},
     whiteboard_watch::{self, Affected, WatchBatch, WatchError},
+    workspace::{DocumentResponse, DocumentResult, format_revision},
 };
 
 const DATABASE_FILENAME: &str = "blocks.sqlite3";
@@ -163,6 +165,31 @@ impl WhiteboardElementCache {
             self.blocks.clear();
             self.document_id = Some(document_id);
         }
+    }
+}
+
+fn whiteboard_batch_receipt(
+    connection: &Connection,
+    request: &GuardedApply<'_>,
+) -> Result<Option<DocumentResponse>, StoreError> {
+    let Some(key) = request.key else {
+        return Ok(None);
+    };
+    let existing = connection.query_row(
+        "SELECT document_id = ?2 AND board_id = ?3 AND expected_revision = ?4 AND digest = ?5, response_json
+         FROM whiteboard_batch_receipts WHERE request_key = ?1",
+        params![key, request.document, request.board, request.revision, &request.digest[..]],
+        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
+    ).optional()?;
+    match existing {
+        Some((true, receipt)) => Ok(Some(DocumentResponse::new(
+            DocumentResult::AppliedWhiteboard(serde_json::from_str(&receipt)?),
+        ))),
+        Some((false, _)) => Ok(Some(DocumentResponse::error(
+            "idempotency_mismatch",
+            "the idempotency key belongs to a different Whiteboard batch",
+        ))),
+        None => Ok(None),
     }
 }
 
@@ -372,6 +399,14 @@ impl Store {
                 expected_revision INTEGER NOT NULL,
                 body_digest BLOB NOT NULL,
                 committed_revision INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS whiteboard_batch_receipts (
+                request_key TEXT PRIMARY KEY NOT NULL,
+                document_id INTEGER NOT NULL,
+                board_id INTEGER NOT NULL,
+                expected_revision INTEGER NOT NULL,
+                digest BLOB NOT NULL,
+                response_json TEXT NOT NULL
             );
             ",
         )?;
@@ -640,6 +675,159 @@ impl Store {
             scene,
             watch_cursor,
         }))
+    }
+
+    pub(crate) fn whiteboard_apply_receipt(
+        &self,
+        request: &GuardedApply<'_>,
+    ) -> Result<Option<DocumentResponse>, StoreError> {
+        whiteboard_batch_receipt(&self.connect_read_only()?, request)
+    }
+
+    pub(crate) fn apply_whiteboard(
+        &self,
+        request: GuardedApply<'_>,
+    ) -> Result<(DocumentResponse, Option<PublishedBoard>), StoreError> {
+        let preview = request.key.is_none();
+        // Join an already-running GUI save before reading or invalidating its cache.
+        let mut cache = (!preview).then(|| {
+            self.whiteboard_elements
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        let mut connection = if preview {
+            self.connect_read_only()?
+        } else {
+            self.connect()?
+        };
+        let transaction = connection.transaction_with_behavior(if preview {
+            TransactionBehavior::Deferred
+        } else {
+            TransactionBehavior::Immediate
+        })?;
+        if let Some(response) = whiteboard_batch_receipt(&transaction, &request)? {
+            return Ok((response, None));
+        }
+        let target = transaction
+            .query_row(
+                "SELECT b.id, b.document_id, b.body, v.revision FROM blocks b
+             JOIN block_identities bi ON bi.block_id = b.id
+             JOIN document_identities di ON di.document_id = b.document_id
+             JOIN document_content_versions v ON v.document_id = b.document_id
+             WHERE di.id = ?1 AND bi.public_id = ?2 AND b.kind = 'whiteboard'",
+                params![request.document, request.board],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((row, document_row, metadata, mut revision)) = target else {
+            return Ok((
+                DocumentResponse::error("not_found", "Whiteboard not found in this document"),
+                None,
+            ));
+        };
+        if revision != request.revision {
+            return Ok((
+                DocumentResponse::revision_conflict(
+                    format!("doc_{}", request.document),
+                    format!("blk_{}", request.board),
+                    format_revision(request.document, revision),
+                    "document changed; read the current Whiteboard with sp whiteboard overview",
+                ),
+                None,
+            ));
+        }
+        let mut scene: Scene = serde_json::from_str(&metadata)?;
+        let stored = read_scene_elements(&transaction, row, Arc::new)?;
+        let before = if stored.is_empty() {
+            std::mem::take(&mut scene.elements)
+                .into_iter()
+                .map(Arc::new)
+                .collect::<Vec<_>>()
+        } else {
+            stored
+        };
+        scene.elements = before
+            .iter()
+            .map(|element| element.as_ref().clone())
+            .collect();
+        let references = match request.patch.apply(&mut scene) {
+            Ok(references) => references,
+            Err(message) => return Ok((DocumentResponse::error("invalid_input", message), None)),
+        };
+        let after = scene
+            .elements
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect::<Vec<_>>();
+        let mut affected = Affected::between(&before, &after);
+        let mut change_id = None;
+        let mut publish = None;
+        if !preview && let Some(delta) = affected.take() {
+            let elements = std::mem::take(&mut scene.elements);
+            let metadata = serde_json::to_string(&scene)?;
+            scene.elements = elements;
+            transaction.execute(
+                "UPDATE blocks SET body = ?2, updated_at = unixepoch() WHERE id = ?1",
+                params![row, metadata],
+            )?;
+            // Reuse the exact GUI persistence path for element records.
+            sync_whiteboard_elements(&transaction, row, Some(&scene), None)?;
+            transaction.execute(
+                "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
+                [document_row],
+            )?;
+            revision = transaction.query_row(
+                "SELECT revision FROM document_content_versions WHERE document_id = ?1",
+                [document_row],
+                |row| row.get(0),
+            )?;
+            let change = (row, delta);
+            change_id = whiteboard_watch::record_changes(
+                &transaction,
+                std::slice::from_ref(&change),
+                "agent",
+            )?
+            .map(whiteboard_watch::change_id);
+            let body = serde_json::to_string(&scene)?;
+            publish = Some(PublishedBoard { row, scene, body });
+            affected = Some(change.1);
+        }
+        let report = ApplyReply {
+            apply: ApplyReport {
+                document: format!("doc_{}", request.document),
+                board: format!("blk_{}", request.board),
+                revision: format_revision(request.document, revision),
+                dry_run: preview,
+                change_id,
+                references,
+                affected: affected.unwrap_or_default(),
+            },
+        };
+        if let Some(key) = request.key {
+            transaction.execute(
+                "INSERT INTO whiteboard_batch_receipts (request_key, document_id, board_id, expected_revision, digest, response_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![key, request.document, request.board, request.revision, &request.digest[..], serde_json::to_string(&report)?],
+            )?;
+        }
+        transaction.commit()?;
+        if publish.is_some()
+            && let Some(cache) = cache.as_mut()
+        {
+            cache.blocks.remove(&row);
+        }
+        Ok((
+            DocumentResponse::new(DocumentResult::AppliedWhiteboard(report)),
+            publish,
+        ))
     }
 
     pub(crate) fn create_closed_block(
@@ -927,7 +1115,11 @@ impl Store {
             "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
             [document_id],
         )?;
-        whiteboard_watch::record_human_changes(&transaction, pending_whiteboard_elements.changed)?;
+        whiteboard_watch::record_changes(
+            &transaction,
+            &pending_whiteboard_elements.changed,
+            "human",
+        )?;
 
         transaction.commit()?;
         for (block_id, elements) in pending_whiteboard_elements.cache {
