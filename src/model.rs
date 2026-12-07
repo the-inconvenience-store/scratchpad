@@ -3,6 +3,10 @@ use std::ops::Range;
 const BLOCK_MARKER: char = '\u{2063}';
 const BLOCK_SEPARATOR: &str = "\n\u{2063}";
 
+pub(crate) fn contains_block_marker(text: &str) -> bool {
+    text.contains(BLOCK_MARKER)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub id: Option<i64>,

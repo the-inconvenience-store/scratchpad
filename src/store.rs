@@ -3,7 +3,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -32,7 +35,17 @@ pub enum StoreError {
     WhiteboardScene(#[from] serde_json::Error),
     #[error("the idempotency key was already used with a different document title")]
     IdempotencyMismatch,
+    #[error("a newer GUI snapshot superseded this save")]
+    SupersededSave,
 }
+
+pub(crate) enum TextBlockError {
+    NotFound,
+    OpenDocument,
+    IdempotencyMismatch,
+}
+
+pub(crate) type TextBlockResult<T> = Result<Result<T, TextBlockError>, StoreError>;
 
 pub(crate) enum DocumentCreation {
     New(Document),
@@ -43,6 +56,7 @@ pub(crate) enum DocumentCreation {
 pub struct Store {
     path: PathBuf,
     whiteboard_elements: Arc<Mutex<WhiteboardElementCache>>,
+    save_sequence: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +100,7 @@ impl Store {
         let store = Self {
             path: path.into(),
             whiteboard_elements: Arc::new(Mutex::new(WhiteboardElementCache::default())),
+            save_sequence: Arc::new(AtomicU64::new(0)),
         };
         let connection = store.connect()?;
         migrate_legacy_block_table(&connection)?;
@@ -166,6 +181,23 @@ impl Store {
             DROP INDEX IF EXISTS blocks_position;
             CREATE UNIQUE INDEX IF NOT EXISTS blocks_document_position
                 ON blocks(document_id, position);
+            CREATE TABLE IF NOT EXISTS block_identities (
+                public_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                block_id  INTEGER UNIQUE NOT NULL
+            );
+            INSERT OR IGNORE INTO block_identities (block_id)
+                SELECT id FROM blocks WHERE id NOT IN (SELECT block_id FROM block_identities);
+            CREATE TRIGGER IF NOT EXISTS assign_block_identity AFTER INSERT ON blocks
+            WHEN NOT EXISTS (SELECT 1 FROM block_identities WHERE block_id = NEW.id)
+            BEGIN
+                INSERT INTO block_identities (block_id) VALUES (NEW.id);
+            END;
+            CREATE TABLE IF NOT EXISTS text_block_creation_receipts (
+                request_key TEXT PRIMARY KEY NOT NULL,
+                document_id INTEGER NOT NULL,
+                public_id INTEGER NOT NULL,
+                body TEXT NOT NULL
+            );
             ",
         )?;
         migrate_legacy_keybinding_ids(&connection)?;
@@ -274,6 +306,84 @@ impl Store {
         }
     }
 
+    pub(crate) fn get_text_block(
+        &self,
+        document: i64,
+        block: i64,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .connect()?
+            .query_row(
+                "SELECT b.body FROM blocks b
+             JOIN block_identities bi ON bi.block_id = b.id
+             JOIN document_identities di ON di.document_id = b.document_id
+             WHERE di.id = ?1 AND bi.public_id = ?2 AND b.kind = 'text'",
+                params![document, block],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn create_text_block(
+        &self,
+        document: i64,
+        key: &str,
+        body: &str,
+    ) -> TextBlockResult<i64> {
+        let mut connection = self.connect()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let receipt = transaction
+            .query_row(
+                "SELECT public_id, document_id = ?2 AND body = ?3
+             FROM text_block_creation_receipts WHERE request_key = ?1",
+                params![key, document, body],
+                |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        if let Some((id, matches)) = receipt {
+            return Ok(if matches {
+                Ok(id)
+            } else {
+                Err(TextBlockError::IdempotencyMismatch)
+            });
+        }
+        let target = transaction
+            .query_row(
+                "SELECT d.id, d.tab_position IS NOT NULL FROM documents d
+             JOIN document_identities di ON di.document_id = d.id WHERE di.id = ?1",
+                [document],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        let Some((document_id, open)) = target else {
+            return Ok(Err(TextBlockError::NotFound));
+        };
+        if open {
+            return Ok(Err(TextBlockError::OpenDocument));
+        }
+        transaction.execute(
+            "INSERT INTO blocks (document_id, position, body, syntax)
+             SELECT ?1, COALESCE(MAX(position) + 1, 0), ?2, ?3 FROM blocks WHERE document_id = ?1",
+            params![document_id, body, crate::language::detect_syntax(body).id],
+        )?;
+        let public_id: i64 = transaction.query_row(
+            "SELECT public_id FROM block_identities WHERE block_id = last_insert_rowid()",
+            [],
+            |row| row.get(0),
+        )?;
+        transaction.execute(
+            "INSERT INTO text_block_creation_receipts (request_key, document_id, public_id, body)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![key, document, public_id, body],
+        )?;
+        transaction.execute(
+            "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
+            [document_id],
+        )?;
+        transaction.commit()?;
+        Ok(Ok(public_id))
+    }
+
     #[cfg(test)]
     pub fn save(&self, blocks: Vec<Block>) -> Result<Vec<Block>, StoreError> {
         let document_id = self.active_document_id()?;
@@ -284,9 +394,26 @@ impl Store {
     pub fn save_document(
         &self,
         document_id: i64,
-        mut blocks: Vec<Block>,
+        blocks: Vec<Block>,
         changed_block_count: usize,
     ) -> Result<Vec<Block>, StoreError> {
+        let sequence = self.reserve_save();
+        self.save_snapshot(document_id, blocks, changed_block_count, sequence)?
+            .ok_or(StoreError::SupersededSave)
+    }
+
+    // Reserve on the UI thread, before handing the snapshot to a worker.
+    pub(crate) fn reserve_save(&self) -> u64 {
+        self.save_sequence.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn save_snapshot(
+        &self,
+        document_id: i64,
+        mut blocks: Vec<Block>,
+        changed_block_count: usize,
+        sequence: u64,
+    ) -> Result<Option<Vec<Block>>, StoreError> {
         // SQLite serializes writers already. Keeping this cache guard for the
         // transaction makes cloned Store handles observe the same exact scene
         // snapshot and avoids both SQLITE_BUSY races and stale cache commits.
@@ -294,6 +421,9 @@ impl Store {
             .whiteboard_elements
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.save_sequence.load(Ordering::SeqCst) != sequence {
+            return Ok(None);
+        }
         whiteboard_elements.select_document(document_id);
         let mut pending_whiteboard_elements = PendingWhiteboardElementCache::new();
         let mut connection = self.connect()?;
@@ -366,6 +496,10 @@ impl Store {
 
             for block_id in existing_positions.keys() {
                 transaction.execute(
+                    "DELETE FROM block_identities WHERE block_id = ?1",
+                    [block_id],
+                )?;
+                transaction.execute(
                     "DELETE FROM blocks WHERE id = ?1 AND document_id = ?2",
                     params![block_id, document_id],
                 )?;
@@ -385,7 +519,7 @@ impl Store {
                 whiteboard_elements.blocks.remove(&block_id);
             }
         }
-        Ok(blocks)
+        Ok(Some(blocks))
     }
 
     pub fn load_documents(&self) -> Result<Vec<Document>, StoreError> {
@@ -504,7 +638,11 @@ impl Store {
 
     pub fn delete_document(&self, document_id: i64) -> Result<(), StoreError> {
         let mut connection = self.connect()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "DELETE FROM block_identities WHERE block_id IN (SELECT id FROM blocks WHERE document_id = ?1)",
+            [document_id],
+        )?;
         transaction.execute("DELETE FROM blocks WHERE document_id = ?1", [document_id])?;
         transaction.execute("DELETE FROM documents WHERE id = ?1", [document_id])?;
         transaction.commit()?;
@@ -894,9 +1032,35 @@ fn replace_blocks(
 
     transaction.execute("DELETE FROM blocks WHERE document_id = ?1", [document_id])?;
     for block_id in existing_positions.keys() {
+        if !retained_ids.contains(block_id) {
+            transaction.execute(
+                "DELETE FROM block_identities WHERE block_id = ?1",
+                [block_id],
+            )?;
+        }
         pending_whiteboard_elements.insert(*block_id, None);
     }
-    for (position, block) in blocks.iter_mut().enumerate() {
+    // Reinsert retained rows before generating new row IDs, so SQLite cannot
+    // assign an ID that belongs to a retained Block later in the snapshot.
+    for (position, block) in blocks
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, block)| block.id.is_some())
+    {
+        block.id = Some(insert_block(
+            transaction,
+            document_id,
+            position,
+            block,
+            whiteboard_elements,
+            pending_whiteboard_elements,
+        )?);
+    }
+    for (position, block) in blocks
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, block)| block.id.is_none())
+    {
         block.id = Some(insert_block(
             transaction,
             document_id,
@@ -1050,6 +1214,70 @@ mod tests {
         ));
         let _ = fs::remove_file(&path);
         Store::open(path).unwrap_or_else(|error| panic!("temporary store should open: {error}"))
+    }
+
+    #[test]
+    fn retained_block_references_survive_bulk_saves_without_recycling_deleted_references()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().join("blocks.sqlite3"))?;
+        let first = Block {
+            body: "one".to_owned(),
+            ..Block::empty_text()
+        };
+        let last = Block {
+            body: "two".to_owned(),
+            ..Block::empty_text()
+        };
+        let mut saved = store.save(vec![first, last])?;
+        let public_id = |block: &Block| -> Result<i64, StoreError> {
+            Ok(store.connect()?.query_row(
+                "SELECT public_id FROM block_identities WHERE block_id = ?1",
+                [block.id],
+                |row| row.get(0),
+            )?)
+        };
+        let retained = public_id(&saved[0])?;
+        let removed = public_id(&saved[1])?;
+        saved.pop();
+        saved[0].body = "edited".to_owned();
+        let saved = store.save(saved)?;
+        let mut next = vec![Block {
+            body: "new".to_owned(),
+            ..Block::empty_text()
+        }];
+        next.extend(saved);
+        let next = store.save(next)?;
+        assert_eq!(
+            store.get_text_block(1, retained)?.as_deref(),
+            Some("edited")
+        );
+        assert_eq!(store.get_text_block(1, removed)?, None);
+        assert_ne!(public_id(&next[0])?, removed);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_save_cannot_overwrite_a_cli_block_in_a_recently_closed_document() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().join("blocks.sqlite3"))?;
+        let queued = store.reserve_save();
+        store.save(vec![Block {
+            body: "final GUI text".to_owned(),
+            ..Block::empty_text()
+        }])?;
+        store.close_document(1)?;
+        let created = store
+            .create_text_block(1, "insert", "from CLI")?
+            .map_err(|_| anyhow::anyhow!("closed document rejected the Block"))?;
+        store.save_snapshot(1, vec![Block::empty_text()], 1, queued)?;
+        assert_eq!(
+            store.get_text_block(1, created)?.as_deref(),
+            Some("from CLI")
+        );
+        assert_eq!(store.load_document(1)?[0].body, "final GUI text");
+        Ok(())
     }
 
     #[test]

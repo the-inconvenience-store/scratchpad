@@ -22,11 +22,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     documents::Document,
-    store::{DocumentCreation, Store, StoreError},
+    store::{DocumentCreation, Store, StoreError, TextBlockError},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
-const REQUEST_LIMIT: u64 = 4096;
+const REQUEST_LIMIT: u64 = 8 * 1024 * 1024;
+pub(crate) const TEXT_LIMIT: usize = 1024 * 1024;
 const RESPONSE_LIMIT: u64 = 16 * 1024 * 1024;
 const VERSION: u32 = 1;
 
@@ -44,10 +45,104 @@ pub(crate) enum DocumentWrite {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub(crate) enum TextBlockCommand {
+    GetTextBlock {
+        document: String,
+        block: String,
+    },
+    CreateTextBlock {
+        document: String,
+        key: String,
+        body: String,
+    },
+}
+
+impl TextBlockCommand {
+    pub(crate) fn execute(self, store: &Store) -> Result<DocumentResponse> {
+        let result = match self {
+            Self::GetTextBlock { document, block } => {
+                let (Some(document), Some(id)) =
+                    (parse_id(&document, "doc_"), parse_id(&block, "blk_"))
+                else {
+                    return Ok(DocumentResponse::error(
+                        "invalid_input",
+                        "provide a document ID and Block ID",
+                    ));
+                };
+                match store.get_text_block(document, id)? {
+                    Some(body) => DocumentResult::Text { block, body },
+                    None => {
+                        return Ok(DocumentResponse::error(
+                            "not_found",
+                            "text Block not found in the selected document",
+                        ));
+                    }
+                }
+            }
+            Self::CreateTextBlock {
+                document,
+                key,
+                body,
+            } => {
+                let Some(document) = parse_id(&document, "doc_") else {
+                    return Ok(DocumentResponse::error(
+                        "invalid_input",
+                        "provide a document ID",
+                    ));
+                };
+                if key.trim().is_empty() || key.len() > 128 {
+                    return Ok(DocumentResponse::error(
+                        "invalid_input",
+                        "provide a nonempty idempotency key of at most 128 bytes",
+                    ));
+                }
+                if body.len() > TEXT_LIMIT || crate::model::contains_block_marker(&body) {
+                    return Ok(DocumentResponse::error(
+                        "invalid_input",
+                        "text must fit in 1 MiB and must not contain the reserved U+2063 Block separator",
+                    ));
+                }
+                match store.create_text_block(document, &key, &body)? {
+                    Ok(id) => DocumentResult::BlockCreated {
+                        block: format!("blk_{id}"),
+                    },
+                    Err(TextBlockError::NotFound) => {
+                        return Ok(DocumentResponse::error(
+                            "not_found",
+                            "target document not found",
+                        ));
+                    }
+                    Err(TextBlockError::OpenDocument) => {
+                        return Ok(DocumentResponse::error(
+                            "busy",
+                            "close the target document tab before creating a Block",
+                        ));
+                    }
+                    Err(TextBlockError::IdempotencyMismatch) => {
+                        return Ok(DocumentResponse::error(
+                            "idempotency_mismatch",
+                            "the key was used to create a Block with different text or in a different document",
+                        ));
+                    }
+                }
+            }
+        };
+        Ok(DocumentResponse::new(result))
+    }
+}
+
+fn parse_id(value: &str, prefix: &str) -> Option<i64> {
+    let id: i64 = value.strip_prefix(prefix)?.parse().ok()?;
+    (id > 0).then_some(id)
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum DocumentCommand {
     Read(DocumentQuery),
     Write(DocumentWrite),
+    TextBlock(TextBlockCommand),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +175,8 @@ impl DocumentSummary {
 pub(crate) enum DocumentResult {
     List { documents: Vec<DocumentSummary> },
     One { document: DocumentSummary },
+    Text { block: String, body: String },
+    BlockCreated { block: String },
     Error { error: QueryError },
 }
 
@@ -290,6 +387,7 @@ impl Workspace {
                     DocumentCommand::Write(write) => {
                         write.execute(&store).map(|(response, _)| response)
                     }
+                    DocumentCommand::TextBlock(command) => command.execute(&store),
                 }
             }
             WorkspaceAccess::Occupied(file) => {
@@ -381,7 +479,11 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
     file.take(REQUEST_LIMIT).read_to_string(&mut path)?;
     let mut stream = UnixStream::connect(Path::new(&path))?;
     verify_peer(&stream)?;
-    let is_write = matches!(&query, DocumentCommand::Write(_));
+    let is_write = matches!(
+        &query,
+        DocumentCommand::Write(_)
+            | DocumentCommand::TextBlock(TextBlockCommand::CreateTextBlock { .. })
+    );
     let response: Result<DocumentResponse> = write_frame(
         &mut stream,
         &DocumentRequest {
@@ -396,7 +498,7 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
             return Ok(DocumentResponse::error(
                 "unknown_outcome",
                 format!(
-                    "document creation may have committed; retry with the original idempotency key ({error:#})"
+                    "the write may have committed; retry with the original idempotency key ({error:#})"
                 ),
             ));
         }
@@ -434,7 +536,7 @@ fn serve(mut stream: UnixStream, send: &async_channel::Sender<LiveQuery>) -> Res
             &mut stream,
             &DocumentResponse::error(
                 "response_too_large",
-                "document listing exceeds the live response limit; quit Scratchpad and retry in the terminal",
+                "the result exceeds the live response limit; narrow the request and retry",
             ),
         );
     }

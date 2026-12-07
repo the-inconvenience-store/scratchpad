@@ -176,6 +176,19 @@ fn run_app() -> Result<()> {
                                 ),
                             }
                         }
+                        DocumentCommand::TextBlock(command) => {
+                            let store = query_store.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    command.execute(&store).unwrap_or_else(|error| {
+                                        workspace::DocumentResponse::error(
+                                            "workspace_error",
+                                            format!("{error:#}"),
+                                        )
+                                    })
+                                })
+                                .await
+                        }
                     };
                     let _ = reply.send(response);
                 }

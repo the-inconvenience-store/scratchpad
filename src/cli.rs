@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, ErrorKind, Write as _},
+    io::{self, ErrorKind, Read as _, Write as _},
     os::unix::{ffi::OsStringExt as _, fs::PermissionsExt as _},
     path::{Path, PathBuf},
     process::Command,
@@ -18,7 +18,7 @@ use crate::{
     language::{detect_syntax, syntax_for_path},
     workspace::{
         DocumentCommand, DocumentQuery, DocumentResponse, DocumentResult, DocumentSummary,
-        DocumentWrite, Workspace,
+        DocumentWrite, TEXT_LIMIT, TextBlockCommand, Workspace,
     },
 };
 
@@ -45,6 +45,7 @@ Usage: sp
        sp doc list [--json]
        sp doc get <id> [--json]
        sp doc create --idempotency-key <key> [--title <title>] [--json]
+       sp block --help
 
 With no arguments, open Scratchpad. With files, import them into the active document.
 
@@ -65,6 +66,7 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         [arg, rest @ ..] if arg == "doc" && !rest.is_empty() => return run_documents(rest),
+        [arg, rest @ ..] if arg == "block" && !rest.is_empty() => return run_blocks(rest),
         [arg, rest @ ..] if arg == "open" && !rest.is_empty() => {
             let paths = if rest.first().is_some_and(|arg| arg == "--") {
                 &rest[1..]
@@ -136,15 +138,118 @@ fn run_documents(args: &[OsString]) -> Result<ExitCode> {
             json,
         )
     };
-    let response = if let Some(command) = command {
-        Workspace::discover()
+    output_response(execute_command(command, USAGE), json)
+}
+
+fn execute_command(command: Option<DocumentCommand>, usage: &str) -> DocumentResponse {
+    match command {
+        Some(command) => Workspace::discover()
             .and_then(|workspace| workspace.execute(command))
             .unwrap_or_else(|error| {
                 DocumentResponse::error("workspace_error", format!("{error:#}"))
-            })
-    } else {
-        DocumentResponse::error("invalid_input", USAGE)
+            }),
+        None => DocumentResponse::error("invalid_input", usage),
+    }
+}
+
+fn run_blocks(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp block create --doc <id> --idempotency-key <key> (--stdin | --file <path>) [--json]
+       sp block get --doc <id> <block> [--raw | --json]
+
+Create appends a text Block to a closed document without changing the active tab.
+Get reads saved text. Raw output includes no extra newline.
+Text input is UTF-8, at most 1 MiB, and cannot contain the reserved Block separator (U+2063).
+
+Example: printf 'first line\\n' | sp block create --doc doc_2 --idempotency-key example --stdin --json";
+    if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let json = args.iter().any(|arg| arg == "--json");
+    let response = match parse_block(args) {
+        Ok(Some(command)) => execute_command(Some(DocumentCommand::TextBlock(command)), USAGE),
+        Ok(None) => DocumentResponse::error("invalid_input", USAGE),
+        Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
     };
+    output_response(response, json)
+}
+
+fn parse_block(args: &[OsString]) -> Result<Option<TextBlockCommand>> {
+    let [command, options @ ..] = args else {
+        return Ok(None);
+    };
+    let create = command == "create";
+    if !create && command != "get" {
+        return Ok(None);
+    }
+    let (mut document, mut key, mut input, mut block) = (None, None, None, None);
+    let (mut json, mut raw) = (false, false);
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match option.to_str() {
+            Some("--doc") if document.is_none() => {
+                document = options
+                    .next()
+                    .and_then(|arg| arg.to_str())
+                    .filter(|value| value.starts_with("doc_"));
+                if document.is_none() {
+                    return Ok(None);
+                }
+            }
+            Some("--idempotency-key") if create && key.is_none() => {
+                key = options
+                    .next()
+                    .and_then(|arg| arg.to_str())
+                    .filter(|value| !value.starts_with("--"));
+                if key.is_none() {
+                    return Ok(None);
+                }
+            }
+            Some("--stdin") if create && input.is_none() => input = Some(None),
+            Some("--file") if create && input.is_none() => match options.next() {
+                Some(path) if !path.as_encoded_bytes().starts_with(b"--") => {
+                    input = Some(Some(path))
+                }
+                _ => return Ok(None),
+            },
+            Some("--json") if !json && !raw => json = true,
+            Some("--raw") if !create && !raw && !json => raw = true,
+            Some(value) if !create && block.is_none() && value.starts_with("blk_") => {
+                block = Some(value)
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(match (document, key, input, block) {
+        (Some(document), Some(key), Some(input), None) => {
+            fn read_body(source: impl io::Read) -> Result<String> {
+                let mut bytes = Vec::new();
+                source.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+                anyhow::ensure!(bytes.len() <= TEXT_LIMIT, "Block text exceeds 1 MiB");
+                String::from_utf8(bytes).context("Block text must be UTF-8")
+            }
+            let body = match input {
+                Some(path) => {
+                    read_body(fs::File::open(path).context("could not open the Block input file")?)?
+                }
+                None => read_body(io::stdin().lock())?,
+            };
+            Some(TextBlockCommand::CreateTextBlock {
+                document: document.to_owned(),
+                key: key.to_owned(),
+                body,
+            })
+        }
+        (Some(document), None, None, Some(block)) => Some(TextBlockCommand::GetTextBlock {
+            document: document.to_owned(),
+            block: block.to_owned(),
+        }),
+        _ => None,
+    })
+}
+
+fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
     if let DocumentResult::Error { error } = &response.result {
         let mut stderr = io::stderr().lock();
         if json {
@@ -167,6 +272,8 @@ fn run_documents(args: &[OsString]) -> Result<ExitCode> {
                 }
             }
             DocumentResult::One { document } => write_document(&mut stdout, &document)?,
+            DocumentResult::Text { body, .. } => stdout.write_all(body.as_bytes())?,
+            DocumentResult::BlockCreated { block } => writeln!(stdout, "{block}")?,
             DocumentResult::Error { .. } => {}
         }
     }

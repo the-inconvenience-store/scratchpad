@@ -1,4 +1,7 @@
-use std::process::Command;
+use std::{
+    io::Write as _,
+    process::{Command, Stdio},
+};
 
 #[test]
 fn native_cli_prints_help_and_version() -> anyhow::Result<()> {
@@ -196,5 +199,84 @@ fn document_create_replays_original_receipt_without_adding_a_second_document() -
         serde_json::from_slice::<serde_json::Value>(&literal.stdout)?["document"]["title"],
         "--json"
     );
+    Ok(())
+}
+
+#[test]
+fn text_block_stdin_is_lossless_and_scoped_to_the_closed_document() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_scratchpad"));
+        command
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args);
+        command
+    };
+    let created =
+        command(&["doc", "create", "--idempotency-key", "closed-doc", "--json"]).output()?;
+    anyhow::ensure!(created.status.success());
+    let created: serde_json::Value = serde_json::from_slice(&created.stdout)?;
+    let document = created["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing closed document ID"))?;
+    let fixture = "first\r\n  café — 🗺️\nlast\0line\n\n".as_bytes();
+    let pipe = |bytes: &[u8]| -> anyhow::Result<_> {
+        let mut child = command(&[
+            "block",
+            "create",
+            "--doc",
+            document,
+            "--idempotency-key",
+            "one-block",
+            "--stdin",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing stdin pipe"))?
+            .write_all(bytes)?;
+        Ok(child.wait_with_output()?)
+    };
+    let receipt = pipe(fixture)?;
+    anyhow::ensure!(receipt.status.success(), "{:?}", receipt.stderr);
+    let replay = pipe(fixture)?;
+    assert!(replay.status.success());
+    assert_eq!(replay.stdout, receipt.stdout);
+    let mismatch = pipe(b"other text")?;
+    assert!(!mismatch.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&mismatch.stderr)?["error"]["code"],
+        "idempotency_mismatch"
+    );
+    let invalid = pipe(&[0xff])?;
+    assert!(!invalid.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&invalid.stderr)?["error"]["code"],
+        "invalid_input"
+    );
+
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt.stdout)?;
+    let block = receipt["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing Block ID"))?;
+    let raw = command(&["block", "get", "--doc", document, block, "--raw"]).output()?;
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout, fixture);
+    let wrong = command(&["block", "get", "--doc", "doc_1", block, "--json"]).output()?;
+    assert!(!wrong.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&wrong.stderr)?["error"]["code"],
+        "not_found"
+    );
+    let listing = command(&["doc", "list", "--json"]).output()?;
+    let listing: serde_json::Value = serde_json::from_slice(&listing.stdout)?;
+    assert_eq!(listing["documents"][0]["active"], true);
+    assert_eq!(listing["documents"][1]["open"], false);
     Ok(())
 }
