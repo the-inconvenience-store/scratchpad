@@ -92,6 +92,24 @@ fn headless_document_reads_do_not_open_sqlite_while_owner_is_starting() -> anyho
 fn document_create_replays_original_receipt_without_adding_a_second_document() -> anyhow::Result<()>
 {
     let home = tempfile::tempdir()?;
+    let directory = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join("blocks.sqlite3");
+    let legacy = rusqlite::Connection::open(&path)?;
+    legacy.execute_batch(
+        "CREATE TABLE blocks (
+            id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL, position INTEGER NOT NULL,
+            body TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        INSERT INTO blocks (id, document_id, position, body) VALUES (42, 1, 0, 'Legacy body');
+        CREATE TABLE preferences (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        INSERT INTO preferences (key, value) VALUES ('verification', 'Preserve preference');",
+    )?;
+    drop(legacy);
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_scratchpad"))
             .env("HOME", home.path())
@@ -145,5 +163,38 @@ fn document_create_replays_original_receipt_without_adding_a_second_document() -
     assert_eq!(listed["documents"][1], receipt["document"]);
     assert_eq!(listed["documents"][1]["open"], false);
     assert_eq!(listed["documents"][0]["active"], true);
+
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let body: String = db.query_row("SELECT body FROM blocks WHERE id = 42", [], |row| {
+        row.get(0)
+    })?;
+    let preference: String = db.query_row(
+        "SELECT value FROM preferences WHERE key = 'verification'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(body, "Legacy body");
+    assert_eq!(preference, "Preserve preference");
+    drop(db);
+
+    let missing = run(&["doc", "create", "--idempotency-key", "--title"])?;
+    assert!(!missing.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&missing.stderr)?["error"]["code"],
+        "invalid_input"
+    );
+    let literal = run(&[
+        "doc",
+        "create",
+        "--idempotency-key",
+        "literal-flag",
+        "--title=--json",
+    ])?;
+    assert!(literal.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&literal.stdout)?["document"]["title"],
+        "--json"
+    );
     Ok(())
 }

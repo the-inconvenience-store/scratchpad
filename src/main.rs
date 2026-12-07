@@ -154,21 +154,28 @@ fn run_app() -> Result<()> {
                                     .await
                             }
                         },
-                        DocumentCommand::Write(write) => match write.execute(&query_store) {
-                            Ok((response, document)) => {
-                                if let Some(document) = document {
-                                    let _ = document_view.update(cx, |this, cx| {
-                                        this.documents.push(document);
-                                        cx.notify();
-                                    });
+                        DocumentCommand::Write(write) => {
+                            let store = query_store.clone();
+                            match cx
+                                .background_executor()
+                                .spawn(async move { write.execute(&store) })
+                                .await
+                            {
+                                Ok((response, document)) => {
+                                    if let Some(document) = document {
+                                        let _ = document_view.update(cx, |this, cx| {
+                                            this.documents.push(document);
+                                            cx.notify();
+                                        });
+                                    }
+                                    response
                                 }
-                                response
+                                Err(error) => workspace::DocumentResponse::error(
+                                    "workspace_error",
+                                    format!("{error:#}"),
+                                ),
                             }
-                            Err(error) => workspace::DocumentResponse::error(
-                                "workspace_error",
-                                format!("{error:#}"),
-                            ),
-                        },
+                        }
                     };
                     let _ = reply.send(response);
                 }

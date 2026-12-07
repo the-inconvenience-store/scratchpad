@@ -169,28 +169,29 @@ impl DocumentQuery {
 }
 
 impl DocumentWrite {
-    pub fn execute(self, store: &Store) -> Result<(DocumentResponse, Option<Document>)> {
-        let Self::Create { key, title } = self;
-        let title = title.as_deref().map(str::trim);
+    fn normalize(self) -> std::result::Result<Self, &'static str> {
+        let Self::Create { key, mut title } = self;
         if key.trim().is_empty() || key.len() > 128 {
-            return Ok((
-                DocumentResponse::error(
-                    "invalid_input",
-                    "provide a nonempty idempotency key of at most 128 bytes",
-                ),
-                None,
-            ));
+            return Err("provide a nonempty idempotency key of at most 128 bytes");
         }
-        if title.is_some_and(|title| title.is_empty() || title.len() > 512) {
-            return Ok((
-                DocumentResponse::error(
-                    "invalid_input",
-                    "provide a nonempty title of at most 512 bytes",
-                ),
-                None,
-            ));
+        if let Some(title) = &mut title {
+            let trimmed = title.trim();
+            if trimmed.is_empty() || trimmed.len() > 512 {
+                return Err("provide a nonempty title of at most 512 bytes");
+            }
+            if trimmed.len() != title.len() {
+                *title = trimmed.to_owned();
+            }
         }
-        let (summary, new_document) = match store.create_document_for_cli(&key, title) {
+        Ok(Self::Create { key, title })
+    }
+
+    pub fn execute(self, store: &Store) -> Result<(DocumentResponse, Option<Document>)> {
+        let Self::Create { key, title } = match self.normalize() {
+            Ok(write) => write,
+            Err(message) => return Ok((DocumentResponse::error("invalid_input", message), None)),
+        };
+        let (summary, new_document) = match store.create_document_for_cli(&key, title.as_deref()) {
             Ok(DocumentCreation::New(document)) => {
                 (DocumentSummary::new(&document, None), Some(document))
             }
@@ -274,6 +275,13 @@ impl Workspace {
     }
 
     pub fn execute(&self, command: DocumentCommand) -> Result<DocumentResponse> {
+        let command = match command {
+            DocumentCommand::Write(write) => match write.normalize() {
+                Ok(write) => DocumentCommand::Write(write),
+                Err(message) => return Ok(DocumentResponse::error("invalid_input", message)),
+            },
+            read => read,
+        };
         match self.lock()? {
             WorkspaceAccess::Owned(owner) => {
                 let store = owner.open_store()?;
@@ -373,14 +381,27 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
     file.take(REQUEST_LIMIT).read_to_string(&mut path)?;
     let mut stream = UnixStream::connect(Path::new(&path))?;
     verify_peer(&stream)?;
-    write_frame(
+    let is_write = matches!(&query, DocumentCommand::Write(_));
+    let response: Result<DocumentResponse> = write_frame(
         &mut stream,
         &DocumentRequest {
             version: VERSION,
             query,
         },
-    )?;
-    let response: DocumentResponse = read_frame(stream, RESPONSE_LIMIT)?;
+    )
+    .and_then(|()| read_frame(stream, RESPONSE_LIMIT));
+    let response = match response {
+        Ok(response) => response,
+        Err(error) if is_write => {
+            return Ok(DocumentResponse::error(
+                "unknown_outcome",
+                format!(
+                    "document creation may have committed; retry with the original idempotency key ({error:#})"
+                ),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     if response.version != VERSION {
         return Ok(DocumentResponse::error(
             "unsupported_version",

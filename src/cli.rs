@@ -106,8 +106,9 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
 }
 
 fn run_documents(args: &[OsString]) -> Result<ExitCode> {
-    const USAGE: &str = "Usage: sp doc list [--json]\n       sp doc get <id> [--json]\n       sp doc create --idempotency-key <key> [--title <title>] [--json]\n\nCreate a closed document. Repeat an identical request with the same key to recover its receipt.";
+    const USAGE: &str = "Usage: sp doc list [--json]\n       sp doc get <id> [--json]\n       sp doc create --idempotency-key <key> [--title <title>] [--json]\n\nCreate a closed document. Repeat an identical request with the same key to recover its receipt.\nFor a title that looks like a flag, use --title=<title>.";
     let json = args.last().is_some_and(|arg| arg == "--json");
+    let unparsed = args;
     let args = if json { &args[..args.len() - 1] } else { args };
     if matches!(args, [arg] if arg == "--help" || arg == "-h")
         || matches!(args, [command, option]
@@ -116,13 +117,24 @@ fn run_documents(args: &[OsString]) -> Result<ExitCode> {
         writeln!(io::stdout().lock(), "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
-    let command = match args {
-        [command] if command == "list" => Some(DocumentCommand::Read(DocumentQuery::List)),
-        [command, id] if command == "get" => id
-            .to_str()
-            .map(|id| DocumentCommand::Read(DocumentQuery::Get { id: id.to_owned() })),
-        [command, options @ ..] if command == "create" => parse_document_create(options),
-        _ => None,
+    let (command, json) = if let [command, options @ ..] = unparsed
+        && command == "create"
+    {
+        let mut create_json = false;
+        let command = parse_document_create(options, &mut create_json);
+        let create_json = create_json || (command.is_none() && json);
+        (command, create_json)
+    } else {
+        (
+            match args {
+                [command] if command == "list" => Some(DocumentCommand::Read(DocumentQuery::List)),
+                [command, id] if command == "get" => id
+                    .to_str()
+                    .map(|id| DocumentCommand::Read(DocumentQuery::Get { id: id.to_owned() })),
+                _ => None,
+            },
+            json,
+        )
     };
     let response = if let Some(command) = command {
         Workspace::discover()
@@ -161,20 +173,32 @@ fn run_documents(args: &[OsString]) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn parse_document_create(args: &[OsString]) -> Option<DocumentCommand> {
+fn parse_document_create(args: &[OsString], json: &mut bool) -> Option<DocumentCommand> {
     let mut key = None;
     let mut title = None;
-    let mut options = args.chunks_exact(2);
-    for pair in &mut options {
-        let value = pair[1].to_str()?.to_owned();
-        match pair[0].to_str()? {
-            "--idempotency-key" if key.is_none() => key = Some(value),
-            "--title" if title.is_none() => title = Some(value),
+    let mut options = args.iter();
+    while let Some(option) = options.next() {
+        let option = option.to_str()?;
+        if option == "--json" {
+            if std::mem::replace(json, true) {
+                return None;
+            }
+            continue;
+        }
+        let (flag, value) = if let Some((flag, value)) = option.split_once('=') {
+            (flag, value)
+        } else {
+            let value = options.next()?.to_str()?;
+            if value.starts_with("--") {
+                return None;
+            }
+            (option, value)
+        };
+        match flag {
+            "--idempotency-key" if key.is_none() => key = Some(value.to_owned()),
+            "--title" if title.is_none() => title = Some(value.to_owned()),
             _ => return None,
         }
-    }
-    if !options.remainder().is_empty() {
-        return None;
     }
     Some(DocumentCommand::Write(DocumentWrite::Create {
         key: key?,

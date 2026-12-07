@@ -297,7 +297,9 @@ impl Store {
         whiteboard_elements.select_document(document_id);
         let mut pending_whiteboard_elements = PendingWhiteboardElementCache::new();
         let mut connection = self.connect()?;
-        let transaction = connection.transaction()?;
+        // Reserve the SQLite writer before reading positions; a concurrent CLI
+        // create must not invalidate an autosave's read snapshot.
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut existing_positions = {
             let mut statement = transaction.prepare(
                 "SELECT id, position FROM blocks WHERE document_id = ?1 ORDER BY position",
@@ -411,7 +413,7 @@ impl Store {
 
     pub fn create_document(&self) -> Result<Document, StoreError> {
         let mut connection = self.connect()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let title = next_untitled_title(&transaction)?;
         let tab_position = next_tab_position(&transaction)?;
         transaction.execute("UPDATE documents SET active = 0", [])?;
@@ -461,7 +463,7 @@ impl Store {
 
     pub fn activate_document(&self, document_id: i64) -> Result<(), StoreError> {
         let mut connection = self.connect()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let tab_position = transaction
             .query_row(
                 "SELECT tab_position FROM documents WHERE id = ?1",
