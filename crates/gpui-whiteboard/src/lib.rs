@@ -573,6 +573,49 @@ impl Template {
     }
 }
 
+/// Copy native elements to a new origin with independent IDs. Connectors and
+/// mind-map parents follow copies in the group, never the source elements.
+pub fn duplicate_elements(
+    elements: &[Element],
+    offset: [f32; 2],
+    next: &mut u64,
+) -> Option<Vec<Element>> {
+    let end = next.checked_add(u64::try_from(elements.len()).ok()?)?;
+    let ids = elements
+        .iter()
+        .zip(*next..end)
+        .map(|(element, id)| (element.id, id))
+        .collect::<HashMap<_, _>>();
+    if ids.len() != elements.len() {
+        return None;
+    }
+    let retarget = |anchor: SegmentAnchor| {
+        ids.get(&anchor.element_id).map(|id| SegmentAnchor {
+            element_id: *id,
+            ..anchor
+        })
+    };
+    let copies = elements
+        .iter()
+        .zip(*next..end)
+        .map(|(element, id)| {
+            let mut copy = element.clone();
+            copy.id = id;
+            translate(&mut copy.kind, offset[0], offset[1]);
+            if let ElementKind::Line(segment) | ElementKind::Arrow(segment) = &mut copy.kind {
+                segment.start_anchor = segment.start_anchor.and_then(retarget);
+                segment.end_anchor = segment.end_anchor.and_then(retarget);
+            }
+            if let Some(meta) = &mut copy.mindmap {
+                meta.parent = meta.parent.and_then(|id| ids.get(&id).copied());
+            }
+            copy
+        })
+        .collect();
+    *next = end;
+    Some(copies)
+}
+
 /// An element being created by the current left-drag.
 struct Pending {
     anchor: [f32; 2],
@@ -3274,8 +3317,6 @@ impl WhiteboardView {
         if elems.is_empty() {
             return;
         }
-        self.open_group = None;
-        self.push_undo();
         // Center the (origin-normalized) group in the viewport.
         let b = self.bounds.get();
         let cam = self.scene.camera;
@@ -3285,16 +3326,15 @@ impl WhiteboardView {
             cam.x + (f32::from(b.size.width) / 2.0) / z - tw / 2.0,
             cam.y + (f32::from(b.size.height) / 2.0) / z - th / 2.0,
         ];
-        let mut new_ids = Vec::with_capacity(elems.len());
-        for e in elems {
-            let mut c = e.clone();
-            translate(&mut c.kind, off[0], off[1]);
-            c.id = self.next_id;
-            self.next_id += 1;
-            new_ids.push(c.id);
-            self.scene.elements.push(c);
-        }
-        self.selected = new_ids;
+        let mut next = self.next_id;
+        let Some(copies) = duplicate_elements(elems, off, &mut next) else {
+            return;
+        };
+        self.open_group = None;
+        self.push_undo();
+        self.next_id = next;
+        self.selected = copies.iter().map(|element| element.id).collect();
+        self.scene.elements.extend(copies);
         self.tool = Tool::Select;
         self.geometry_changed();
         self.dirty = true;

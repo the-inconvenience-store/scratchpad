@@ -1430,6 +1430,116 @@ fn suggestion_submission_requires_a_running_authorized_workspace() -> anyhow::Re
 }
 
 #[test]
+fn whiteboard_template_placement_gives_each_copy_its_own_native_anchors() -> anyhow::Result<()> {
+    use serde_json::Value;
+    let home = tempfile::tempdir()?;
+    let sp = |args: &[&str]| -> anyhow::Result<Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .current_dir(home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    sp(&["docs", "whiteboard", "template", "place"])?;
+    let document = sp(&["doc", "create", "--idempotency-key", "template-doc"])?;
+    let doc = document["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document"))?;
+    let block = sp(&[
+        "block",
+        "create",
+        "--doc",
+        doc,
+        "--kind",
+        "whiteboard",
+        "--idempotency-key",
+        "template-board",
+    ])?;
+    let board = block["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing Whiteboard"))?;
+    let database = home
+        .path()
+        .join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3");
+    let connection = rusqlite::Connection::open(database)?;
+    connection.execute("INSERT INTO whiteboard_templates(name,elements_json) VALUES (?1,?2)",
+        ["Link pair",r#"[
+            {"id":9,"kind":{"rect":{"x":0,"y":0,"w":100,"h":50,"width":2}},"label":"Input"},
+            {"id":13,"kind":{"rect":{"x":140,"y":0,"w":100,"h":50,"width":2}},"label":"Output"},
+            {"id":17,"kind":{"arrow":{"x1":100,"y1":25,"x2":140,"y2":25,"width":2,"start_anchor":{"element_id":9,"connector":1},"end_anchor":{"element_id":13,"connector":3}}}}
+        ]"#])?;
+    drop(connection);
+    let discover = || sp(&["whiteboard", "template", "list"]);
+    let listed = discover()?;
+    let entry = &listed["templates"][0];
+    assert_eq!(entry["name"], "Link pair");
+    assert_eq!(entry["element_count"], 3);
+    let template = entry["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing template ID"))?;
+    let overview = sp(&["whiteboard", "overview", "--doc", doc, board])?;
+    let revision = overview["whiteboard"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing revision"))?;
+    let place = |at, expected, key| {
+        sp(&[
+            "whiteboard",
+            "template",
+            "place",
+            template,
+            "--doc",
+            doc,
+            board,
+            "--at",
+            at,
+            "--if-revision",
+            expected,
+            "--idempotency-key",
+            key,
+        ])
+    };
+    let first = place("80,90", revision, "place-first")?;
+    let next = first["apply"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing first receipt"))?;
+    let second = place("440,90", next, "place-second")?;
+    assert_eq!(place("80,90", revision, "place-first")?, first);
+    for receipt in [first, second] {
+        let ids = &receipt["apply"]["references"];
+        let connector = ids["el_17"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing connector reference"))?;
+        let value = sp(&[
+            "whiteboard",
+            "inspect",
+            "--doc",
+            doc,
+            board,
+            "--element",
+            connector,
+        ])?;
+        assert_eq!(
+            value["whiteboard"]["element"]["start_anchor"]["element"],
+            ids["el_9"]
+        );
+        assert_eq!(
+            value["whiteboard"]["element"]["end_anchor"]["element"],
+            ids["el_13"]
+        );
+    }
+    assert_eq!(discover()?, listed);
+    Ok(())
+}
+
+#[test]
 fn diagram_import_is_an_atomic_retryable_native_batch() -> anyhow::Result<()> {
     use serde_json::{Value, json};
 

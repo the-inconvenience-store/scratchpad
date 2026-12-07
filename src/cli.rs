@@ -27,6 +27,7 @@ use crate::{
     whiteboard_apply::{ApplyCommand, ApplyRequest, Diagram, MAX_PATCH_BYTES, TextEditPatch},
     whiteboard_cli::{WhiteboardRequest, parse_inspection, parse_region},
     whiteboard_digest::{DigestBuffer, DigestTrigger},
+    whiteboard_templates::PlaceTemplate,
     whiteboard_watch::{
         BoardChange, WatchRequest,
         journal::{DEFAULT_HISTORY_PAGE, JournalRequest, POLL_INTERVAL, WorkspaceEvent},
@@ -804,6 +805,11 @@ fn run_whiteboards(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> 
     {
         return run_whiteboard_suggest(rest, help);
     }
+    if let [command, rest @ ..] = args
+        && command == "template"
+    {
+        return run_whiteboard_templates(rest, help);
+    }
     const USAGE: &str = "\
 Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--session <token>] [--json]
@@ -811,6 +817,7 @@ Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
        sp whiteboard apply --help
        sp whiteboard edit --help
        sp whiteboard diagram import --help
+       sp whiteboard template --help
        sp whiteboard suggest --help
        sp whiteboard render --help
        sp whiteboard watch --help
@@ -940,6 +947,62 @@ Example: sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --
         Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
     };
     output_response(response, json)
+}
+
+fn run_whiteboard_templates(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp whiteboard template list [--before <page>] [--json]
+       sp whiteboard template place <template> --doc <id> <board> --at <x,y> --if-revision <revision> --idempotency-key <key> [--json]
+
+List stored Whiteboard templates, newest first. Pass next_before to read older
+templates. A null ID means the template cannot be placed by the CLI.
+Place independently editable native elements at a world-space origin. Internal
+connectors attach to the new copies; connectors to elements outside the template
+are detached. The source template and focus do not change. The receipt maps each
+original element ID to its new ID. Retry an unknown outcome with the same key.
+
+Example: sp whiteboard template list --json";
+    if args.is_empty() || matches!(args,[arg] | [_,arg] if arg == "--help" || arg == "-h") {
+        writeln!(help, "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (args, json) = match args.split_last() {
+        Some((flag, rest)) if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let parse = || match args {
+        [action] if action == "list" => Some(DocumentCommand::Whiteboard(
+            WhiteboardRequest::WhiteboardTemplateList { before: None },
+        )),
+        [action, flag, before] if action == "list" && flag == "--before" => Some(
+            DocumentCommand::Whiteboard(WhiteboardRequest::WhiteboardTemplateList {
+                before: Some(before.to_str()?.parse::<i64>().ok().filter(|id| *id > 0)?),
+            }),
+        ),
+        [action, template, doc, document, board, rest @ ..]
+            if action == "place" && doc == "--doc" =>
+        {
+            let [at, point, revision, expected, idem, key] = rest else {
+                return None;
+            };
+            if at != "--at" || revision != "--if-revision" || idem != "--idempotency-key" {
+                return None;
+            }
+            let (x, y) = point.to_str()?.split_once(',')?;
+            Some(DocumentCommand::Apply(
+                ApplyCommand::PlaceWhiteboardTemplate(PlaceTemplate {
+                    template: template.to_str()?.to_owned(),
+                    document: document.to_str()?.to_owned(),
+                    board: board.to_str()?.to_owned(),
+                    revision: expected.to_str()?.to_owned(),
+                    key: key.to_str()?.to_owned(),
+                    at: [x.parse().ok()?, y.parse().ok()?],
+                }),
+            ))
+        }
+        _ => None,
+    };
+    output_response(execute_command(parse(), USAGE), json)
 }
 
 fn run_whiteboard_edit(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
@@ -1664,6 +1727,10 @@ pub(crate) fn output_response(response: DocumentResponse, json: bool) -> Result<
             }
             DocumentResult::BlockDeleted { deleted_block, .. } => {
                 writeln!(stdout, "{deleted_block}")?
+            }
+            DocumentResult::WhiteboardTemplates(catalog) => {
+                serde_json::to_writer_pretty(&mut stdout, &catalog)?;
+                writeln!(stdout)?;
             }
             DocumentResult::RevertedWhiteboard(reply) => {
                 let change = reply

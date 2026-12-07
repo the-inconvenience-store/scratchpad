@@ -37,6 +37,7 @@ use crate::{
     whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
     whiteboard_render::{WhiteboardRenderReady, WhiteboardRenderReport},
     whiteboard_revert::{HistoryRequest, RevertReply},
+    whiteboard_templates::TemplateCatalog,
     whiteboard_watch::{
         WatchBatch, WatchRequest,
         journal::{HistoryDetail, HistoryList, JournalRequest, WorkspaceWatchPage},
@@ -654,6 +655,7 @@ pub(crate) enum DocumentResult {
     Whiteboard {
         whiteboard: WhiteboardReport,
     },
+    WhiteboardTemplates(TemplateCatalog),
     WhiteboardRenderReady {
         render_ready: WhiteboardRenderReady,
     },
@@ -993,8 +995,11 @@ impl Workspace {
                         | DocumentCommand::Watch(_)
                         | DocumentCommand::Journal(_)
                         | DocumentCommand::Diagnostics(DiagnosticsRequest::SpellcheckBlock { .. })
-                        | DocumentCommand::Whiteboard(WhiteboardRequest::WhiteboardRender { .. })
-                ) || matches!(&command, DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(request)) if request.key.is_none())
+                        | DocumentCommand::Whiteboard(
+                            WhiteboardRequest::WhiteboardRender { .. }
+                                | WhiteboardRequest::WhiteboardTemplateList { .. }
+                        )
+                ) || matches!(&command, DocumentCommand::Apply(command) if !command.is_write())
                     || matches!(&command, DocumentCommand::BlockStructure(command) if !command.is_write())
                     || matches!(&command, DocumentCommand::History(command) if !command.is_write())
                 {
@@ -1029,15 +1034,13 @@ impl Workspace {
                     },
                     DocumentCommand::Tab(command) => command.execute_stored(&store),
                     DocumentCommand::Whiteboard(command) => command.execute(&store),
-                    DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(command)) => {
-                        match command.prepare() {
-                            Ok(request) => store
-                                .apply_whiteboard(request)
-                                .map(|(response, _)| response)
-                                .map_err(Into::into),
-                            Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
-                        }
-                    }
+                    DocumentCommand::Apply(command) => match command.prepare() {
+                        Ok(request) => store
+                            .apply_whiteboard(request)
+                            .map(|(response, _)| response)
+                            .map_err(Into::into),
+                        Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
+                    },
                     DocumentCommand::History(command) => match command.prepare() {
                         Ok(request) => store
                             .revert_whiteboard(request, None)
@@ -1173,7 +1176,7 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
         DocumentCommand::BlockStructure(command) if command.is_write() => {
             Some("retry with the original idempotency key")
         }
-        DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(request)) if request.key.is_some() => {
+        DocumentCommand::Apply(command) if command.is_write() => {
             Some("retry with the original idempotency key")
         }
         DocumentCommand::History(command) if command.is_write() => {

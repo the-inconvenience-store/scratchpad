@@ -38,7 +38,9 @@ use crate::{
     language::{PLAIN_TEXT_ID, detect_syntax},
     model::{Block, BlockKind, BlockLayout},
     store::StoreError,
-    whiteboard_apply::{ApplyRequest, GuardedApply, PublishedBoard, PublishedOrder, ScopeFence},
+    whiteboard_apply::{
+        ApplyCommand, ApplyRequest, GuardedApply, PublishedBoard, PublishedOrder, ScopeFence,
+    },
     whiteboard_revert::HistoryRequest,
     workspace::DocumentResponse,
 };
@@ -715,13 +717,16 @@ impl Scratchpad {
             })
     }
 
-    pub(crate) fn execute_whiteboard_apply(
+    pub(crate) fn execute_whiteboard_apply_command(
         &mut self,
-        command: ApplyRequest,
+        command: ApplyCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocumentResponse {
-        self.execute_scoped_whiteboard_apply(command, None, window, cx)
+        match command.prepare() {
+            Ok(request) => self.execute_prepared_whiteboard_apply(request, window, cx),
+            Err(message) => DocumentResponse::error("invalid_input", message),
+        }
     }
 
     pub(crate) fn try_session_whiteboard_apply(
@@ -770,6 +775,15 @@ impl Scratchpad {
             Err(message) => return DocumentResponse::error("invalid_input", message),
         };
         request.scope = scope;
+        self.execute_prepared_whiteboard_apply(request, window, cx)
+    }
+
+    fn execute_prepared_whiteboard_apply(
+        &mut self,
+        request: GuardedApply<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocumentResponse {
         match self.store.whiteboard_apply_receipt(&request) {
             Ok(Some(receipt)) => return receipt,
             Ok(None) => {}

@@ -29,6 +29,7 @@ mod whiteboard_digest;
 mod whiteboard_layout;
 mod whiteboard_render;
 mod whiteboard_revert;
+mod whiteboard_templates;
 mod whiteboard_watch;
 mod workspace;
 
@@ -216,8 +217,8 @@ fn run_app() -> Result<()> {
                                 command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
                             }).await
                         }
-                        DocumentCommand::Apply(whiteboard_apply::ApplyCommand::ApplyWhiteboard(command)) => document_view
-                            .update_in(cx, |this, window, cx| this.execute_whiteboard_apply(command, window, cx))
+                        DocumentCommand::Apply(command) => document_view
+                            .update_in(cx, |this, window, cx| this.execute_whiteboard_apply_command(command, window, cx))
                             .unwrap_or_else(|_| workspace::DocumentResponse::error("busy", "Scratchpad is closing; retry with the original idempotency key")),
                         DocumentCommand::History(command) => document_view
                             .update_in(cx, |this, window, cx| this.execute_whiteboard_revert(command, window, cx))

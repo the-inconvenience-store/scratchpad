@@ -1232,6 +1232,13 @@ impl Store {
         }))
     }
 
+    pub(crate) fn whiteboard_template_catalog(
+        &self,
+        before: Option<i64>,
+    ) -> Result<DocumentResponse, StoreError> {
+        crate::whiteboard_templates::list(&self.connect_read_only()?, before)
+    }
+
     pub(crate) fn whiteboard_apply_receipt(
         &self,
         request: &GuardedApply<'_>,
@@ -1338,7 +1345,8 @@ impl Store {
         }
         let (mut scene, before) = load_whiteboard_candidate(&transaction, row, &metadata)?;
         if let Some(scope) = &request.scope
-            && !request.patch.targets_fit(&scene, scope)
+            && let crate::whiteboard_apply::BoardPlan::Patch(patch) = request.plan
+            && !patch.targets_fit(&scene, scope)
         {
             return Ok((
                 DocumentResponse::error(
@@ -1348,9 +1356,18 @@ impl Store {
                 None,
             ));
         }
-        let applied = match request.patch.apply(&mut scene) {
-            Ok(applied) => applied,
-            Err(message) => return Ok((DocumentResponse::error("invalid_input", message), None)),
+        use crate::whiteboard_apply::BoardPlan;
+        let (applied, preview_plan) = match request.plan {
+            BoardPlan::Patch(patch) => match patch.apply(&mut scene) {
+                Ok(applied) => (applied, preview.then(|| patch.clone())),
+                Err(message) => {
+                    return Ok((DocumentResponse::error("invalid_input", message), None));
+                }
+            },
+            BoardPlan::Template(plan) => match plan.apply(&transaction, &mut scene)? {
+                Ok(applied) => (applied, None),
+                Err((code, message)) => return Ok((DocumentResponse::error(code, message), None)),
+            },
         };
         let after = scene
             .elements
@@ -1432,7 +1449,7 @@ impl Store {
                 references: applied.references,
                 affected: affected.unwrap_or_default().into(),
                 layout: Some(layout),
-                plan: preview.then(|| request.patch.clone()),
+                plan: preview_plan,
             },
         };
         if let Some(key) = request.key {

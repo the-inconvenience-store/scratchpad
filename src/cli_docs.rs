@@ -16,6 +16,7 @@ use crate::{
     whiteboard_apply::{ApplyReply, Diagram, TextEditPatch, WhiteboardPatch},
     whiteboard_digest::WhiteboardDigest,
     whiteboard_revert::RevertReply,
+    whiteboard_templates::TemplateCatalog,
     whiteboard_watch::journal::{HistoryDetail, HistoryList, WorkspaceEvent},
     workspace::{BlockUpdateReceipt, QueryFailure, TextBlockRead, VERSION, WireResponse},
 };
@@ -101,6 +102,8 @@ commands! {
     "whiteboard apply": Write, Json, "sp whiteboard apply --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --dry-run --json" => ApplyReply;
     "whiteboard edit": Write, Json, "sp whiteboard edit --session \"$session\" --epoch \"$epoch\" --doc doc_2 blk_1 --if-revision rev_2_5 --file summary.json --idempotency-key summary-01 --json" => ApplyReply;
     "whiteboard diagram import": Write, Json, "sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --file flow.json --dry-run --json" => ApplyReply;
+    "whiteboard template list": Read, Json, "sp whiteboard template list --json" => TemplateCatalog;
+    "whiteboard template place": Write, Json, "sp whiteboard template place \"$template\" --doc doc_2 blk_1 --at 80,90 --if-revision rev_2_5 --idempotency-key copy-01 --json" => ApplyReply;
     "whiteboard suggest": Approval, Json, "sp whiteboard suggest --session \"$session\" --title 'Connect source to sink' --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --idempotency-key review-01 --json" => SuggestionReceipt;
     "whiteboard render": File, Json, "sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,540 --output review.png --json";
     "whiteboard session request": Approval, Json, "sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --agent 'Diagram reviewer' --mode suggest --minutes 30 --json";

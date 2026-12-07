@@ -32,6 +32,7 @@ mod whiteboard_digest;
 mod whiteboard_layout;
 mod whiteboard_render;
 mod whiteboard_revert;
+mod whiteboard_templates;
 mod whiteboard_watch;
 mod workspace;
 

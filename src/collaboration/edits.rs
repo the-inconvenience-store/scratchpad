@@ -86,7 +86,7 @@ pub(super) async fn dispatch(
             };
             if guarded.document != grant.document
                 || guarded.board != grant.board
-                || !guarded.patch.is_authorized_text_replacement(&permission.text_elements)
+                || !command.patch.is_authorized_text_replacement(&permission.text_elements)
             {
                 return Some(DocumentResponse::error("scope_denied","only explicitly approved text replacements are allowed in this session"));
             }

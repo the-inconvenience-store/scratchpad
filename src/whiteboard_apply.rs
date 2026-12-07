@@ -328,13 +328,36 @@ pub(crate) struct ApplyRequest {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub(crate) enum ApplyCommand {
     ApplyWhiteboard(ApplyRequest),
+    PlaceWhiteboardTemplate(crate::whiteboard_templates::PlaceTemplate),
+}
+
+impl ApplyCommand {
+    pub(crate) fn is_write(&self) -> bool {
+        match self {
+            Self::ApplyWhiteboard(request) => request.key.is_some(),
+            Self::PlaceWhiteboardTemplate(_) => true,
+        }
+    }
+
+    pub(crate) fn prepare(&self) -> Result<GuardedApply<'_>, &'static str> {
+        match self {
+            Self::ApplyWhiteboard(request) => request.prepare(),
+            Self::PlaceWhiteboardTemplate(request) => request.prepare(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BoardPlan<'a> {
+    Patch(&'a WhiteboardPatch),
+    Template(crate::whiteboard_templates::TemplatePlan),
 }
 
 pub(crate) struct GuardedApply<'a> {
     pub document: i64,
     pub board: i64,
     pub revision: i64,
-    pub patch: &'a WhiteboardPatch,
+    pub plan: BoardPlan<'a>,
     pub key: Option<&'a str>,
     pub digest: [u8; 32],
     pub scope: Option<ScopeFence>,
@@ -429,7 +452,7 @@ impl ApplyRequest {
             document,
             board,
             revision,
-            patch: &self.patch,
+            plan: BoardPlan::Patch(&self.patch),
             key,
             digest,
             scope: None,

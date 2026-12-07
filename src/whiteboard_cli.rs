@@ -40,6 +40,9 @@ pub(crate) enum WhiteboardRequest {
         board: String,
         element: String,
     },
+    WhiteboardTemplateList {
+        before: Option<i64>,
+    },
     WhiteboardRender {
         document: String,
         board: String,
@@ -323,7 +326,7 @@ impl WhiteboardRequest {
 
     pub(crate) fn reads_document(&self, active: i64) -> bool {
         match self {
-            Self::CreateWhiteboard { .. } => false,
+            Self::CreateWhiteboard { .. } | Self::WhiteboardTemplateList { .. } => false,
             Self::WhiteboardOverview { document, .. }
             | Self::WhiteboardInspectRegion { document, .. }
             | Self::WhiteboardInspectElement { document, .. }
@@ -333,7 +336,9 @@ impl WhiteboardRequest {
 
     pub(crate) fn scope_target(&self) -> Option<(&str, &str, Option<[f32; 4]>)> {
         match self {
-            Self::CreateWhiteboard { .. } | Self::WhiteboardRender { .. } => None,
+            Self::CreateWhiteboard { .. }
+            | Self::WhiteboardRender { .. }
+            | Self::WhiteboardTemplateList { .. } => None,
             Self::WhiteboardOverview { document, board }
             | Self::WhiteboardInspectElement {
                 document, board, ..
@@ -359,6 +364,9 @@ impl WhiteboardRequest {
         let (document, board) = match &self {
             Self::CreateWhiteboard { document, key } => {
                 return create_closed_block(store, document, key, ClosedBlockInput::Whiteboard);
+            }
+            Self::WhiteboardTemplateList { before } => {
+                return Ok(store.whiteboard_template_catalog(*before)?);
             }
             Self::WhiteboardOverview { document, board }
             | Self::WhiteboardInspectRegion {
@@ -488,7 +496,9 @@ impl WhiteboardRequest {
                 Ok(inspection) => inspection,
                 Err((code, message)) => return Ok(DocumentResponse::error(code, message)),
             },
-            Self::CreateWhiteboard { .. } | Self::WhiteboardRender { .. } => {
+            Self::CreateWhiteboard { .. }
+            | Self::WhiteboardRender { .. }
+            | Self::WhiteboardTemplateList { .. } => {
                 unreachable!("handled before inspecting")
             }
         };
