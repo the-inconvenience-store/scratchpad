@@ -37,6 +37,11 @@ The generated `Scratchpad.app` uses `resources/icons/icon.icns` in Finder,
 Launchpad, and the Dock. The original 1024×1024 export is retained at
 `resources/icons/icon.png`.
 
+Enable the `sp` command in Scratchpad’s **Settings → Integrations**. After
+updating from an older release, enable it again to replace the legacy launcher.
+`sp` opens Scratchpad, `sp <file>` imports a file into the active document,
+and `sp --help` and `sp --version` work without opening the app.
+
 ## Performance benchmarks
 
 Run all checked-in headless usage and stress workloads with:

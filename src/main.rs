@@ -131,6 +131,20 @@ fn run_app() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os();
+    if args
+        .next()
+        .is_some_and(|program| cli::invoked_as_cli(&program))
+    {
+        return match cli::run(args.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("sp: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let result = benchmark::command_from_env().and_then(|command| match command {
         Some(command) => benchmark::run(command),
         None => run_app(),
