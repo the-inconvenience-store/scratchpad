@@ -24,7 +24,7 @@ use crate::{
     preferences_cli::PreferenceRequest,
     search_cli::parse_search,
     theme_preferences::ThemeRequest,
-    whiteboard_apply::{ApplyCommand, ApplyRequest, MAX_PATCH_BYTES},
+    whiteboard_apply::{ApplyCommand, ApplyRequest, Diagram, MAX_PATCH_BYTES},
     whiteboard_cli::{WhiteboardRequest, parse_inspection, parse_region},
     whiteboard_digest::{DigestBuffer, DigestTrigger},
     whiteboard_watch::{BoardChange, WatchRequest},
@@ -639,7 +639,13 @@ fn run_whiteboards(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> 
     if let [command, rest @ ..] = args
         && command == "apply"
     {
-        return run_whiteboard_apply(rest, help);
+        return run_whiteboard_apply(rest, BatchInput::Patch, help);
+    }
+    if let [diagram, import, rest @ ..] = args
+        && diagram == "diagram"
+        && import == "import"
+    {
+        return run_whiteboard_apply(rest, BatchInput::Diagram, help);
     }
     if let [command, rest @ ..] = args
         && command == "suggest"
@@ -651,6 +657,7 @@ Usage: sp whiteboard overview --doc <id> <board> [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--session <token>] [--json]
        sp whiteboard inspect --doc <id> <board> --element <id> [--session <token>] [--json]
        sp whiteboard apply --help
+       sp whiteboard diagram import --help
        sp whiteboard suggest --help
        sp whiteboard render --help
        sp whiteboard watch --help
@@ -706,7 +713,8 @@ Example: sp whiteboard suggest --session \"$session\" --title 'Connect source to
         if session_flag != "--session" || title_flag != "--title" {
             return Ok(None);
         }
-        let Some(request) = parse_whiteboard_apply(rest)?.filter(|request| request.key.is_some())
+        let Some(request) = parse_whiteboard_apply(rest, BatchInput::Patch)?
+            .filter(|request| request.key.is_some())
         else {
             return Ok(None);
         };
@@ -725,8 +733,18 @@ Example: sp whiteboard suggest --session \"$session\" --title 'Connect source to
     output_response(response, json)
 }
 
-fn run_whiteboard_apply(args: &[OsString], help: &mut dyn Write) -> Result<ExitCode> {
-    const USAGE: &str = "\
+#[derive(Clone, Copy)]
+enum BatchInput {
+    Patch,
+    Diagram,
+}
+
+fn run_whiteboard_apply(
+    args: &[OsString],
+    input: BatchInput,
+    help: &mut dyn Write,
+) -> Result<ExitCode> {
+    const PATCH_USAGE: &str = "\
 Usage: sp whiteboard apply --doc <id> <board> --if-revision <revision> --file <patch> --dry-run [--json]
        sp whiteboard apply --doc <id> <board> --if-revision <revision> --file <patch> --idempotency-key <key> [--json]
 
@@ -736,26 +754,41 @@ Read introduced and resolved text-overlap warnings in apply.layout. Warnings do 
 Read the current revision with sp whiteboard overview. If the outcome is unknown, retry the same file, revision and key.
 
 Example: sp whiteboard apply --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --dry-run --json";
+    const DIAGRAM_USAGE: &str = "\
+Usage: sp whiteboard diagram import --doc <id> <board> --if-revision <revision> --file <diagram> --dry-run [--json]
+       sp whiteboard diagram import --doc <id> <board> --if-revision <revision> --file <diagram> --idempotency-key <key> [--json]
+
+Import a version 1 JSON diagram as editable shapes and attached arrows without changing focus. Use - for stdin.
+Provide at least one node and up to 128 total nodes and edges. Nodes have an id, label, and optional shape (rect, diamond, ellipse).
+Edges name existing node IDs in from and to; optional edge IDs appear beside node IDs in references.
+Set origin to [x,y] to place the diagram. Acyclic edges flow left to right; cyclic nodes use an extra column.
+Use sp docs whiteboard diagram import --schema for the input schema. Preview writes nothing.
+
+Example: sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --file flow.json --dry-run --json";
+    let usage = match input {
+        BatchInput::Patch => PATCH_USAGE,
+        BatchInput::Diagram => DIAGRAM_USAGE,
+    };
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        writeln!(help, "{USAGE}")?;
+        writeln!(help, "{usage}")?;
         return Ok(ExitCode::SUCCESS);
     }
     let json = args.last().is_some_and(|arg| arg == "--json");
     let args = if json { &args[..args.len() - 1] } else { args };
-    let response = match parse_whiteboard_apply(args) {
+    let response = match parse_whiteboard_apply(args, input) {
         Ok(Some(command)) => execute_command(
             Some(DocumentCommand::Apply(ApplyCommand::ApplyWhiteboard(
                 command,
             ))),
-            USAGE,
+            usage,
         ),
-        Ok(None) => DocumentResponse::error("invalid_input", USAGE),
+        Ok(None) => DocumentResponse::error("invalid_input", usage),
         Err(error) => DocumentResponse::error("invalid_input", format!("{error:#}")),
     };
     output_response(response, json)
 }
 
-fn parse_whiteboard_apply(args: &[OsString]) -> Result<Option<ApplyRequest>> {
+fn parse_whiteboard_apply(args: &[OsString], input: BatchInput) -> Result<Option<ApplyRequest>> {
     let [flag, document, board, options @ ..] = args else {
         return Ok(None);
     };
@@ -796,23 +829,31 @@ fn parse_whiteboard_apply(args: &[OsString]) -> Result<Option<ApplyRequest>> {
     if !dry_run && key.is_none() {
         return Ok(None);
     }
-    fn patch_bytes(reader: impl Read) -> Result<Vec<u8>> {
+    fn batch_bytes(reader: impl Read) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         reader
             .take(MAX_PATCH_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         anyhow::ensure!(
             bytes.len() <= MAX_PATCH_BYTES,
-            "Whiteboard patches cannot exceed 256 KiB"
+            "Whiteboard batch files cannot exceed 256 KiB"
         );
         Ok(bytes)
     }
     let bytes = if file == "-" {
-        patch_bytes(io::stdin().lock())?
+        batch_bytes(io::stdin().lock())?
     } else {
-        patch_bytes(fs::File::open(file).context("could not open the Whiteboard patch file")?)?
+        batch_bytes(fs::File::open(file).context("could not open the Whiteboard batch file")?)?
     };
-    let patch = serde_json::from_slice(&bytes).context("invalid Whiteboard patch JSON")?;
+    let patch = match input {
+        BatchInput::Patch => {
+            serde_json::from_slice(&bytes).context("invalid Whiteboard patch JSON")?
+        }
+        BatchInput::Diagram => serde_json::from_slice::<Diagram>(&bytes)
+            .context("invalid Whiteboard diagram JSON")?
+            .into_patch()
+            .map_err(anyhow::Error::msg)?,
+    };
     Ok(Some(ApplyRequest {
         document: document.to_owned(),
         board: board.to_owned(),

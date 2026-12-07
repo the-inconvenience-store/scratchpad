@@ -856,6 +856,128 @@ fn suggestion_submission_requires_a_running_authorized_workspace() -> anyhow::Re
 }
 
 #[test]
+fn diagram_import_is_an_atomic_retryable_native_batch() -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+
+    let home = tempfile::tempdir()?;
+    let run = |args: &[&str], error: Option<&str>| -> anyhow::Result<Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_scratchpad"))
+            .env("HOME", home.path())
+            .arg("--scratchpad-cli")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        if let Some(code) = error {
+            assert!(!output.status.success());
+            let response: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(response["error"]["code"], code);
+            return Ok(response);
+        }
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let commands = run(&["docs", "whiteboard", "diagram"], None)?;
+    assert_eq!(commands["commands"][0]["path"], "whiteboard diagram import");
+    let document = run(&["doc", "create", "--idempotency-key", "diagram-doc"], None)?;
+    let doc = document["document"]["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing document ID"))?;
+    let created = run(
+        &[
+            "block",
+            "create",
+            "--doc",
+            doc,
+            "--kind",
+            "whiteboard",
+            "--idempotency-key",
+            "diagram-board",
+        ],
+        None,
+    )?;
+    let board = created["block"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing board ID"))?;
+    let overview = || run(&["whiteboard", "overview", "--doc", doc, board], None);
+    let before = overview()?;
+    let revision = before["whiteboard"]["revision"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing revision"))?;
+    let path = home.path().join("diagram.json");
+    let file = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("path is not UTF-8"))?;
+    let import = |mode: &[&str], input: &Value, error| -> anyhow::Result<Value> {
+        std::fs::write(&path, serde_json::to_vec(input)?)?;
+        let mut args = vec![
+            "whiteboard",
+            "diagram",
+            "import",
+            "--doc",
+            doc,
+            board,
+            "--if-revision",
+            revision,
+            "--file",
+            file,
+        ];
+        args.extend_from_slice(mode);
+        run(&args, error)
+    };
+    let mut input = json!({"version":1,"origin":[100,100],"nodes":[
+        {"id":"start","label":"Start"},{"id":"check","label":"Check","shape":"diamond"},{"id":"done","label":"Done"}
+    ],"edges":[{"from":"start","to":"check","id":"next"},{"from":"check","to":"done"}]});
+    assert_eq!(
+        import(&["--dry-run"], &input, None)?,
+        import(&["--dry-run"], &input, None)?
+    );
+    input["edges"][1]["to"] = json!("missing");
+    import(
+        &["--idempotency-key", "import-diagram"],
+        &input,
+        Some("invalid_input"),
+    )?;
+    assert_eq!(overview()?, before);
+    input["edges"][1]["to"] = json!("done");
+    let applied = import(&["--idempotency-key", "import-diagram"], &input, None)?;
+    assert_eq!(
+        import(&["--idempotency-key", "import-diagram"], &input, None)?,
+        applied
+    );
+    let get = |reference: &str| -> anyhow::Result<Value> {
+        let id = applied["apply"]["references"][reference]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing {reference} ID"))?;
+        Ok(run(
+            &[
+                "whiteboard",
+                "inspect",
+                "--doc",
+                doc,
+                board,
+                "--element",
+                id,
+            ],
+            None,
+        )?["whiteboard"]["element"]
+            .clone())
+    };
+    let start = get("start")?;
+    let check = get("check")?;
+    let next = get("next")?;
+    assert_eq!(start["label"], "Start");
+    assert_eq!(check["kind"], "diamond");
+    assert_eq!(check["bounds"], json!([330.0, 100.0, 144.0, 64.0]));
+    assert_eq!(next["start_anchor"]["element"], start["id"]);
+    assert_eq!(next["end_anchor"]["element"], check["id"]);
+    Ok(())
+}
+
+#[test]
 fn whiteboard_apply_reports_only_overlap_changes() -> anyhow::Result<()> {
     use serde_json::{Value, json};
 

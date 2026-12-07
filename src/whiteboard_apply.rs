@@ -1,3 +1,7 @@
+mod diagram;
+
+pub(crate) use diagram::Diagram;
+
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
@@ -677,20 +681,21 @@ fn segment(
     })
 }
 
+fn valid_reference(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= 64
+        && alias
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
 fn insert(
     scene: &mut Scene,
     refs: &mut HashMap<String, u64>,
     reference: Option<&str>,
     mut element: Element,
 ) -> Result<(), &'static str> {
-    if reference.is_some_and(|alias| {
-        alias.is_empty()
-            || alias.len() > 64
-            || !alias
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            || refs.contains_key(alias)
-    }) {
+    if reference.is_some_and(|alias| !valid_reference(alias) || refs.contains_key(alias)) {
         return Err("use unique references of 1–64 letters, digits, underscores or hyphens");
     }
     let highest = scene

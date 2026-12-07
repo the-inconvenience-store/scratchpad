@@ -13,7 +13,7 @@ use crate::{
     block_structure::BlockCatalog,
     cli::capture_help,
     collaboration::SuggestionReceipt,
-    whiteboard_apply::{ApplyReply, WhiteboardPatch},
+    whiteboard_apply::{ApplyReply, Diagram, WhiteboardPatch},
     whiteboard_digest::WhiteboardDigest,
     whiteboard_revert::RevertReply,
     workspace::{BlockUpdateReceipt, QueryFailure, TextBlockRead, VERSION, WireResponse},
@@ -96,6 +96,7 @@ commands! {
     "whiteboard overview": Read, Json, "sp whiteboard overview --doc doc_2 blk_1 --json";
     "whiteboard inspect": Read, Json, "sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
     "whiteboard apply": Write, Json, "sp whiteboard apply --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --dry-run --json" => ApplyReply;
+    "whiteboard diagram import": Write, Json, "sp whiteboard diagram import --doc doc_2 blk_1 --if-revision rev_2_5 --file flow.json --dry-run --json" => ApplyReply;
     "whiteboard suggest": Approval, Json, "sp whiteboard suggest --session \"$session\" --title 'Connect source to sink' --doc doc_2 blk_1 --if-revision rev_2_5 --file patch.json --idempotency-key review-01 --json" => SuggestionReceipt;
     "whiteboard render": File, Json, "sp whiteboard render --doc doc_2 blk_1 --at rev_2_5 --bounds 0,0,960,540 --output review.png --json";
     "whiteboard session request": Approval, Json, "sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --agent 'Diagram reviewer' --mode suggest --minutes 30 --json";
@@ -222,7 +223,10 @@ impl Command {
         }
         if matches!(
             self.path,
-            "block update" | "whiteboard apply" | "whiteboard suggest"
+            "block update"
+                | "whiteboard apply"
+                | "whiteboard suggest"
+                | "whiteboard diagram import"
         ) {
             schemas.insert("request", self.schema_id("request"));
         }
@@ -306,7 +310,10 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                     Some(
                         if matches!(
                             command.path,
-                            "block update" | "whiteboard apply" | "whiteboard suggest"
+                            "block update"
+                                | "whiteboard apply"
+                                | "whiteboard suggest"
+                                | "whiteboard diagram import"
                         ) {
                             "request"
                         } else {
@@ -330,6 +337,9 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitCode> {
                     if matches!(command.path, "whiteboard apply" | "whiteboard suggest") =>
                 {
                     Some(("request", schema_for!(WhiteboardPatch)))
+                }
+                Some("request") if command.path == "whiteboard diagram import" => {
+                    Some(("request", schema_for!(Diagram)))
                 }
                 Some("response") => command.response.map(|source| ("response", source())),
                 Some("digest") if command.path == "whiteboard watch" => {
