@@ -1491,6 +1491,32 @@ fn portable_document_preserves_image_pixels_without_the_source_profile() -> anyh
         )?,
         "/block",
     )?;
+    std::fs::write(directory.path().join("seed.txt"), "seed")?;
+    let text = value(
+        &sp(
+            home,
+            &[
+                "block",
+                "create",
+                "--doc",
+                &doc,
+                "--idempotency-key",
+                "large-text",
+                "--file",
+                "seed.txt",
+            ],
+        )?,
+        "/block",
+    )?;
+    let text_row = text
+        .strip_prefix("blk_")
+        .ok_or_else(|| anyhow::anyhow!("invalid fixture Block"))?
+        .parse::<i64>()?;
+    let large_body = "τ\n".repeat(400_000);
+    rusqlite::Connection::open(home.join("Library/Application Support/dev.Scratchpad.Scratchpad/blocks.sqlite3"))?.execute(
+        "UPDATE blocks SET body=?1 WHERE id=(SELECT block_id FROM block_identities WHERE public_id=?2)",
+        rusqlite::params![large_body,text_row],
+    )?;
     let image = directory.path().join("explicit.png");
     let filename = image
         .to_str()
@@ -1562,6 +1588,30 @@ fn portable_document_preserves_image_pixels_without_the_source_profile() -> anyh
     let mut broken: Value = serde_json::from_reader(std::fs::File::open(
         directory.path().join("project.scratchpad"),
     )?)?;
+    let asset = value(&broken, "/blocks/0/scene/elements/0/kind/image/src")?;
+    let mut corrupt = broken.clone();
+    corrupt["assets"][&asset] = "not base64".into();
+    std::fs::write(
+        directory.path().join("corrupt.scratchpad"),
+        serde_json::to_vec(&corrupt)?,
+    )?;
+    let mut oversized_ids = broken.clone();
+    oversized_ids["blocks"][0]["scene"]["next_element_id"] = (u64::MAX - 1).into();
+    std::fs::write(
+        directory.path().join("counter.scratchpad"),
+        serde_json::to_vec(&oversized_ids)?,
+    )?;
+    let mut deep = broken.clone();
+    let elements = deep["blocks"][0]["scene"]["elements"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("expected board elements"))?;
+    for id in 1..=65 {
+        elements.push(serde_json::json!({"id":id,"kind":{"rect":{"x":5,"y":5,"w":10,"h":10,"width":2}},"mindmap":{"parent":(id>1).then_some(id-1),"side":"right"}}));
+    }
+    std::fs::write(
+        directory.path().join("depth.scratchpad"),
+        serde_json::to_vec(&deep)?,
+    )?;
     broken["blocks"][0]["scene"]["elements"][0]["kind"]["image"]["src"] =
         "/unmanaged/image.png".into();
     std::fs::write(
@@ -1602,21 +1652,44 @@ fn portable_document_preserves_image_pixels_without_the_source_profile() -> anyh
         "/blocks/0/id",
     )?;
     assert_eq!(render(home, &doc, &board, "after.png")?, before);
-    let baseline = sp(home, &["doc", "list"])?;
-    let rejected = run(
+    let history = sp(home, &["history", "list", "--limit", "1"])?;
+    assert_eq!(history["history"]["changes"][0]["document"], doc);
+    assert_eq!(history["history"]["changes"][0]["board"], board);
+    assert_eq!(
+        history["history"]["changes"][0]["affected"]["elements"][0]["element"],
+        "el_0"
+    );
+    sp(
         home,
-        &[
-            "doc",
-            "import",
-            "--file",
-            "incomplete.scratchpad",
-            "--idempotency-key",
-            "missing",
-        ],
+        &["doc", "export", &doc, "--output", "restored.scratchpad"],
     )?;
-    assert!(!rejected.status.success());
-    let error: Value = serde_json::from_slice(&rejected.stderr)?;
-    assert_eq!(error["error"]["code"], "invalid_input");
+    let restored: Value = serde_json::from_reader(std::fs::File::open(
+        directory.path().join("restored.scratchpad"),
+    )?)?;
+    assert_eq!(restored["blocks"][1]["body"], large_body);
+    let baseline = sp(home, &["doc", "list"])?;
+    for (file, message) in [
+        ("incomplete.scratchpad", "no matching portable asset"),
+        ("corrupt.scratchpad", "not valid base64"),
+        ("counter.scratchpad", "element IDs are exhausted"),
+        ("depth.scratchpad", "exceeds 64 levels"),
+    ] {
+        let rejected = run(
+            home,
+            &[
+                "doc",
+                "import",
+                "--file",
+                file,
+                "--idempotency-key",
+                "missing",
+            ],
+        )?;
+        assert!(!rejected.status.success());
+        let error: Value = serde_json::from_slice(&rejected.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_input");
+        assert!(value(&error, "/error/message")?.contains(message));
+    }
     assert_eq!(sp(home, &["doc", "list"])?, baseline);
     Ok(())
 }

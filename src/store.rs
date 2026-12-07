@@ -60,6 +60,8 @@ pub enum StoreError {
     InspectDatabase(#[source] std::io::Error),
     #[error("the Scratchpad database needs upgrading")]
     WorkspaceNeedsUpgrade,
+    #[error("invalid portable image: {0:#}")]
+    InvalidPortableAsset(#[source] anyhow::Error),
 }
 
 impl StoreError {
@@ -1299,7 +1301,10 @@ impl Store {
             }
             return Ok(DocumentCreation::Replayed { public_id, title });
         }
-        let paths = bundle.stage(&self.whiteboard_assets_path())?;
+        let assets = bundle
+            .validate_assets()
+            .map_err(StoreError::InvalidPortableAsset)?;
+        let paths = crate::portable::persist_bundle_assets(&self.whiteboard_assets_path(), assets)?;
         let document = insert_document(&transaction, bundle.title.clone(), None, false)?;
         let blocks = bundle.into_blocks(document.id, &paths)?;
         let cache = WhiteboardBlockCache::default();
@@ -1314,6 +1319,7 @@ impl Store {
                 &mut pending,
             )?;
         }
+        whiteboard_watch::record_changes(&transaction, &pending.changed, "agent", None)?;
         transaction.execute(
             "INSERT INTO portable_import_receipts(request_key,digest,public_id,title) VALUES (?1,?2,?3,?4)",
             params![key,&digest[..],document.public_id,document.title],

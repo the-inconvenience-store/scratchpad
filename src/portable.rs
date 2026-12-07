@@ -17,11 +17,15 @@ use crate::{
     model::{Block, BlockKind, contains_block_marker},
     store::Store,
     whiteboard_apply::{AppliedPatch, BoardPlan, GuardedApply},
-    workspace::{DocumentResponse, DocumentResult, TEXT_LIMIT, parse_id, parse_revision},
+    workspace::{DocumentResponse, DocumentResult, parse_id, parse_revision},
 };
 
 pub(crate) const ASSET_LIMIT: usize = 3 * 1024 * 1024;
 pub(crate) const BUNDLE_LIMIT: usize = 6 * 1024 * 1024;
+const PORTABLE_PNG_LIMIT: usize = BUNDLE_LIMIT / 4 * 3;
+const MANAGED_SOURCE_LIMIT: usize = 8 * 1024 * 1024;
+const BUNDLE_PIXEL_LIMIT: u64 = 32 * 1024 * 1024;
+const MAX_ELEMENT_ID: u64 = i64::MAX as u64;
 const PIXEL_LIMIT: u64 = 12 * 1024 * 1024;
 const FORMAT_VERSION: u32 = 1;
 
@@ -144,6 +148,7 @@ impl Bundle {
         };
         let mut ids = HashMap::<PathBuf, String>::new();
         let mut asset_bytes = 0;
+        let mut asset_pixels = 0;
         for block in blocks.into_iter().filter(|block| block.id.is_some()) {
             bundle.blocks.push(match block.kind {
                 BlockKind::Text => PortableBlock::Text {
@@ -172,26 +177,15 @@ impl Bundle {
                                     }
                                     std::collections::hash_map::Entry::Vacant(entry) => {
                                         let path = entry.key();
-                                        let source = read_limited(File::open(path)?, ASSET_LIMIT)?;
-                                        let bytes = if path
-                                            .extension()
-                                            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-                                        {
-                                            png(crate::whiteboard_render::decode_svg(
-                                                File::open(path)?,
-                                                PIXEL_LIMIT,
-                                            )?)?
-                                        } else if image::guess_format(&source).ok()
-                                            == Some(ImageFormat::Png)
-                                        {
-                                            raster(&source)?;
-                                            source
-                                        } else {
-                                            png(raster(&source)?)?
-                                        };
+                                        let (bytes, pixels) = portable_png(path)?;
                                         let id = asset_id(&bytes);
                                         if !bundle.assets.contains_key(&id) {
                                             asset_bytes += bytes.len().div_ceil(3) * 4;
+                                            asset_pixels += pixels;
+                                            ensure!(
+                                                asset_pixels <= BUNDLE_PIXEL_LIMIT,
+                                                "portable bundle exceeds the decoded image budget"
+                                            );
                                             ensure!(
                                                 asset_bytes <= BUNDLE_LIMIT,
                                                 "portable bundle exceeds the 6 MiB limit"
@@ -262,8 +256,8 @@ impl Bundle {
             match block {
                 PortableBlock::Text { body, syntax, .. } => {
                     ensure!(
-                        body.len() <= TEXT_LIMIT && !contains_block_marker(body),
-                        "portable text Block exceeds the limit or contains a reserved separator"
+                        !contains_block_marker(body),
+                        "portable text Block contains a reserved separator"
                     );
                     ensure!(
                         !syntax.is_empty() && syntax.len() <= 128,
@@ -294,19 +288,21 @@ impl Bundle {
         Ok(())
     }
 
-    pub(crate) fn stage(&self, root: &Path) -> Result<HashMap<String, String>> {
-        let mut paths = HashMap::new();
+    pub(crate) fn validate_assets(&self) -> Result<Vec<(&str, Vec<u8>)>> {
+        let mut validated = Vec::with_capacity(self.assets.len());
+        let mut pixels = BUNDLE_PIXEL_LIMIT;
         for (id, encoded) in &self.assets {
-            let bytes = decode_bytes(encoded)?;
+            let bytes = decode_bytes(encoded, PORTABLE_PNG_LIMIT)?;
             ensure!(
                 asset_id(&bytes) == *id
                     && image::guess_format(&bytes).ok() == Some(ImageFormat::Png),
                 "portable asset bytes do not match their PNG ID"
             );
-            raster(&bytes)?;
-            paths.insert(id.clone(), persist(root, id, &bytes)?);
+            let image = raster_with_budget(&bytes, pixels.min(PIXEL_LIMIT))?;
+            pixels -= u64::from(image.width()) * u64::from(image.height());
+            validated.push((id.as_str(), bytes));
         }
-        Ok(paths)
+        Ok(validated)
     }
 
     pub(crate) fn into_blocks(
@@ -395,7 +391,7 @@ fn validate_scene(scene: &Scene) -> Result<()> {
     for element in &scene.elements {
         let (left, top, right, bottom) = element.world_bounds();
         ensure!(
-            element.id < u64::MAX - 1 && by_id.insert(element.id, element).is_none(),
+            element.id <= MAX_ELEMENT_ID && by_id.insert(element.id, element).is_none(),
             "portable Whiteboard has duplicate or exhausted element IDs"
         );
         ensure!(
@@ -427,10 +423,10 @@ fn validate_scene(scene: &Scene) -> Result<()> {
         }
     }
     ensure!(
-        scene.next_element_id < u64::MAX,
+        scene.next_element_id <= MAX_ELEMENT_ID,
         "portable Whiteboard element IDs are exhausted"
     );
-    let mut visited = HashMap::new();
+    let mut depths = HashMap::<u64, usize>::new();
     for element in &scene.elements {
         if let ElementKind::Line(segment) | ElementKind::Arrow(segment) = &element.kind {
             for anchor in [segment.start_anchor, segment.end_anchor]
@@ -445,22 +441,37 @@ fn validate_scene(scene: &Scene) -> Result<()> {
                 );
             }
         }
-        if element.mindmap.is_some() {
+        if element.mindmap.is_some() && !depths.contains_key(&element.id) {
             let mut cursor = Some(element.id);
+            let mut chain = Vec::new();
+            let mut depth = 0;
             while let Some(id) = cursor {
-                if let Some(&start) = visited.get(&id) {
-                    ensure!(
-                        start != element.id,
-                        "portable Whiteboard contains a cyclic mind map"
-                    );
+                if let Some(&known) = depths.get(&id) {
+                    depth = known;
                     break;
                 }
-                visited.insert(id, element.id);
-                let node = by_id
+                ensure!(
+                    !chain.contains(&id),
+                    "portable Whiteboard contains a cyclic mind map"
+                );
+                ensure!(
+                    chain.len() < 64,
+                    "portable Whiteboard mind map exceeds 64 levels"
+                );
+                chain.push(id);
+                cursor = by_id
                     .get(&id)
                     .and_then(|node| node.mindmap)
-                    .context("portable Whiteboard contains a missing mind-map parent")?;
-                cursor = node.parent;
+                    .context("portable Whiteboard contains a missing mind-map parent")?
+                    .parent;
+            }
+            ensure!(
+                depth + chain.len() <= 64,
+                "portable Whiteboard mind map exceeds 64 levels"
+            );
+            for id in chain.into_iter().rev() {
+                depth += 1;
+                depths.insert(id, depth);
             }
         }
     }
@@ -474,21 +485,62 @@ pub(crate) fn read_limited(reader: impl std::io::Read, max: usize) -> Result<Vec
     Ok(bytes)
 }
 
+fn portable_png(path: &Path) -> Result<(Vec<u8>, u64)> {
+    let file = File::open(path)?;
+    let (decoded, raw_png) = if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        (
+            crate::whiteboard_render::decode_svg(file, PIXEL_LIMIT)?,
+            None,
+        )
+    } else {
+        let raw = read_limited(file, MANAGED_SOURCE_LIMIT)?;
+        let decoded = raster(&raw)?;
+        (
+            decoded,
+            (image::guess_format(&raw).ok() == Some(ImageFormat::Png)).then_some(raw),
+        )
+    };
+    let pixels = u64::from(decoded.width()) * u64::from(decoded.height());
+    let bytes = match raw_png {
+        Some(bytes) => bytes,
+        None => png(decoded)?,
+    };
+    ensure!(
+        bytes.len() <= PORTABLE_PNG_LIMIT,
+        "managed PNG exceeds the portable bundle budget"
+    );
+    Ok((bytes, pixels))
+}
+
 fn raster(bytes: &[u8]) -> Result<DynamicImage> {
+    raster_with_budget(bytes, PIXEL_LIMIT)
+}
+
+fn raster_with_budget(bytes: &[u8], pixels: u64) -> Result<DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    ensure!(
+        matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)),
+        "use PNG or JPEG image bytes"
+    );
     let mut limits = Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(PIXEL_LIMIT * 8);
+    limits.max_alloc = Some(pixels * 8);
     reader.limits(limits);
     let mut decoder = reader
         .into_decoder()
         .context("expected a supported raster image")?;
     let (width, height) = decoder.dimensions();
     ensure!(
-        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= PIXEL_LIMIT,
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= pixels,
         "image exceeds the decoded pixel limit"
     );
+    let mut allocation = Limits::default();
+    allocation.max_alloc = Some(pixels * 8);
+    allocation.reserve(decoder.total_bytes())?;
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
@@ -500,21 +552,21 @@ fn png(image: DynamicImage) -> Result<Vec<u8>> {
     image.write_to(&mut bytes, ImageFormat::Png)?;
     let bytes = bytes.into_inner();
     ensure!(
-        bytes.len() <= ASSET_LIMIT,
+        bytes.len() <= PORTABLE_PNG_LIMIT,
         "image exceeds the managed PNG size limit"
     );
     Ok(bytes)
 }
 
-fn decode_bytes(encoded: &str) -> Result<Vec<u8>> {
+fn decode_bytes(encoded: &str, limit: usize) -> Result<Vec<u8>> {
     ensure!(
-        encoded.len() <= ASSET_LIMIT.div_ceil(3) * 4,
+        encoded.len() <= limit.div_ceil(3) * 4,
         "image exceeds the encoded byte limit"
     );
     let bytes = STANDARD
         .decode(encoded)
         .context("image bytes are not valid base64")?;
-    ensure!(bytes.len() <= ASSET_LIMIT, "image exceeds the byte limit");
+    ensure!(bytes.len() <= limit, "image exceeds the byte limit");
     Ok(bytes)
 }
 
@@ -527,25 +579,44 @@ fn asset_id(bytes: &[u8]) -> String {
     id
 }
 
+pub(crate) fn persist_bundle_assets(
+    root: &Path,
+    assets: Vec<(&str, Vec<u8>)>,
+) -> Result<HashMap<String, String>> {
+    assets
+        .into_iter()
+        .map(|(id, bytes)| Ok((id.to_owned(), persist(root, id, &bytes)?)))
+        .collect()
+}
+
 fn persist(root: &Path, id: &str, bytes: &[u8]) -> Result<String> {
     fs::create_dir_all(root)?;
     let root = root.canonicalize()?;
     let path = root.join(format!("{id}.png"));
-    if !path.exists() {
+    let written = if !path.exists() {
         let mut temp = tempfile::NamedTempFile::new_in(&root)?;
         temp.write_all(bytes)?;
         temp.as_file().sync_all()?;
         match temp.persist_noclobber(&path) {
-            Ok(_) => {}
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Ok(_) => true,
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => false,
             Err(error) => return Err(error.into()),
         }
-    }
+    } else {
+        false
+    };
     ensure!(
-        fs::symlink_metadata(&path)?.file_type().is_file()
-            && read_limited(File::open(&path)?, ASSET_LIMIT)? == bytes,
+        written
+            || (fs::symlink_metadata(&path)?.file_type().is_file()
+                && read_limited(File::open(&path)?, PORTABLE_PNG_LIMIT)? == bytes),
         "existing managed image does not match its expected bytes"
     );
+    File::open(&root)?.sync_all()?;
+    File::open(
+        root.parent()
+            .context("managed image directory has no parent")?,
+    )?
+    .sync_all()?;
     Ok(path
         .to_str()
         .context("managed image path is not UTF-8")?
@@ -613,7 +684,7 @@ impl ImportAsset {
 
 impl AssetPlan<'_> {
     pub(crate) fn apply(self, scene: &mut Scene, root: &Path) -> Result<AppliedPatch> {
-        let raw = decode_bytes(self.bytes)?;
+        let raw = decode_bytes(self.bytes, ASSET_LIMIT)?;
         let image = raster(&raw)?;
         let (width, height) = (image.width() as f32, image.height() as f32);
         let scale = (512. / width.max(height)).min(1.);

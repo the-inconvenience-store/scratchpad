@@ -920,6 +920,17 @@ impl DocumentWrite {
                     None,
                 ));
             }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<StoreError>(),
+                    Some(StoreError::InvalidPortableAsset(_))
+                ) =>
+            {
+                return Ok((
+                    DocumentResponse::error("invalid_input", format!("{error:#}")),
+                    None,
+                ));
+            }
             Err(error) => return Err(error),
         };
         Ok((

@@ -305,10 +305,10 @@ Usage: sp doc export <id> --output <new-file> [--json]
        sp doc import --file <bundle> --idempotency-key <key> [--json]
 
 Export a committed version 1 document bundle with managed Whiteboard images.
-Import creates a closed document with new document and Block IDs. Links back
-to that document stay live; cards linking outside it keep their labels but
-not their links. Bundles are limited to 6 MiB and never overwrite output
-files. Retry import with the same key and bundle after an unknown outcome.
+Import creates a closed document with new document and Block IDs. Page cards
+keep their appearance; cross-document links do not transfer. Bundles are
+limited to 6 MiB and never overwrite output files. Retry import with the
+same key and bundle after an unknown outcome.
 Use - to read an import from stdin. See sp docs doc import --schema.
 
 Example: sp doc export doc_2 --output project.scratchpad --json";
@@ -375,7 +375,7 @@ fn run_whiteboard_asset(args: &[OsString], help: &mut dyn Write) -> Result<ExitC
     const USAGE:&str = "\
 Usage: sp whiteboard asset import --doc <id> <board> --file <image> --at <x,y> --if-revision <revision> --idempotency-key <key> [--json]
 
-Import explicit raster image bytes as a managed PNG in the Whiteboard.
+Import explicit PNG or JPEG bytes as a managed PNG in the Whiteboard.
 Use - for stdin. Image input is limited to 3 MiB and 12 megapixels. The
 image keeps its aspect ratio, with the longest side at most 512 world units.
 Set --at to the image's top left. The receipt identifies the image element.
