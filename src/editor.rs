@@ -155,14 +155,16 @@ impl Scratchpad {
         };
         let replacement = SharedString::from(change.body.as_str());
         let editor_document = self.editor.update(cx, |editor, cx| {
-            let selection = editor.selected_range();
-            let reversed = !selection.is_empty() && editor.cursor() == selection.start;
-            let scroll = editor.scroll_offset();
-            editor.set_selected_range(range.clone(), cx);
-            editor.replace(replacement, window, cx);
-            let (start, end) = (adjust(selection.start), adjust(selection.end));
-            editor.set_selected_range(if reversed { end..start } else { start..end }, cx);
-            editor.set_scroll_offset(scroll, cx);
+            if self.blocks[index].body != change.body {
+                let selection = editor.selected_range();
+                let reversed = !selection.is_empty() && editor.cursor() == selection.start;
+                let scroll = editor.scroll_offset();
+                editor.set_selected_range(range.clone(), cx);
+                editor.replace_in_own_undo_step(replacement, window, cx);
+                let (start, end) = (adjust(selection.start), adjust(selection.end));
+                editor.set_selected_range(if reversed { end..start } else { start..end }, cx);
+                editor.set_scroll_offset(scroll, cx);
+            }
             editor.value()
         });
         self.blocks[index].body = change.body;
