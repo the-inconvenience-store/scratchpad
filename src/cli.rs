@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     process::ExitCode,
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -20,10 +22,11 @@ use crate::{
     search_cli::parse_search,
     theme_preferences::ThemeRequest,
     whiteboard_cli::{WhiteboardRequest, parse_inspection},
+    whiteboard_watch::{BoardChange, WatchRequest},
     workspace::{
         DocumentCommand, DocumentDeletion, DocumentQuery, DocumentResponse, DocumentResult,
         DocumentSummary, DocumentTab, DocumentWrite, TEXT_LIMIT, TabAction, TextBlockCommand,
-        Workspace,
+        VERSION, Workspace,
     },
 };
 
@@ -90,7 +93,7 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
             if arg == "whiteboard"
                 && matches!(
                     command.to_str(),
-                    Some("overview" | "inspect" | "--help" | "-h")
+                    Some("overview" | "inspect" | "watch" | "--help" | "-h")
                 )
                 && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
@@ -530,10 +533,16 @@ Example: sp search 'release notes' --limit 10 --json";
 }
 
 fn run_whiteboards(args: &[OsString]) -> Result<ExitCode> {
+    if let [command, rest @ ..] = args
+        && command == "watch"
+    {
+        return run_whiteboard_watch(rest);
+    }
     const USAGE: &str = "\
 Usage: sp whiteboard overview --doc <id> <board> [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--json]
        sp whiteboard inspect --doc <id> <board> --element <id> [--json]
+       sp whiteboard watch --help
 
 Inspect world coordinates without moving the viewport. Finished edits in the active document are saved before reading.
 An element ID is scoped to its Whiteboard. To continue a region read, reuse the same bounds and pass next_cursor.
@@ -547,6 +556,134 @@ Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
     }
     let command = parse_inspection(args).map(DocumentCommand::Whiteboard);
     output_response(execute_command(command, USAGE), json)
+}
+
+fn run_whiteboard_watch(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] --ndjson
+
+Stream committed edits without moving the viewport or invoking an agent. Stop with Ctrl-C.
+The ready line provides a baseline; checkpoint a change cursor only after handling that change.
+If a cursor expires, inspect the Whiteboard again and start without --since.
+
+Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
+    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let parse = || {
+        let [flag, document, board, options @ ..] = args else {
+            return None;
+        };
+        if flag != "--doc" {
+            return None;
+        }
+        let mut ndjson = false;
+        let mut since = None;
+        let mut options = options.iter();
+        while let Some(option) = options.next() {
+            match option.to_str()? {
+                "--ndjson" if !ndjson => ndjson = true,
+                "--since" if since.is_none() => since = Some(options.next()?.to_str()?.to_owned()),
+                _ => return None,
+            }
+        }
+        ndjson.then_some((
+            document.to_str()?.to_owned(),
+            board.to_str()?.to_owned(),
+            since,
+        ))
+    };
+    let Some((document, board, mut since)) = parse() else {
+        return output_response(DocumentResponse::error("invalid_input", USAGE), true);
+    };
+    let workspace = match Workspace::discover() {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            return output_response(
+                DocumentResponse::error("workspace_error", format!("{error:#}")),
+                true,
+            );
+        }
+    };
+    let mut stdout = io::stdout().lock();
+    let mut started = false;
+    loop {
+        let command = DocumentCommand::Watch(WatchRequest::WhiteboardWatchPoll {
+            document: document.clone(),
+            board: board.clone(),
+            since: since.clone(),
+        });
+        let response = workspace.execute(command).unwrap_or_else(|error| {
+            DocumentResponse::error("workspace_error", format!("{error:#}"))
+        });
+        let watch = match response.result {
+            DocumentResult::Watch { watch } => watch,
+            DocumentResult::Error { ref error } if started && error.code == "busy" => {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            DocumentResult::Error { .. } => return output_response(response, true),
+            _ => {
+                return output_response(
+                    DocumentResponse::error(
+                        "unsupported_version",
+                        "workspace owner did not return a Whiteboard watch page",
+                    ),
+                    true,
+                );
+            }
+        };
+        if !started {
+            let ready = serde_json::json!({
+                "version": VERSION,
+                "type": "ready",
+                "document": document,
+                "board": board,
+                "cursor": since.as_deref().unwrap_or(&watch.cursor),
+                "revision": watch.revision,
+            });
+            if !write_ndjson(&mut stdout, &ready)? {
+                return Ok(ExitCode::SUCCESS);
+            }
+            started = true;
+        }
+        #[derive(serde::Serialize)]
+        struct ChangeLine<'a> {
+            version: u32,
+            #[serde(rename = "type")]
+            kind: &'static str,
+            #[serde(flatten)]
+            change: &'a BoardChange,
+        }
+        let empty = watch.changes.is_empty();
+        for change in &watch.changes {
+            if !write_ndjson(
+                &mut stdout,
+                &ChangeLine {
+                    version: VERSION,
+                    kind: "change",
+                    change,
+                },
+            )? {
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+        since = Some(watch.cursor);
+        if empty {
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+fn write_ndjson(output: &mut impl io::Write, item: &impl serde::Serialize) -> Result<bool> {
+    let mut line = serde_json::to_vec(item)?;
+    line.push(b'\n');
+    match output.write_all(&line).and_then(|()| output.flush()) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn run_themes(args: &[OsString]) -> Result<ExitCode> {
@@ -646,6 +783,7 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
                     writeln!(stdout, "{}", theme.selected)?;
                 }
             }
+            DocumentResult::Watch { .. } => bail!("Whiteboard watch requires --ndjson"),
             DocumentResult::Error { .. } => {}
         }
     }

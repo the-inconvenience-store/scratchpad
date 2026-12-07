@@ -21,6 +21,7 @@ mod store;
 mod theme_preferences;
 mod whiteboard;
 mod whiteboard_cli;
+mod whiteboard_watch;
 mod workspace;
 
 use std::{

@@ -18,6 +18,7 @@ mod store;
 mod theme_preferences;
 mod whiteboard;
 mod whiteboard_cli;
+mod whiteboard_watch;
 mod workspace;
 
 use std::process::ExitCode;
@@ -199,6 +200,12 @@ fn run_app() -> Result<()> {
                                 let _ = reply.send(error);
                                 continue;
                             }
+                            let store = query_store.clone();
+                            cx.background_executor().spawn(async move {
+                                command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
+                            }).await
+                        }
+                        DocumentCommand::Watch(command) => {
                             let store = query_store.clone();
                             cx.background_executor().spawn(async move {
                                 command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))

@@ -30,13 +30,14 @@ use crate::{
     },
     theme_preferences::{ThemeReport, ThemeRequest},
     whiteboard_cli::{WhiteboardReport, WhiteboardRequest},
+    whiteboard_watch::{WatchBatch, WatchRequest},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_LIMIT: u64 = 8 * 1024 * 1024;
 pub(crate) const TEXT_LIMIT: usize = 1024 * 1024;
 const RESPONSE_LIMIT: u64 = 16 * 1024 * 1024;
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -367,6 +368,7 @@ pub(crate) enum DocumentCommand {
     Diagnostics(DiagnosticsRequest),
     Deletion(DocumentDeletion),
     Theme(ThemeRequest),
+    Watch(WatchRequest),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -640,6 +642,9 @@ pub(crate) enum DocumentResult {
     Theme {
         theme: ThemeReport,
     },
+    Watch {
+        watch: WatchBatch,
+    },
     Error {
         error: QueryError,
     },
@@ -655,7 +660,7 @@ pub(crate) struct DocumentResponse {
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 #[error("{message}")]
 pub(crate) struct QueryError {
-    code: String,
+    pub(crate) code: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_revision: Option<String>,
@@ -858,6 +863,7 @@ impl Workspace {
                 let store = if matches!(
                     command,
                     DocumentCommand::Deletion(DocumentDeletion::PreviewDocumentDeletion { .. })
+                        | DocumentCommand::Watch(_)
                 ) {
                     match Store::open_existing_workspace(&owner.directory) {
                         Ok(Some(store)) => store,
@@ -870,7 +876,7 @@ impl Workspace {
                         Err(StoreError::WorkspaceNeedsUpgrade) => {
                             return Ok(DocumentResponse::error(
                                 "workspace_upgrade_required",
-                                "open Scratchpad to upgrade the workspace before previewing deletion",
+                                "open Scratchpad to upgrade the workspace before reading it",
                             ));
                         }
                         Err(error) => return Err(error.into()),
@@ -897,6 +903,7 @@ impl Workspace {
                         Err(message) => Ok(DocumentResponse::error("invalid_input", message)),
                     },
                     DocumentCommand::Theme(command) => command.execute(&store),
+                    DocumentCommand::Watch(command) => command.execute(&store).map_err(Into::into),
                 }
             }
             WorkspaceAccess::Occupied(file) => {

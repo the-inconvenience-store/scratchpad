@@ -21,6 +21,7 @@ use crate::{
     documents::Document,
     model::{Block, BlockKind},
     search_cli::{SearchHit, SearchOverlay},
+    whiteboard_watch::{self, Affected, WatchBatch, WatchError},
 };
 
 const DATABASE_FILENAME: &str = "blocks.sqlite3";
@@ -126,7 +127,22 @@ struct WhiteboardElementCache {
 }
 
 type WhiteboardBlockCache = HashMap<i64, Vec<Arc<Element>>>;
-type PendingWhiteboardElementCache = HashMap<i64, Option<Vec<Arc<Element>>>>;
+#[derive(Default)]
+struct PendingWhiteboards {
+    cache: HashMap<i64, Option<Vec<Arc<Element>>>>,
+    changed: Vec<(i64, Affected)>,
+}
+
+impl PendingWhiteboards {
+    fn track(&mut self, row: i64, before: &[Arc<Element>], after: Option<Vec<Arc<Element>>>) {
+        if let Some(after) = &after
+            && let Some(affected) = Affected::between(before, after)
+        {
+            self.changed.push((row, affected));
+        }
+        self.cache.insert(row, after);
+    }
+}
 
 #[derive(serde::Serialize)]
 struct PersistedSceneRef<'a> {
@@ -353,6 +369,7 @@ impl Store {
             );
             ",
         )?;
+        connection.execute_batch(whiteboard_watch::SCHEMA)?;
         migrate_legacy_keybinding_ids(&connection)?;
         Ok(store)
     }
@@ -788,7 +805,7 @@ impl Store {
             return Ok(None);
         }
         whiteboard_elements.select_document(document_id);
-        let mut pending_whiteboard_elements = PendingWhiteboardElementCache::new();
+        let mut pending_whiteboard_elements = PendingWhiteboards::default();
         let mut connection = self.connect()?;
         // Reserve the SQLite writer before reading positions; a concurrent CLI
         // create must not invalidate an autosave's read snapshot.
@@ -866,16 +883,17 @@ impl Store {
                     "DELETE FROM blocks WHERE id = ?1 AND document_id = ?2",
                     params![block_id, document_id],
                 )?;
-                pending_whiteboard_elements.insert(*block_id, None);
+                pending_whiteboard_elements.cache.insert(*block_id, None);
             }
         }
         transaction.execute(
             "UPDATE documents SET updated_at = unixepoch() WHERE id = ?1",
             [document_id],
         )?;
+        whiteboard_watch::record_human_changes(&transaction, pending_whiteboard_elements.changed)?;
 
         transaction.commit()?;
-        for (block_id, elements) in pending_whiteboard_elements {
+        for (block_id, elements) in pending_whiteboard_elements.cache {
             if let Some(elements) = elements {
                 whiteboard_elements.blocks.insert(block_id, elements);
             } else {
@@ -1271,6 +1289,15 @@ impl Store {
         Ok(Some((hits, truncated)))
     }
 
+    pub(crate) fn read_whiteboard_changes(
+        &self,
+        document: i64,
+        board: i64,
+        cursor: Option<i64>,
+    ) -> Result<Result<WatchBatch, WatchError>, StoreError> {
+        whiteboard_watch::read(&mut self.connect_read_only()?, document, board, cursor)
+    }
+
     fn connect_read_only(&self) -> Result<Connection, StoreError> {
         Ok(Connection::open_with_flags(
             &self.path,
@@ -1539,7 +1566,7 @@ fn insert_block(
     position: usize,
     block: &Block,
     whiteboard_elements: &WhiteboardBlockCache,
-    pending_whiteboard_elements: &mut PendingWhiteboardElementCache,
+    pending_whiteboard_elements: &mut PendingWhiteboards,
 ) -> Result<i64, StoreError> {
     let (body, whiteboard_scene) = persisted_block_body(block)?;
     transaction.execute(
@@ -1564,7 +1591,7 @@ fn insert_block(
         whiteboard_scene.as_ref(),
         whiteboard_elements.get(&block_id).map(Vec::as_slice),
     )?;
-    pending_whiteboard_elements.insert(block_id, elements);
+    pending_whiteboard_elements.track(block_id, &[], elements);
     Ok(block_id)
 }
 
@@ -1574,7 +1601,7 @@ fn replace_blocks(
     blocks: &mut [Block],
     existing_positions: &BTreeMap<i64, i64>,
     whiteboard_elements: &WhiteboardBlockCache,
-    pending_whiteboard_elements: &mut PendingWhiteboardElementCache,
+    pending_whiteboard_elements: &mut PendingWhiteboards,
 ) -> Result<(), StoreError> {
     let mut retained_ids = BTreeSet::new();
     for block in blocks.iter_mut() {
@@ -1594,7 +1621,7 @@ fn replace_blocks(
                 [block_id],
             )?;
         }
-        pending_whiteboard_elements.insert(*block_id, None);
+        pending_whiteboard_elements.cache.insert(*block_id, None);
     }
     // Reinsert retained rows before generating new row IDs, so SQLite cannot
     // assign an ID that belongs to a retained Block later in the snapshot.
@@ -1661,9 +1688,17 @@ fn update_block(
     position: usize,
     block: &Block,
     whiteboard_elements: &WhiteboardBlockCache,
-    pending_whiteboard_elements: &mut PendingWhiteboardElementCache,
+    pending_whiteboard_elements: &mut PendingWhiteboards,
 ) -> Result<(), StoreError> {
     let (body, whiteboard_scene) = persisted_block_body(block)?;
+    let previous = match (block.id, &whiteboard_scene) {
+        (Some(row), Some(_)) => prior_whiteboard_elements(
+            transaction,
+            row,
+            whiteboard_elements.get(&row).map(Vec::as_slice),
+        )?,
+        _ => Cow::Borrowed(&[][..]),
+    };
     transaction.execute(
         "UPDATE blocks
          SET position = ?3,
@@ -1700,8 +1735,44 @@ fn update_block(
         whiteboard_scene.as_ref(),
         whiteboard_elements.get(&block_id).map(Vec::as_slice),
     )?;
-    pending_whiteboard_elements.insert(block_id, elements);
+    pending_whiteboard_elements.track(block_id, &previous, elements);
     Ok(())
+}
+
+fn prior_whiteboard_elements<'a>(
+    transaction: &Transaction<'_>,
+    row: i64,
+    cached: Option<&'a [Arc<Element>]>,
+) -> Result<Cow<'a, [Arc<Element>]>, StoreError> {
+    let split = match cached {
+        Some(elements) => Cow::Borrowed(elements),
+        None => Cow::Owned(read_scene_elements(transaction, row, Arc::new)?),
+    };
+    if !split.is_empty() {
+        return Ok(split);
+    }
+    // A legacy board still has inline elements. Moving them to the split
+    // storage table must not look like a GUI edit.
+    let legacy: Option<String> = transaction
+        .query_row(
+            "SELECT CASE WHEN json_valid(body) THEN
+            CASE WHEN json_array_length(body, '$.elements') > 0 THEN body END
+         END FROM blocks WHERE id = ?1 AND kind = 'whiteboard'",
+            [row],
+            |entry| entry.get(0),
+        )
+        .optional()?
+        .flatten();
+    match legacy {
+        Some(body) => Ok(Cow::Owned(
+            serde_json::from_str::<Scene>(&body)?
+                .elements
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+        )),
+        None => Ok(split),
+    }
 }
 
 fn set_active_tab(transaction: &Transaction<'_>, document_id: i64) -> Result<(), StoreError> {
@@ -2320,6 +2391,62 @@ mod tests {
                 {{"id":2,"kind":{{"rect":{{"x":20.0,"y":0.0,"w":10.0,"h":10.0,"width":1.0}}}}}}
             ]}}"#
         )
+    }
+
+    #[test]
+    fn watch_replays_only_committed_element_changes_for_one_board() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("watch.sqlite3"))?;
+        let board = |first_x| Block {
+            id: None,
+            kind: BlockKind::Whiteboard,
+            body: whiteboard_with_two_elements(first_x),
+            syntax: "text".to_owned(),
+            syntax_manually_selected: false,
+        };
+        let mut blocks = store.save(vec![board(0.), board(60.)])?;
+        let read = |board, cursor| {
+            store
+                .read_whiteboard_changes(1, board, cursor)?
+                .map_err(|_| anyhow::anyhow!("expected a valid scoped cursor"))
+        };
+        let sequence = |cursor: &str| -> anyhow::Result<i64> {
+            Ok(cursor
+                .rsplit('_')
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("missing cursor sequence"))?
+                .parse()?)
+        };
+        let baseline = read(1, None)?;
+        assert!(baseline.changes.is_empty());
+        let saved_sequence = sequence(&baseline.cursor)?;
+
+        let mut first: Scene = serde_json::from_str(&blocks[0].body)?;
+        first.camera.x += 70.;
+        blocks[0].body = first.to_json();
+        blocks[1].body = whiteboard_with_two_elements(62.);
+        let mut blocks = store.save(blocks)?;
+        assert!(read(1, Some(saved_sequence))?.changes.is_empty());
+
+        blocks[0].body = whiteboard_with_two_elements(12.);
+        store.save(blocks)?;
+        let resumed = read(1, Some(saved_sequence))?;
+        let changes = serde_json::to_value(&resumed.changes)?;
+        assert_eq!(changes.as_array().map(Vec::len), Some(1));
+        assert_eq!(changes[0]["origin"], "human");
+        assert_eq!(changes[0]["board"], "blk_1");
+        assert_eq!(changes[0]["revision"], resumed.revision);
+        let delta = &changes[0]["affected"]["elements"];
+        assert_eq!(delta.as_array().map(Vec::len), Some(1));
+        assert_eq!(delta[0]["element"], "el_1");
+        assert_eq!(delta[0]["before"][0], 0.0);
+        assert_eq!(delta[0]["after"][0], 12.0);
+        assert!(
+            read(1, Some(sequence(&resumed.cursor)?))?
+                .changes
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[test]
