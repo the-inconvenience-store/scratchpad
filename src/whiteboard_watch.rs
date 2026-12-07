@@ -60,6 +60,8 @@ pub(crate) struct BoardChange {
     pub(crate) revision: String,
     pub(crate) origin: String,
     pub(crate) affected: Affected,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) committed_at_ms: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +73,10 @@ pub(crate) struct WatchBatch {
     pub changes: Vec<BoardChange>,
     #[serde(default)]
     pub defer_digest: bool,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_epoch: Option<u64>,
     #[serde(skip)]
     pub board_row: i64,
 }
@@ -145,6 +151,9 @@ impl WatchRequest {
         Ok(
             match store.read_whiteboard_changes(document, board, sequence)? {
                 Ok(mut batch) => {
+                    if scoped.is_some() {
+                        batch.changes.retain(|change| change.origin == "human");
+                    }
                     for change in &mut batch.changes {
                         if !change.affected.expose(scoped.map(|(region, _)| region)) {
                             return Ok(DocumentResponse::error(
@@ -277,14 +286,19 @@ pub(crate) fn record_human_changes(
     }
     let mut append = transaction.prepare(
         "INSERT INTO whiteboard_change_log (board, document, revision, origin, affected_json)
-         SELECT bi.public_id, di.id, v.revision, 'human', ?2
+         SELECT bi.public_id, di.id, v.revision, 'human', json_set(?2, '$.committed_at_ms', ?3)
          FROM blocks b JOIN block_identities bi ON bi.block_id = b.id
          JOIN document_identities di ON di.document_id = b.document_id
          JOIN document_content_versions v ON v.document_id = b.document_id
          WHERE b.id = ?1 AND b.kind = 'whiteboard'",
     )?;
+    let committed_at_ms = chrono::Utc::now().timestamp_millis();
     for (block_row, affected) in changes {
-        append.execute(params![block_row, serde_json::to_string(&affected)?])?;
+        append.execute(params![
+            block_row,
+            serde_json::to_string(&affected)?,
+            committed_at_ms
+        ])?;
     }
     let cutoff: Option<i64> = transaction
         .query_row(
@@ -368,7 +382,7 @@ pub(crate) fn read(
             return Ok(Err(WatchError::Future));
         }
         let mut statement = snapshot.prepare(
-            "SELECT sequence, revision, origin, affected_json FROM whiteboard_change_log
+            "SELECT sequence, revision, origin, affected_json, json_extract(affected_json, '$.committed_at_ms') FROM whiteboard_change_log
              WHERE board = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
         )?;
         let mut rows = statement.query(params![board, after, PAGE])?;
@@ -382,11 +396,13 @@ pub(crate) fn read(
                 revision: format_revision(document, row.get(1)?),
                 origin: row.get(2)?,
                 affected: serde_json::from_str(&row.get::<_, String>(3)?)?,
+                committed_at_ms: row.get(4)?,
             });
         }
     }
     // Only jump over unrelated events when no matching event remains in this snapshot.
-    let checkpoint = if changes.len() == PAGE {
+    let has_more = changes.len() == PAGE;
+    let checkpoint = if has_more {
         changes
             .last()
             .map_or_else(|| cursor(board, latest), |change| change.cursor.clone())
@@ -399,6 +415,8 @@ pub(crate) fn read(
         revision: format_revision(document, revision),
         changes,
         defer_digest: false,
+        has_more,
+        session_epoch: None,
         board_row,
     }))
 }

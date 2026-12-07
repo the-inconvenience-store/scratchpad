@@ -682,9 +682,7 @@ impl Scratchpad {
         let Some(active) = self.active_whiteboard() else {
             return false;
         };
-        if !active.read(cx).has_pending_content_change()
-            && !self.settled_whiteboards.contains_key(&active.entity_id())
-        {
+        if !active.read(cx).has_pending_content_change() {
             return false;
         }
         self.whiteboards

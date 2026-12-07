@@ -276,6 +276,7 @@ pub(crate) async fn dispatch_session_request(
                     let mut response = result.unwrap_or_else(failed);
                     if let DocumentResult::Watch { watch } = &mut response.result {
                         watch.defer_digest = pending_before || defer;
+                        watch.session_epoch = Some(permit.epoch);
                     }
                     response
                 }

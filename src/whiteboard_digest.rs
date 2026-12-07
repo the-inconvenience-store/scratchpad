@@ -1,14 +1,11 @@
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 
 use crate::{whiteboard_watch::BoardChange, workspace::VERSION};
 
-const QUIET: Duration = Duration::from_millis(1500);
-const MAX_WAIT: Duration = Duration::from_secs(8);
+const QUIET: i64 = 1500;
+const MAX_WAIT: i64 = 8000;
 const MAX_ELEMENTS: usize = 64;
 
 #[derive(Serialize)]
@@ -41,11 +38,12 @@ struct DigestElement {
 struct GeometryDelta {
     before: Option<[f32; 4]>,
     after: Option<[f32; 4]>,
+    removed_from: Option<[f32; 4]>,
 }
 
 struct Pending {
-    first: Instant,
-    last: Instant,
+    first: i64,
+    last: i64,
     from_cursor: String,
     cursor: String,
     document: String,
@@ -59,13 +57,13 @@ struct Pending {
 pub(crate) struct DigestBuffer(Option<Pending>);
 
 impl DigestBuffer {
-    pub(crate) fn observe(&mut self, now: Instant, prior: &str, change: BoardChange) {
+    pub(crate) fn observe(&mut self, now: i64, prior: &str, change: BoardChange) {
         if change.origin != "human" {
             return;
         }
         let pending = match &mut self.0 {
             Some(pending) => {
-                pending.last = now;
+                pending.last = pending.last.max(now);
                 pending.cursor = change.cursor;
                 pending.revision = change.revision;
                 pending
@@ -86,12 +84,16 @@ impl DigestBuffer {
         for element in change.affected.elements {
             if let Some(delta) = pending.elements.get_mut(&element.element) {
                 delta.after = element.after;
+                if element.after.is_none() {
+                    delta.removed_from = element.before;
+                }
             } else if pending.elements.len() < MAX_ELEMENTS {
                 pending.elements.insert(
                     element.element,
                     GeometryDelta {
                         before: element.before,
                         after: element.after,
+                        removed_from: None,
                     },
                 );
             } else {
@@ -100,11 +102,11 @@ impl DigestBuffer {
         }
     }
 
-    pub(crate) fn take_due(&mut self, now: Instant, defer: bool) -> Option<WhiteboardDigest> {
+    pub(crate) fn take_due(&mut self, now: i64, defer: bool) -> Option<WhiteboardDigest> {
         let pending = self.0.as_ref()?;
         if defer
-            || (now.duration_since(pending.last) < QUIET
-                && now.duration_since(pending.first) < MAX_WAIT)
+            || (now.saturating_sub(pending.last) < QUIET
+                && now.saturating_sub(pending.first) < MAX_WAIT)
         {
             return None;
         }
@@ -114,7 +116,13 @@ impl DigestBuffer {
             .into_iter()
             .map(|(element, delta)| DigestElement {
                 element,
-                before: delta.before,
+                before: delta.before.or_else(|| {
+                    delta
+                        .after
+                        .is_none()
+                        .then_some(delta.removed_from)
+                        .flatten()
+                }),
                 after: delta.after,
             })
             .collect();
@@ -157,25 +165,13 @@ mod tests {
     #[test]
     fn a_human_burst_coalesces_without_agent_edits_extending_the_quiet_window() -> anyhow::Result<()>
     {
-        let start = Instant::now();
+        let start = 0;
         let mut buffer = DigestBuffer::default();
         buffer.observe(start, "watch_1_0", event(1, "human", 0., 1.)?);
-        buffer.observe(
-            start + Duration::from_millis(500),
-            "watch_1_1",
-            event(2, "human", 1., 3.)?,
-        );
-        buffer.observe(
-            start + Duration::from_millis(1750),
-            "watch_1_2",
-            event(3, "agent", 3., 45.)?,
-        );
-        assert!(
-            buffer
-                .take_due(start + Duration::from_millis(1999), false)
-                .is_none()
-        );
-        let at_quiet = start + Duration::from_secs(2);
+        buffer.observe(start + 500, "watch_1_1", event(2, "human", 1., 3.)?);
+        buffer.observe(start + 1750, "watch_1_2", event(3, "agent", 3., 45.)?);
+        assert!(buffer.take_due(start + 1999, false).is_none());
+        let at_quiet = start + 2000;
         let digest = buffer
             .take_due(at_quiet, false)
             .ok_or_else(|| anyhow::anyhow!("quiet window elapsed"))?;
@@ -194,11 +190,11 @@ mod tests {
     #[test]
     fn continuous_edits_flush_at_the_deadline_unless_a_gesture_is_unsettled() -> anyhow::Result<()>
     {
-        let start = Instant::now();
+        let start = 0;
         let fill = || -> anyhow::Result<DigestBuffer> {
             let mut buffer = DigestBuffer::default();
-            for index in 0..8 {
-                let now = start + Duration::from_secs(index);
+            for index in 0..8_i64 {
+                let now = start + index * 1000;
                 buffer.observe(
                     now,
                     "watch_1_0",
@@ -210,18 +206,31 @@ mod tests {
         };
         let deadline = start + MAX_WAIT;
         let mut continuous = fill()?;
-        assert!(
-            continuous
-                .take_due(deadline - Duration::from_millis(1), false)
-                .is_none()
-        );
+        assert!(continuous.take_due(deadline - 1, false).is_none());
         assert!(continuous.take_due(deadline, false).is_some());
         let mut dragging = fill()?;
         assert!(dragging.take_due(deadline, true).is_none());
-        let released = deadline + Duration::from_secs(3);
+        let released = deadline + 3000;
         assert!(dragging.take_due(released, true).is_none());
         assert!(dragging.take_due(released, false).is_some());
         assert!(dragging.take_due(released, false).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_created_then_deleted_element_retains_its_last_world_bounds() -> anyhow::Result<()> {
+        let mut buffer = DigestBuffer::default();
+        let mut created = event(1, "human", 0., 1.)?;
+        created.affected.elements[0].before = None;
+        buffer.observe(0, "watch_1_0", created);
+        let mut deleted = event(2, "human", 1., 0.)?;
+        deleted.affected.elements[0].after = None;
+        buffer.observe(100, "watch_1_1", deleted);
+        let digest = buffer
+            .take_due(1600, false)
+            .ok_or_else(|| anyhow::anyhow!("quiet window elapsed"))?;
+        assert_eq!(digest.affected.elements[0].before, Some([1., 0., 1., 1.]));
+        assert_eq!(digest.affected.elements[0].after, None);
         Ok(())
     }
 }

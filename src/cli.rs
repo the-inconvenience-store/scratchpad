@@ -689,6 +689,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
     let mut stdout = io::stdout().lock();
     let mut started = false;
     let mut digest_buffer = session.as_ref().map(|_| DigestBuffer::default());
+    let mut digest_epoch = None;
     loop {
         let request = WatchRequest::WhiteboardWatchPoll {
             document: document.clone(),
@@ -746,17 +747,43 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
         }
         let empty = watch.changes.is_empty();
         if let Some(buffer) = &mut digest_buffer {
+            let Some(epoch) = watch.session_epoch else {
+                return output_response(
+                    DocumentResponse::error(
+                        "unsupported_version",
+                        "restart Scratchpad with a version that supports scoped watch digests",
+                    ),
+                    true,
+                );
+            };
+            if digest_epoch.is_some_and(|previous| previous != epoch) {
+                return output_response(
+                    DocumentResponse::error(
+                        "session_reset_required",
+                        "restart the watch without --since for a new baseline",
+                    ),
+                    true,
+                );
+            }
+            digest_epoch = Some(epoch);
             let mut from = watch
                 .from_cursor
                 .or_else(|| since.clone())
                 .unwrap_or_else(|| watch.cursor.clone());
-            let now = std::time::Instant::now();
+            let now = chrono::Utc::now().timestamp_millis();
             for change in watch.changes {
                 let next = change.cursor.clone();
-                buffer.observe(now, &from, change);
+                let committed = change.committed_at_ms.unwrap_or(now).min(now);
+                if change.origin == "human"
+                    && let Some(digest) = buffer.take_due(committed, watch.defer_digest)
+                    && !write_ndjson(&mut stdout, &digest)?
+                {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                buffer.observe(committed, &from, change);
                 from = next;
             }
-            if let Some(digest) = buffer.take_due(now, watch.defer_digest)
+            if let Some(digest) = buffer.take_due(now, watch.defer_digest || watch.has_more)
                 && !write_ndjson(&mut stdout, &digest)?
             {
                 return Ok(ExitCode::SUCCESS);
@@ -776,7 +803,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
             }
         }
         since = Some(watch.cursor);
-        if empty {
+        if empty && !watch.has_more {
             thread::sleep(Duration::from_millis(250));
         }
     }
