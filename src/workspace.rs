@@ -21,6 +21,7 @@ use nix::unistd::{geteuid, getpeereid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
+    collaboration::{SessionReport, SessionRequest},
     diagnostics_cli::{DiagnosticsReport, DiagnosticsRequest},
     documents::Document,
     search_cli::{SearchHit, SearchRequest},
@@ -369,6 +370,7 @@ pub(crate) enum DocumentCommand {
     Deletion(DocumentDeletion),
     Theme(ThemeRequest),
     Watch(WatchRequest),
+    Session(SessionRequest),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -645,6 +647,9 @@ pub(crate) enum DocumentResult {
     Watch {
         watch: WatchBatch,
     },
+    Session {
+        session: SessionReport,
+    },
     Error {
         error: QueryError,
     },
@@ -860,6 +865,12 @@ impl Workspace {
         };
         match self.lock()? {
             WorkspaceAccess::Owned(owner) => {
+                if matches!(command, DocumentCommand::Session(_)) {
+                    return Ok(DocumentResponse::error(
+                        "session_unavailable",
+                        "collaboration requires a running Scratchpad window",
+                    ));
+                }
                 let store = if matches!(
                     command,
                     DocumentCommand::Deletion(DocumentDeletion::PreviewDocumentDeletion { .. })
@@ -904,6 +915,7 @@ impl Workspace {
                     },
                     DocumentCommand::Theme(command) => command.execute(&store),
                     DocumentCommand::Watch(command) => command.execute(&store).map_err(Into::into),
+                    DocumentCommand::Session(_) => unreachable!("sessions require the live owner"),
                 }
             }
             WorkspaceAccess::Occupied(file) => {
@@ -996,6 +1008,9 @@ fn query_live(file: File, query: DocumentCommand) -> Result<DocumentResponse> {
     let mut stream = UnixStream::connect(Path::new(&path))?;
     verify_peer(&stream)?;
     let recovery = match &query {
+        DocumentCommand::Session(SessionRequest::RequestWhiteboardSession { .. }) => {
+            Some("check the pending requests in Scratchpad before retrying")
+        }
         DocumentCommand::Write(_)
         | DocumentCommand::TextBlock(
             TextBlockCommand::Create { .. } | TextBlockCommand::Update { .. },

@@ -2,6 +2,7 @@ mod app;
 mod benchmark;
 mod calculation;
 mod cli;
+mod collaboration;
 mod diagnostics_cli;
 mod documents;
 mod editor;
@@ -205,6 +206,8 @@ fn run_app() -> Result<()> {
                                 command.execute(&store).unwrap_or_else(|error| workspace::DocumentResponse::error("workspace_error", format!("{error:#}")))
                             }).await
                         }
+                        DocumentCommand::Session(command) =>
+                            collaboration::dispatch_session_request(command, &document_view, cx).await,
                         DocumentCommand::Watch(command) => {
                             let store = query_store.clone();
                             cx.background_executor().spawn(async move {

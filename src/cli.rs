@@ -17,11 +17,12 @@ use gpui::{Context, Window};
 
 use crate::{
     app::Scratchpad,
+    collaboration::{ScopedRead, SessionMode, SessionRequest},
     diagnostics_cli::DiagnosticsRequest,
     language::{detect_syntax, syntax_for_path},
     search_cli::parse_search,
     theme_preferences::ThemeRequest,
-    whiteboard_cli::{WhiteboardRequest, parse_inspection},
+    whiteboard_cli::{WhiteboardRequest, parse_inspection, parse_region},
     whiteboard_watch::{BoardChange, WatchRequest},
     workspace::{
         DocumentCommand, DocumentDeletion, DocumentQuery, DocumentResponse, DocumentResult,
@@ -93,7 +94,7 @@ pub(crate) fn run(args: Vec<OsString>) -> Result<ExitCode> {
             if arg == "whiteboard"
                 && matches!(
                     command.to_str(),
-                    Some("overview" | "inspect" | "watch" | "--help" | "-h")
+                    Some("overview" | "inspect" | "watch" | "session" | "--help" | "-h")
                 )
                 && !args.iter().all(|path| Path::new(path).is_file()) =>
         {
@@ -538,14 +539,21 @@ fn run_whiteboards(args: &[OsString]) -> Result<ExitCode> {
     {
         return run_whiteboard_watch(rest);
     }
+    if let [command, rest @ ..] = args
+        && command == "session"
+    {
+        return run_whiteboard_sessions(rest);
+    }
     const USAGE: &str = "\
 Usage: sp whiteboard overview --doc <id> <board> [--json]
        sp whiteboard inspect --doc <id> <board> --bounds <x,y,width,height> [--limit <1..100>] [--cursor <cursor>] [--json]
        sp whiteboard inspect --doc <id> <board> --element <id> [--json]
        sp whiteboard watch --help
+       sp whiteboard session --help
 
 Inspect world coordinates without moving the viewport. Finished edits in the active document are saved before reading.
 An element ID is scoped to its Whiteboard. To continue a region read, reuse the same bounds and pass next_cursor.
+Add --session <token> to limit inspection to an approved collaboration region.
 
 Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
     let json = args.last().is_some_and(|arg| arg == "--json");
@@ -554,13 +562,78 @@ Example: sp whiteboard inspect --doc doc_2 blk_1 --bounds 0,0,800,600 --json";
         writeln!(io::stdout().lock(), "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);
     }
-    let command = parse_inspection(args).map(DocumentCommand::Whiteboard);
+    let command = match args {
+        [inspection @ .., option, token] if option == "--session" => parse_inspection(inspection)
+            .zip(token.to_str())
+            .map(|(read, token)| {
+                DocumentCommand::Session(SessionRequest::AuthorizedWhiteboardRead {
+                    token: token.to_owned(),
+                    read: ScopedRead::Inspect(read),
+                })
+            }),
+        _ => parse_inspection(args).map(DocumentCommand::Whiteboard),
+    };
     output_response(execute_command(command, USAGE), json)
+}
+
+fn run_whiteboard_sessions(args: &[OsString]) -> Result<ExitCode> {
+    const USAGE: &str = "\
+Usage: sp whiteboard session request --doc <id> <board> --bounds <x,y,w,h> --agent <label> --mode <observe|suggest|edit> --minutes <1..120> [--json]
+       sp whiteboard session status <token> [--json]
+
+Ask for permission in the running Scratchpad app. Approval is required before using the token with sp whiteboard inspect or watch.
+The human can pause, resume, or end the session. Restart a resumed watch without --since.
+Treat the returned token as a credential.
+
+Example: sp whiteboard session request --doc doc_2 blk_1 --bounds 0,0,800,600 --agent 'Diagram reviewer' --mode suggest --minutes 30 --json";
+    let json = args.last().is_some_and(|arg| arg == "--json");
+    let args = if json { &args[..args.len() - 1] } else { args };
+    if matches!(args, [arg] | [_, arg] if arg == "--help" || arg == "-h") {
+        writeln!(io::stdout().lock(), "{USAGE}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let parse = || match args {
+        [command, token] if command == "status" => Some(SessionRequest::StatusWhiteboardSession {
+            token: token.to_str()?.to_owned(),
+        }),
+        [command, flag, document, board, options @ ..]
+            if command == "request" && flag == "--doc" =>
+        {
+            let mut bounds = None;
+            let mut agent = None;
+            let mut mode = None;
+            let mut minutes = None;
+            let mut args = options.iter();
+            while let Some(flag) = args.next() {
+                let value = args.next()?.to_str()?;
+                match flag.to_str()? {
+                    "--bounds" if bounds.is_none() => bounds = Some(parse_region(value)?),
+                    "--agent" if agent.is_none() => agent = Some(value.to_owned()),
+                    "--mode" if mode.is_none() => mode = Some(SessionMode::parse(value)?),
+                    "--minutes" if minutes.is_none() => minutes = Some(value.parse().ok()?),
+                    _ => return None,
+                }
+            }
+            Some(SessionRequest::RequestWhiteboardSession {
+                document: document.to_str()?.to_owned(),
+                board: board.to_str()?.to_owned(),
+                bounds: bounds?,
+                mode: mode?,
+                minutes: minutes?,
+                agent: agent?,
+            })
+        }
+        _ => None,
+    };
+    output_response(
+        execute_command(parse().map(DocumentCommand::Session), USAGE),
+        json,
+    )
 }
 
 fn run_whiteboard_watch(args: &[OsString]) -> Result<ExitCode> {
     const USAGE: &str = "\
-Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] --ndjson
+Usage: sp whiteboard watch --doc <id> <board> [--since <cursor>] [--session <token>] --ndjson
 
 Stream committed edits without moving the viewport or invoking an agent. Stop with Ctrl-C.
 The ready line provides a baseline; checkpoint a change cursor only after handling that change.
@@ -580,11 +653,15 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
         }
         let mut ndjson = false;
         let mut since = None;
+        let mut session = None;
         let mut options = options.iter();
         while let Some(option) = options.next() {
             match option.to_str()? {
                 "--ndjson" if !ndjson => ndjson = true,
                 "--since" if since.is_none() => since = Some(options.next()?.to_str()?.to_owned()),
+                "--session" if session.is_none() => {
+                    session = Some(options.next()?.to_str()?.to_owned())
+                }
                 _ => return None,
             }
         }
@@ -592,9 +669,10 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
             document.to_str()?.to_owned(),
             board.to_str()?.to_owned(),
             since,
+            session,
         ))
     };
-    let Some((document, board, mut since)) = parse() else {
+    let Some((document, board, mut since, session)) = parse() else {
         return output_response(DocumentResponse::error("invalid_input", USAGE), true);
     };
     let workspace = match Workspace::discover() {
@@ -609,11 +687,18 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
     let mut stdout = io::stdout().lock();
     let mut started = false;
     loop {
-        let command = DocumentCommand::Watch(WatchRequest::WhiteboardWatchPoll {
+        let request = WatchRequest::WhiteboardWatchPoll {
             document: document.clone(),
             board: board.clone(),
             since: since.clone(),
-        });
+        };
+        let command = match &session {
+            Some(token) => DocumentCommand::Session(SessionRequest::AuthorizedWhiteboardRead {
+                token: token.clone(),
+                read: ScopedRead::Watch(request),
+            }),
+            None => DocumentCommand::Watch(request),
+        };
         let response = workspace.execute(command).unwrap_or_else(|error| {
             DocumentResponse::error("workspace_error", format!("{error:#}"))
         });
@@ -640,7 +725,7 @@ Example: sp whiteboard watch --doc doc_2 blk_1 --ndjson";
                 "type": "ready",
                 "document": document,
                 "board": board,
-                "cursor": since.as_deref().unwrap_or(&watch.cursor),
+                "cursor": watch.from_cursor,
                 "latest_revision": watch.revision,
             });
             if !write_ndjson(&mut stdout, &ready)? {
@@ -782,6 +867,10 @@ fn output_response(response: DocumentResponse, json: bool) -> Result<ExitCode> {
                 } else {
                     writeln!(stdout, "{}", theme.selected)?;
                 }
+            }
+            DocumentResult::Session { session } => {
+                serde_json::to_writer_pretty(&mut stdout, &session)?;
+                writeln!(stdout)?;
             }
             DocumentResult::Watch { .. } => bail!("Whiteboard watch requires --ndjson"),
             DocumentResult::Error { .. } => {}

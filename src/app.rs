@@ -25,6 +25,7 @@ use crate::{
     calculation::{
         CalculationCompletionProvider, CalculationState, ProtectedResult, calculation_snapshot,
     },
+    collaboration::Collaboration,
     documents::Document,
     editor::{GutterLayoutCache, PendingBlockBoundaryMove},
     editor_preferences::EditorPreferences,
@@ -91,6 +92,7 @@ pub struct Scratchpad {
     pub(crate) folding_enabled: Rc<Cell<bool>>,
     pub(crate) gutter_layout_cache: Option<GutterLayoutCache>,
     pub(crate) settings: Entity<SettingsView>,
+    pub(crate) collaboration: Collaboration,
     syntax_selector_open: bool,
     syntax_menu: Option<Entity<PopupMenu>>,
     pub(crate) footer_timestamp: String,
@@ -314,6 +316,7 @@ impl Scratchpad {
             folding_enabled,
             gutter_layout_cache: None,
             settings,
+            collaboration: Collaboration::default(),
             syntax_selector_open: false,
             syntax_menu: None,
             footer_timestamp: crate::footer::formatted_local_time(),
@@ -697,6 +700,7 @@ impl Render for Scratchpad {
                         .child(document_tabs),
                 ),
             )
+            .children(self.render_collaboration(cx))
             .child(editor_body)
             .children(dialog_layer)
     }

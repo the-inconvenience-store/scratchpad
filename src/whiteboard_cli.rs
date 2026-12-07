@@ -5,6 +5,7 @@ use gpui_whiteboard::{Element, ElementKind, Scene, SegmentAnchor};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    collaboration::Region,
     store::{ClosedBlockInput, Store},
     workspace::{DocumentResponse, DocumentResult, create_closed_block, format_revision, parse_id},
 };
@@ -319,7 +320,31 @@ impl WhiteboardRequest {
         }
     }
 
+    pub(crate) fn scope_target(&self) -> Option<(&str, &str, Option<[f32; 4]>)> {
+        match self {
+            Self::CreateWhiteboard { .. } => None,
+            Self::WhiteboardOverview { document, board }
+            | Self::WhiteboardInspectElement {
+                document, board, ..
+            } => Some((document, board, None)),
+            Self::WhiteboardInspectRegion {
+                document,
+                board,
+                region,
+                ..
+            } => Some((document, board, Some(*region))),
+        }
+    }
+
     pub(crate) fn execute(self, store: &Store) -> Result<DocumentResponse> {
+        self.execute_scoped(store, None)
+    }
+
+    pub(crate) fn execute_scoped(
+        self,
+        store: &Store,
+        scoped: Option<Region>,
+    ) -> Result<DocumentResponse> {
         let (document, board) = match &self {
             Self::CreateWhiteboard { document, key } => {
                 return create_closed_block(store, document, key, ClosedBlockInput::Whiteboard);
@@ -347,7 +372,26 @@ impl WhiteboardRequest {
             ));
         };
         let revision = format_revision(document_id, snapshot.revision);
-        let scene = snapshot.scene;
+        let mut scene = snapshot.scene;
+        if let Some(scope) = scoped {
+            scene
+                .elements
+                .retain(|element| scope.contains_edges(element.world_bounds()));
+            // A connector must not disclose the identity of a hidden endpoint.
+            let visible: std::collections::HashSet<_> =
+                scene.elements.iter().map(|item| item.id).collect();
+            for element in &mut scene.elements {
+                if let ElementKind::Line(segment) | ElementKind::Arrow(segment) = &mut element.kind
+                {
+                    segment.start_anchor = segment
+                        .start_anchor
+                        .filter(|anchor| visible.contains(&anchor.element_id));
+                    segment.end_anchor = segment
+                        .end_anchor
+                        .filter(|anchor| visible.contains(&anchor.element_id));
+                }
+            }
+        }
         let result = match &self {
             Self::WhiteboardOverview { .. } => overview(&scene),
             Self::WhiteboardInspectElement { element, .. } => {
@@ -516,7 +560,7 @@ pub(crate) fn parse_inspection(args: &[OsString]) -> Option<WhiteboardRequest> {
     }
 }
 
-fn parse_region(value: &str) -> Option<[f32; 4]> {
+pub(crate) fn parse_region(value: &str) -> Option<[f32; 4]> {
     let mut values = value.split(',');
     let mut region = [0.0; 4];
     for value in &mut region {
@@ -525,7 +569,7 @@ fn parse_region(value: &str) -> Option<[f32; 4]> {
     (values.next().is_none() && valid_region(region)).then_some(region)
 }
 
-fn valid_region([x, y, width, height]: [f32; 4]) -> bool {
+pub(crate) fn valid_region([x, y, width, height]: [f32; 4]) -> bool {
     [x, y, width, height, x + width, y + height]
         .into_iter()
         .all(f32::is_finite)

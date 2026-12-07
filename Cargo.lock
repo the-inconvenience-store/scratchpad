@@ -6097,6 +6097,7 @@ dependencies = [
  "criterion",
  "directories",
  "fend-core",
+ "getrandom 0.4.3",
  "gpui",
  "gpui-component",
  "gpui-component-assets",

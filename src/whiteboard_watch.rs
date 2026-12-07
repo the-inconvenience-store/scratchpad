@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    collaboration::Region,
     store::{Store, StoreError},
     workspace::{DocumentResponse, DocumentResult, format_revision, parse_id},
 };
@@ -59,6 +60,7 @@ pub(crate) struct BoardChange {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WatchBatch {
+    pub from_cursor: String,
     pub cursor: String,
     pub revision: String,
     pub changes: Vec<BoardChange>,
@@ -83,6 +85,14 @@ pub(crate) enum WatchRequest {
 
 impl WatchRequest {
     pub(crate) fn execute(self, store: &Store) -> Result<DocumentResponse, StoreError> {
+        self.execute_scoped(store, None)
+    }
+
+    pub(crate) fn execute_scoped(
+        self,
+        store: &Store,
+        scoped: Option<(Region, &str)>,
+    ) -> Result<DocumentResponse, StoreError> {
         let Self::WhiteboardWatchPoll {
             document,
             board,
@@ -106,9 +116,39 @@ impl WatchRequest {
         } else {
             None
         };
+        let sequence = if let Some((_, baseline)) = scoped {
+            let Some(floor) = parse_cursor(baseline, board) else {
+                return Ok(DocumentResponse::error(
+                    "session_invalid",
+                    "the session has no usable watch baseline",
+                ));
+            };
+            if sequence.is_some_and(|sequence| sequence < floor) {
+                return Ok(DocumentResponse::error(
+                    "session_reset_required",
+                    "restart this session's watch without --since",
+                ));
+            }
+            Some(sequence.unwrap_or(floor))
+        } else {
+            sequence
+        };
         Ok(
             match store.read_whiteboard_changes(document, board, sequence)? {
-                Ok(batch) => DocumentResponse::new(DocumentResult::Watch { watch: batch }),
+                Ok(mut batch) => {
+                    if let Some((region, _)) = scoped {
+                        batch.changes.retain_mut(|change| {
+                            change.affected.elements.retain_mut(|delta| {
+                                delta.before =
+                                    delta.before.filter(|bounds| region.contains(*bounds));
+                                delta.after = delta.after.filter(|bounds| region.contains(*bounds));
+                                delta.before.is_some() || delta.after.is_some()
+                            });
+                            !change.affected.elements.is_empty()
+                        });
+                    }
+                    DocumentResponse::new(DocumentResult::Watch { watch: batch })
+                }
                 Err(WatchError::NotFound) => {
                     DocumentResponse::error("not_found", "Whiteboard not found in this document")
                 }
@@ -315,6 +355,7 @@ pub(crate) fn read(
         cursor(board, latest)
     };
     Ok(Ok(WatchBatch {
+        from_cursor: cursor(board, after.unwrap_or(latest)),
         cursor: checkpoint,
         revision: format_revision(document, revision),
         changes,

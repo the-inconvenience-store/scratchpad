@@ -5,6 +5,7 @@
 mod app;
 mod calculation;
 mod cli;
+mod collaboration;
 mod diagnostics_cli;
 mod documents;
 mod editor;
